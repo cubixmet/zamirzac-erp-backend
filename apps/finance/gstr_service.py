@@ -1,0 +1,412 @@
+"""
+Automated GST Return Email Dispatch Service for Zamirzac Solutions ERP.
+Generates GSTR-1, GSTR-2B (ITC), and GSTR-3B summary statements and emails them
+directly to Chartered Accountants / Finance team with attached CSV reports.
+Adheres strictly to AI_DEVELOPMENT_RULES.md.
+"""
+
+import io
+import csv
+import logging
+from decimal import Decimal
+from datetime import date, timedelta
+from django.conf import settings
+from django.utils import timezone
+from django.core.mail import EmailMultiAlternatives
+from apps.sales.models import SalesInvoice
+from apps.purchases.models import PurchaseBill
+from apps.core.models import AuditLog, SystemSetting
+
+logger = logging.getLogger(__name__)
+
+
+def format_inr(val):
+    try:
+        amt = Decimal(str(val or 0))
+        return f"₹{amt:,.2f}"
+    except Exception:
+        return f"₹{val}"
+
+
+def get_gst_period_dates(year=None, month=None):
+    """
+    Returns (start_date, end_date, period_label) for the given month/year.
+    Defaults to the PREVIOUS calendar month (standard statutory return cycle).
+    """
+    today = timezone.localdate()
+    if year is None or month is None:
+        first_of_this_month = today.replace(day=1)
+        last_month_end = first_of_this_month - timedelta(days=1)
+        year = last_month_end.year
+        month = last_month_end.month
+
+    start_date = date(year, month, 1)
+    if month == 12:
+        end_date = date(year + 1, 1, 1) - timedelta(days=1)
+    else:
+        end_date = date(year, month + 1, 1) - timedelta(days=1)
+
+    period_label = start_date.strftime("%B %Y")
+    return start_date, end_date, period_label, year, month
+
+
+def compile_monthly_gst_data(year=None, month=None):
+    """
+    Compiles outward supplies (Sales) and inward supplies (Purchases) for statutory GST returns.
+    """
+    start_date, end_date, period_label, year, month = get_gst_period_dates(year, month)
+
+    # Non-GST bills are never included in statutory GST returns.
+    sales_qs = SalesInvoice.objects.filter(
+        invoice_date__gte=start_date,
+        invoice_date__lte=end_date,
+        is_non_gst=False,
+    ).exclude(status="Draft").select_related("customer", "branch")
+
+    purchases_qs = PurchaseBill.objects.filter(
+        bill_date__gte=start_date,
+        bill_date__lte=end_date,
+    ).exclude(stage="Draft").select_related("supplier", "branch")
+
+    # Sales Aggregates (Outward Supplies / GSTR-1)
+    outward_taxable = Decimal("0.00")
+    outward_cgst = Decimal("0.00")
+    outward_sgst = Decimal("0.00")
+    outward_igst = Decimal("0.00")
+    outward_total_tax = Decimal("0.00")
+    sales_rows = []
+
+    for inv in sales_qs:
+        taxable = inv.taxable_amount or Decimal("0.00")
+        cgst = inv.cgst_amount or Decimal("0.00")
+        sgst = inv.sgst_amount or Decimal("0.00")
+        igst = inv.igst_amount or Decimal("0.00")
+        tax = inv.tax_amount or (cgst + sgst + igst)
+
+        outward_taxable += taxable
+        outward_cgst += cgst
+        outward_sgst += sgst
+        outward_igst += igst
+        outward_total_tax += tax
+
+        sales_rows.append({
+            "code": inv.code,
+            "party": getattr(inv.customer, "name", "Customer"),
+            "gstin": getattr(inv.customer, "gstin", "") or "Unregistered",
+            "date": str(inv.invoice_date),
+            "taxable": taxable,
+            "cgst": cgst,
+            "sgst": sgst,
+            "igst": igst,
+            "total_tax": tax,
+            "total_amount": inv.total_amount or Decimal("0.00"),
+        })
+
+    # Purchases Aggregates (Input Tax Credit / GSTR-2B)
+    inward_taxable = Decimal("0.00")
+    inward_cgst = Decimal("0.00")
+    inward_sgst = Decimal("0.00")
+    inward_igst = Decimal("0.00")
+    inward_total_tax = Decimal("0.00")
+    purchase_rows = []
+
+    for bill in purchases_qs:
+        taxable = bill.taxable_amount or Decimal("0.00")
+        cgst = bill.cgst_amount or Decimal("0.00")
+        sgst = bill.sgst_amount or Decimal("0.00")
+        igst = bill.igst_amount or Decimal("0.00")
+        tax = bill.tax_amount or (cgst + sgst + igst)
+
+        inward_taxable += taxable
+        inward_cgst += cgst
+        inward_sgst += sgst
+        inward_igst += igst
+        inward_total_tax += tax
+
+        purchase_rows.append({
+            "code": bill.code,
+            "supplier_bill_no": bill.supplier_bill_no,
+            "party": getattr(bill.supplier, "name", "Supplier"),
+            "gstin": getattr(bill.supplier, "gstin", "") or "Unregistered",
+            "date": str(bill.bill_date),
+            "taxable": taxable,
+            "cgst": cgst,
+            "sgst": sgst,
+            "igst": igst,
+            "total_tax": tax,
+            "total_amount": bill.total_amount or Decimal("0.00"),
+        })
+
+    net_payable = max(Decimal("0.00"), outward_total_tax - inward_total_tax)
+
+    return {
+        "period_label": period_label,
+        "year": year,
+        "month": month,
+        "start_date": str(start_date),
+        "end_date": str(end_date),
+        "outward": {
+            "count": len(sales_rows),
+            "taxable": outward_taxable,
+            "cgst": outward_cgst,
+            "sgst": outward_sgst,
+            "igst": outward_igst,
+            "tax": outward_total_tax,
+            "rows": sales_rows,
+        },
+        "inward": {
+            "count": len(purchase_rows),
+            "taxable": inward_taxable,
+            "cgst": inward_cgst,
+            "sgst": inward_sgst,
+            "igst": inward_igst,
+            "tax": inward_total_tax,
+            "rows": purchase_rows,
+        },
+        "net_tax_payable": net_payable,
+    }
+
+
+def generate_gstr1_csv(sales_rows):
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow([
+        "Invoice Number",
+        "Customer Name",
+        "Customer GSTIN",
+        "Invoice Date",
+        "Taxable Value (INR)",
+        "CGST (INR)",
+        "SGST (INR)",
+        "IGST (INR)",
+        "Total Tax (INR)",
+        "Total Amount (INR)",
+    ])
+    for r in sales_rows:
+        writer.writerow([
+            r["code"],
+            r["party"],
+            r["gstin"],
+            r["date"],
+            f"{r['taxable']:.2f}",
+            f"{r['cgst']:.2f}",
+            f"{r['sgst']:.2f}",
+            f"{r['igst']:.2f}",
+            f"{r['total_tax']:.2f}",
+            f"{r['total_amount']:.2f}",
+        ])
+    return output.getvalue()
+
+
+def generate_gstr3b_csv(summary_data):
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow(["Section", "Description", "Taxable Value (INR)", "CGST (INR)", "SGST (INR)", "IGST (INR)", "Total Tax (INR)"])
+
+    out = summary_data["outward"]
+    inp = summary_data["inward"]
+
+    writer.writerow([
+        "3.1(a)",
+        "Outward Taxable Supplies (Sales)",
+        f"{out['taxable']:.2f}",
+        f"{out['cgst']:.2f}",
+        f"{out['sgst']:.2f}",
+        f"{out['igst']:.2f}",
+        f"{out['tax']:.2f}",
+    ])
+    writer.writerow([
+        "4(A)(5)",
+        "All Other Input Tax Credit (ITC Available)",
+        f"{inp['taxable']:.2f}",
+        f"{inp['cgst']:.2f}",
+        f"{inp['sgst']:.2f}",
+        f"{inp['igst']:.2f}",
+        f"{inp['tax']:.2f}",
+    ])
+    writer.writerow([
+        "5.1",
+        "Net Tax Payable / (Excess Credit)",
+        "0.00",
+        "0.00",
+        "0.00",
+        "0.00",
+        f"{summary_data['net_tax_payable']:.2f}",
+    ])
+    return output.getvalue()
+
+
+def dispatch_monthly_gstr_email(recipient_emails=None, year=None, month=None, request_user=None):
+    """
+    Compiles GSTR-1 & GSTR-3B data and dispatches an automated HTML report
+    with attached CSV schedules to designated CA/Finance recipients.
+    """
+    setting = SystemSetting.objects.filter(section="gst").first()
+    setting_data = setting.data if setting and setting.data else {}
+
+    if not recipient_emails:
+        configured = setting_data.get("gstr_recipient_email", "")
+        if configured:
+            recipient_emails = [e.strip() for e in configured.replace(";", ",").split(",") if e.strip()]
+        else:
+            recipient_emails = ["ca.suresh@menonassociates.in", "finance@zamirzac.com"]
+
+    if not recipient_emails:
+        return {"success": False, "error": "NO_RECIPIENTS", "message": "No recipient emails configured for GST dispatch."}
+
+    summary = compile_monthly_gst_data(year, month)
+    period = summary["period_label"]
+    company_name = getattr(settings, "COMPANY_NAME", "Zamirzac Solutions")
+    from_email = getattr(settings, "DEFAULT_FROM_EMAIL", "no-reply@zamirzac.com")
+    subject = f"Monthly Statutory GST Filing Data ({period}) — {company_name}"
+
+    out = summary["outward"]
+    inp = summary["inward"]
+    net = summary["net_tax_payable"]
+
+    html_content = f"""
+    <!DOCTYPE html>
+    <html>
+    <head><meta charset="utf-8"></head>
+    <body style="font-family: 'Segoe UI', Arial, sans-serif; background-color: #f8fafc; margin: 0; padding: 24px; color: #1e293b;">
+        <div style="max-width: 650px; margin: 0 auto; background: #ffffff; border-radius: 8px; border: 1px solid #e2e8f0; overflow: hidden; box-shadow: 0 4px 6px -1px rgba(0,0,0,0.05);">
+            <!-- Header -->
+            <div style="background-color: #1e1b4b; padding: 24px; color: #ffffff;">
+                <h2 style="margin: 0; font-size: 20px; font-weight: 700; color: #ffffff;">{company_name}</h2>
+                <p style="margin: 4px 0 0 0; font-size: 13px; color: #c7d2fe;">Statutory GST Monthly Summary &middot; Return Period: <strong>{period}</strong></p>
+                <p style="margin: 2px 0 0 0; font-size: 11px; color: #a5b4fc;">GSTIN: 32AXDPN2087L1ZB &middot; State: Kerala (32)</p>
+            </div>
+
+            <!-- Content -->
+            <div style="padding: 24px;">
+                <p style="margin: 0 0 16px 0; font-size: 14px;">Dear Chartered Accountant / Finance Team,</p>
+                <p style="margin: 0 0 20px 0; font-size: 13px; color: #475569; line-height: 1.5;">
+                    Please find attached the compiled GSTR-1 outward sales and GSTR-2B input tax credit statements for <strong>{period}</strong> ready for filing reconciliation.
+                </p>
+
+                <!-- Summary Cards -->
+                <table width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-bottom: 24px;">
+                    <tr>
+                        <td width="32%" style="background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 6px; padding: 12px; text-align: center;">
+                            <div style="font-size: 11px; font-weight: 600; color: #1e40af; text-transform: uppercase;">Outward Tax (GSTR-1)</div>
+                            <div style="font-size: 18px; font-weight: 700; color: #1d4ed8; margin-top: 4px;">{format_inr(out['tax'])}</div>
+                            <div style="font-size: 11px; color: #64748b; margin-top: 2px;">{out['count']} invoices</div>
+                        </td>
+                        <td width="2%"></td>
+                        <td width="32%" style="background: #f0fdf4; border: 1px solid #bbf7d0; border-radius: 6px; padding: 12px; text-align: center;">
+                            <div style="font-size: 11px; font-weight: 600; color: #166534; text-transform: uppercase;">Eligible ITC (GSTR-2B)</div>
+                            <div style="font-size: 18px; font-weight: 700; color: #15803d; margin-top: 4px;">{format_inr(inp['tax'])}</div>
+                            <div style="font-size: 11px; color: #64748b; margin-top: 2px;">{inp['count']} bills</div>
+                        </td>
+                        <td width="2%"></td>
+                        <td width="32%" style="background: #fdf2f8; border: 1px solid #fbcfe8; border-radius: 6px; padding: 12px; text-align: center;">
+                            <div style="font-size: 11px; font-weight: 600; color: #9d174d; text-transform: uppercase;">Net Tax Payable</div>
+                            <div style="font-size: 18px; font-weight: 700; color: #be185d; margin-top: 4px;">{format_inr(net)}</div>
+                            <div style="font-size: 11px; color: #64748b; margin-top: 2px;">GSTR-3B</div>
+                        </td>
+                    </tr>
+                </table>
+
+                <!-- Breakdown Table -->
+                <table width="100%" cellpadding="8" cellspacing="0" border="0" style="border-collapse: collapse; font-size: 13px; margin-bottom: 24px;">
+                    <tr style="background: #f1f5f9; border-bottom: 2px solid #cbd5e1; font-weight: 600; color: #334155;">
+                        <th align="left">Head</th>
+                        <th align="right">Taxable Amount</th>
+                        <th align="right">CGST</th>
+                        <th align="right">SGST</th>
+                        <th align="right">IGST</th>
+                        <th align="right">Total Tax</th>
+                    </tr>
+                    <tr style="border-bottom: 1px solid #e2e8f0;">
+                        <td><strong>Outward Supplies</strong></td>
+                        <td align="right">{format_inr(out['taxable'])}</td>
+                        <td align="right">{format_inr(out['cgst'])}</td>
+                        <td align="right">{format_inr(out['sgst'])}</td>
+                        <td align="right">{format_inr(out['igst'])}</td>
+                        <td align="right" style="font-weight: 600; color: #1d4ed8;">{format_inr(out['tax'])}</td>
+                    </tr>
+                    <tr style="border-bottom: 1px solid #e2e8f0;">
+                        <td><strong>Inward Eligible ITC</strong></td>
+                        <td align="right">{format_inr(inp['taxable'])}</td>
+                        <td align="right">{format_inr(inp['cgst'])}</td>
+                        <td align="right">{format_inr(inp['sgst'])}</td>
+                        <td align="right">{format_inr(inp['igst'])}</td>
+                        <td align="right" style="font-weight: 600; color: #15803d;">{format_inr(inp['tax'])}</td>
+                    </tr>
+                    <tr style="background: #f8fafc; font-weight: 700; color: #0f172a;">
+                        <td colspan="5">Net Tax Liability to be paid (Outward − ITC):</td>
+                        <td align="right" style="color: #be185d;">{format_inr(net)}</td>
+                    </tr>
+                </table>
+
+                <div style="background: #f8fafc; border-left: 4px solid #6366f1; padding: 12px; border-radius: 4px; font-size: 12px; color: #475569; margin-bottom: 20px;">
+                    <strong>Attached Files:</strong><br>
+                    1. <code>GSTR1_{period.replace(' ', '_')}.csv</code> — Complete invoice-wise outward supplies with customer GSTIN.<br>
+                    2. <code>GSTR3B_Summary_{period.replace(' ', '_')}.csv</code> — Table-wise summary for filing Form GSTR-3B.
+                </div>
+
+                <div style="border-top: 1px solid #e2e8f0; padding-top: 16px; font-size: 11px; color: #94a3b8; text-align: center;">
+                    Generated automatically by {company_name} ERP statutory reporting daemon.
+                </div>
+            </div>
+        </div>
+    </body>
+    </html>
+    """
+
+    plain_content = f"""
+MONTHLY GST RETURN SUMMARY: {period}
+{company_name} · GSTIN: 32AXDPN2087L1ZB
+
+Dear Team,
+Attached are the monthly GSTR-1 and GSTR-3B schedules for {period}.
+
+SUMMARY:
+- Outward Taxable Supplies (GSTR-1): {format_inr(out['taxable'])} | Tax: {format_inr(out['tax'])} ({out['count']} invoices)
+- Eligible Input Tax Credit (GSTR-2B): {format_inr(inp['taxable'])} | Tax: {format_inr(inp['tax'])} ({inp['count']} bills)
+- Net Tax Payable (GSTR-3B): {format_inr(net)}
+
+Please review the attached CSV schedules for statutory filing.
+    """.strip()
+
+    try:
+        msg = EmailMultiAlternatives(
+            subject=subject,
+            body=plain_content,
+            from_email=from_email,
+            to=recipient_emails,
+        )
+        msg.attach_alternative(html_content, "text/html")
+
+        # Attach CSVs
+        gstr1_csv = generate_gstr1_csv(out["rows"])
+        msg.attach(f"GSTR1_{period.replace(' ', '_')}.csv", gstr1_csv, "text/csv")
+
+        gstr3b_csv = generate_gstr3b_csv(summary)
+        msg.attach(f"GSTR3B_Summary_{period.replace(' ', '_')}.csv", gstr3b_csv, "text/csv")
+
+        msg.send(fail_silently=False)
+
+        logger.info("Successfully dispatched monthly GSTR email for %s to %s", period, recipient_emails)
+        AuditLog.objects.create(
+            user=request_user if getattr(request_user, "is_authenticated", False) else None,
+            user_name=getattr(request_user, "name", str(request_user)) if request_user else "System",
+            action="GSTR_REPORT_EMAILED",
+            module="GST",
+            record=f"GST-{period}",
+            description=f"Monthly GSTR statements for {period} (Net payable: {format_inr(net)}) emailed to {', '.join(recipient_emails)}",
+        )
+        return {
+            "success": True,
+            "period": period,
+            "recipients": recipient_emails,
+            "net_tax_payable": str(net),
+            "message": f"Monthly GSTR returns for {period} emailed successfully to {', '.join(recipient_emails)}.",
+        }
+    except Exception as exc:
+        logger.exception("Failed to dispatch monthly GSTR email for %s: %s", period, exc)
+        return {
+            "success": False,
+            "error": "EMAIL_DISPATCH_FAILED",
+            "message": f"Could not dispatch GSTR email: {str(exc)}",
+        }

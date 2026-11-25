@@ -1,0 +1,40 @@
+"""
+Common utility functions for Zamirzac Solutions ERP.
+Includes geographic distance calculation (Haversine formula).
+"""
+
+import math
+from decimal import Decimal
+
+
+def haversine_distance_meters(
+    lat1: float | Decimal | str,
+    lon1: float | Decimal | str,
+    lat2: float | Decimal | str,
+    lon2: float | Decimal | str,
+) -> float:
+    """
+    Calculates the great-circle distance between two GPS coordinates in meters
+    using the Haversine formula.
+    """
+    # Convert inputs to float
+    lat1_f = float(lat1)
+    lon1_f = float(lon1)
+    lat2_f = float(lat2)
+    lon2_f = float(lon2)
+
+    # Earth radius in meters
+    earth_radius = 6371000.0
+
+    phi1 = math.radians(lat1_f)
+    phi2 = math.radians(lat2_f)
+    delta_phi = math.radians(lat2_f - lat1_f)
+    delta_lambda = math.radians(lon2_f - lon1_f)
+
+    a = (
+        math.sin(delta_phi / 2.0) ** 2
+        + math.cos(phi1) * math.cos(phi2) * (math.sin(delta_lambda / 2.0) ** 2)
+    )
+    c = 2.0 * math.atan2(math.sqrt(a), math.sqrt(1.0 - a))
+
+    return earth_radius * c

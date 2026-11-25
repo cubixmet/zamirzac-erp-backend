@@ -1,0 +1,74 @@
+"""
+Reusable abstract base models for Zamirzac Solutions ERP.
+
+Provides:
+- TimeStampedModel: Automatic created_at and updated_at tracking with database indexes.
+- AuditableModel: Tracks the user who created and last modified a record.
+- BaseERPModel: Composite abstract base for all business entities, supporting UUIDs and status.
+"""
+
+import uuid
+from django.conf import settings
+from django.db import models
+
+
+class TimeStampedModel(models.Model):
+    """
+    Abstract base model providing indexed timestamp tracking.
+    All business models inherit from this to ensure consistent audit timestamps.
+    """
+
+    created_at = models.DateTimeField(
+        auto_now_add=True, db_index=True, help_text="Timestamp when record was created"
+    )
+    updated_at = models.DateTimeField(
+        auto_now=True, help_text="Timestamp when record was last updated"
+    )
+
+    class Meta:
+        abstract = True
+        ordering = ["-created_at"]
+
+
+class AuditableModel(TimeStampedModel):
+    """
+    Abstract base model adding user attribution tracking.
+    Captures the specific user accounts responsible for creation and updates.
+    """
+
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="%(app_label)s_%(class)s_created",
+        help_text="User who created this record",
+    )
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="%(app_label)s_%(class)s_updated",
+        help_text="User who last updated this record",
+    )
+
+    class Meta:
+        abstract = True
+
+
+class BaseERPModel(AuditableModel):
+    """
+    Composite abstract base model for core business documents and master data.
+    Provides a UUID identifier option and an active/status flag.
+    """
+
+    uuid = models.UUIDField(
+        default=uuid.uuid4, editable=False, unique=True, db_index=True
+    )
+    is_active = models.BooleanField(
+        default=True, db_index=True, help_text="Soft-delete / active status flag"
+    )
+
+    class Meta:
+        abstract = True

@@ -1,0 +1,26 @@
+# Core Django & REST Framework
+Django>=5.1,<5.2
+djangorestframework>=3.15,<3.16
+django-cors-headers>=4.4,<4.5
+djangorestframework-simplejwt>=5.3,<5.4
+
+# Database Connectivity (PostgreSQL 16+)
+psycopg[binary]>=3.2,<3.3
+
+# Configuration & Security
+python-dotenv>=1.0,<1.1
+cryptography>=43.0,<51.0
+
+# Quality Assurance & Testing
+pytest>=8.3,<8.4
+pytest-django>=4.9,<4.10
+ruff>=0.6,<0.7
+
+# Asynchronous Task Queue & Scheduling
+celery>=5.4,<5.5
+redis>=5.0,<5.3
+
+# Static Files & Production WSGI Server
+whitenoise>=6.8,<7.0
+gunicorn>=23.0,<24.0; sys_platform != "win32"
+

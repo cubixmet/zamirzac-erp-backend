@@ -1,0 +1,848 @@
+"""
+API views for Quotations, Sales Orders, Sales Invoices, and Sales Returns.
+Requires appropriate Quotations or Sales module permissions.
+"""
+
+from django.db import transaction
+from django.db.models import Q
+from django.utils import timezone
+from rest_framework import status, viewsets
+from rest_framework.decorators import action
+from rest_framework.permissions import IsAuthenticated
+from rest_framework.response import Response
+
+from apps.common.permissions import HasERPModulePermission
+from apps.finance.services import (
+    post_customer_payment_to_gl,
+    post_sales_invoice_to_gl,
+)
+from apps.sales.services.email_notifications import (
+    send_batch_payment_reminders,
+    send_customer_payment_receipt_email,
+    send_payment_reminder_email,
+    send_sales_invoice_email,
+)
+from apps.sales.tasks import async_send_sales_invoice_email
+from apps.sales.services.order_fulfillment import convert_sales_order_to_invoice
+from apps.sales.models import (
+    CreditNote,
+    CustomerPayment,
+    Lead,
+    Quotation,
+    SalesAttachment,
+    SalesFollowUp,
+    SalesInvoice,
+    SalesInvoiceLine,
+    SalesOrder,
+    SalesReturn,
+    SalesSequence,
+)
+from apps.sales.serializers import (
+    CreditNoteSerializer,
+    CustomerPaymentSerializer,
+    LeadSerializer,
+    QuotationSerializer,
+    SalesAttachmentSerializer,
+    SalesFollowUpSerializer,
+    SalesInvoiceSerializer,
+    SalesOrderSerializer,
+    SalesReturnSerializer,
+)
+
+
+class QuotationViewSet(viewsets.ModelViewSet):
+    """
+    CRUD ViewSet for Quotations.
+    Requires Quotations module permissions.
+    """
+
+    queryset = (
+        Quotation.objects.select_related("customer", "branch", "assigned_owner")
+        .prefetch_related("lines__item")
+        .all()
+    )
+    serializer_class = QuotationSerializer
+    permission_classes = [IsAuthenticated, HasERPModulePermission]
+    erp_module = "Quotations"
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        status_filter = self.request.query_params.get("status")
+        customer_id = self.request.query_params.get("customer")
+        q = self.request.query_params.get("q")
+
+        if status_filter:
+            qs = qs.filter(status=status_filter)
+        if customer_id:
+            qs = qs.filter(customer_id=customer_id)
+        if q:
+            qs = qs.filter(Q(code__icontains=q) | Q(customer__name__icontains=q))
+        return qs
+
+    def get_object(self):
+        queryset = self.filter_queryset(self.get_queryset())
+        lookup = self.kwargs.get(self.lookup_url_kwarg or self.lookup_field)
+        if str(lookup).isdigit():
+            obj = queryset.filter(pk=lookup).first()
+        else:
+            obj = queryset.filter(code__iexact=lookup).first()
+        if not obj:
+            from rest_framework.exceptions import NotFound
+            raise NotFound(f"Quotation '{lookup}' not found.")
+        self.check_object_permissions(self.request, obj)
+        return obj
+
+    @action(detail=True, methods=["post"], url_path="convert")
+    def convert_to_invoice(self, request, pk=None):
+        """
+        Converts an accepted/active quotation into a sales invoice.
+        Enforces that quotation cannot be converted twice or converted from invalid states.
+        """
+        quotation = self.get_object()
+
+        if quotation.status == "Converted":
+            return Response(
+                {
+                    "success": False,
+                    "error": {
+                        "code": "ALREADY_CONVERTED",
+                        "message": f"Quotation {quotation.code} has already been converted to invoice {quotation.converted_to}.",
+                    },
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if quotation.status in ["Rejected", "Expired"]:
+            return Response(
+                {
+                    "success": False,
+                    "error": {
+                        "code": "INVALID_STATE",
+                        "message": f"Cannot convert quotation in '{quotation.status}' state.",
+                    },
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        branch_state = quotation.branch.state_code if quotation.branch else None
+        customer_state = quotation.customer.state_code
+
+        with transaction.atomic():
+            inv_code = SalesSequence.next_code("INV")
+            invoice = SalesInvoice.objects.create(
+                code=inv_code,
+                customer=quotation.customer,
+                branch=quotation.branch,
+                quotation=quotation,
+                invoice_date=timezone.now().date(),
+                status="Pending",
+                salesperson=quotation.assigned_owner,
+                notes=f"Converted from quotation {quotation.code}. {quotation.notes}".strip(),
+            )
+
+            for q_line in quotation.lines.all():
+                inv_line = SalesInvoiceLine(
+                    invoice=invoice,
+                    item=q_line.item,
+                    description=q_line.description,
+                    quantity=q_line.quantity,
+                    unit_price=q_line.unit_price,
+                    discount_percentage=q_line.discount_percentage,
+                    tax_rate=q_line.tax_rate,
+                )
+                inv_line.compute_amounts(branch_state, customer_state)
+                inv_line.save()
+
+            invoice.recalculate_totals()
+            invoice.save()
+
+            quotation.status = "Converted"
+            quotation.converted_to = invoice.code
+            quotation.save(update_fields=["status", "converted_to"])
+
+            serializer = SalesInvoiceSerializer(invoice)
+            return Response(serializer.data, status=status.HTTP_201_CREATED)
+
+
+class SalesOrderViewSet(viewsets.ModelViewSet):
+    """
+    CRUD ViewSet for Sales Orders.
+    Requires Sales module permissions.
+    """
+
+    queryset = (
+        SalesOrder.objects.select_related("customer", "quotation", "branch")
+        .prefetch_related("lines__item")
+        .all()
+    )
+    serializer_class = SalesOrderSerializer
+    permission_classes = [IsAuthenticated, HasERPModulePermission]
+    erp_module = "Sales"
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        status_filter = self.request.query_params.get("status")
+        customer_id = self.request.query_params.get("customer")
+        q = self.request.query_params.get("q")
+
+        if status_filter:
+            qs = qs.filter(status=status_filter)
+        if customer_id:
+            qs = qs.filter(customer_id=customer_id)
+        if q:
+            qs = qs.filter(Q(code__icontains=q) | Q(customer__name__icontains=q))
+        return qs
+
+    def get_object(self):
+        queryset = self.filter_queryset(self.get_queryset())
+        lookup = self.kwargs.get(self.lookup_url_kwarg or self.lookup_field)
+        if str(lookup).isdigit():
+            obj = queryset.filter(pk=lookup).first()
+        else:
+            obj = queryset.filter(code__iexact=lookup).first()
+        if not obj:
+            from rest_framework.exceptions import NotFound
+            raise NotFound(f"Sales order '{lookup}' not found.")
+        self.check_object_permissions(self.request, obj)
+        return obj
+
+    def perform_update(self, serializer):
+        prev_status = serializer.instance.status
+        order = serializer.save()
+        if prev_status != "Delivered" and order.status == "Delivered":
+            try:
+                convert_sales_order_to_invoice(order, request_user=self.request.user)
+            except Exception as exc:
+                import logging
+                logging.getLogger(__name__).warning("Delivery auto-invoice trigger failed: %s", exc)
+
+    @action(detail=True, methods=["post"], url_path="convert-to-invoice")
+    def convert_to_invoice(self, request, pk=None):
+        """
+        Converts a confirmed/delivered sales order into a tax sales invoice.
+        Executes stock reduction, GL journal entry posting, and customer email dispatch.
+        """
+        order = self.get_object()
+        from django.core.exceptions import ValidationError
+        try:
+            invoice, created = convert_sales_order_to_invoice(
+                order,
+                request_user=request.user,
+                invoice_date=request.data.get("invoice_date"),
+                due_date=request.data.get("due_date"),
+                notes=request.data.get("notes", ""),
+            )
+        except ValidationError as val_err:
+            return Response(
+                {"success": False, "error": str(val_err)},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        serializer = SalesInvoiceSerializer(invoice)
+        return Response(
+            {
+                "success": True,
+                "created": created,
+                "invoice": serializer.data,
+                "message": (
+                    f"Invoice {invoice.code} generated successfully from Sales Order {order.code}."
+                    if created
+                    else f"Sales Order {order.code} was already invoiced as {invoice.code}."
+                ),
+            },
+            status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
+        )
+
+
+class SalesInvoiceViewSet(viewsets.ModelViewSet):
+    """
+    CRUD ViewSet for Sales Invoices.
+    Requires Sales module permissions.
+    """
+
+    queryset = (
+        SalesInvoice.objects.select_related(
+            "customer", "sales_order", "quotation", "branch", "salesperson"
+        )
+        .prefetch_related("lines__item", "payments")
+        .all()
+    )
+    serializer_class = SalesInvoiceSerializer
+    permission_classes = [IsAuthenticated, HasERPModulePermission]
+    erp_module = "Sales"
+
+    def get_object(self):
+        queryset = self.filter_queryset(self.get_queryset())
+        lookup = self.kwargs.get(self.lookup_url_kwarg or self.lookup_field)
+        if str(lookup).isdigit():
+            obj = queryset.filter(pk=lookup).first()
+        else:
+            obj = queryset.filter(code__iexact=lookup).first()
+        if not obj:
+            from rest_framework.exceptions import NotFound
+            raise NotFound(f"Sales invoice '{lookup}' not found.")
+        self.check_object_permissions(self.request, obj)
+        return obj
+
+    def get_queryset(self):
+        from apps.core.non_gst import request_in_non_gst_mode
+
+        qs = super().get_queryset()
+        status_filter = self.request.query_params.get("status")
+        customer_id = self.request.query_params.get("customer")
+        q = self.request.query_params.get("q")
+
+        # Mode-scoped visibility: Normal Mode never returns Non-GST bills.
+        if request_in_non_gst_mode(self.request):
+            qs = qs.filter(is_non_gst=True)
+        else:
+            qs = qs.filter(is_non_gst=False)
+
+        if status_filter:
+            qs = qs.filter(status=status_filter)
+        if customer_id:
+            qs = qs.filter(customer_id=customer_id)
+        if q:
+            qs = qs.filter(
+                Q(code__icontains=q)
+                | Q(customer_po_ref__icontains=q)
+                | Q(customer__name__icontains=q)
+            )
+        return qs
+
+    def perform_create(self, serializer):
+        invoice = serializer.save()
+        # Non-GST bills stay off the GST-oriented GL posting and customer GST notifications.
+        if invoice.is_non_gst:
+            return
+        if invoice.status in ["Pending", "Partial", "Paid"]:
+            try:
+                post_sales_invoice_to_gl(invoice, self.request.user)
+            except Exception:
+                pass
+            invoice_id = invoice.id
+            transaction.on_commit(lambda: async_send_sales_invoice_email.delay(invoice_id))
+            try:
+                from apps.communication.tasks import dispatch_invoice_whatsapp
+                transaction.on_commit(lambda: dispatch_invoice_whatsapp.delay(invoice_id))
+            except Exception:
+                pass
+
+    def perform_update(self, serializer):
+        invoice = serializer.save()
+        if invoice.is_non_gst:
+            return
+        if invoice.status in ["Pending", "Partial", "Paid"]:
+            try:
+                post_sales_invoice_to_gl(invoice, self.request.user)
+            except Exception:
+                pass
+
+    def destroy(self, request, *args, **kwargs):
+        instance = self.get_object()
+        from apps.finance.models import JournalEntry
+        has_gl = JournalEntry.objects.filter(
+            source_document_type="SalesInvoice", source_document_id=instance.id
+        ).exists()
+        if instance.status in ["Paid", "Partial", "Pending"] or has_gl:
+            return Response(
+                {
+                    "error": {
+                        "message": "Posted or confirmed sales invoices are immutable financial records and cannot be deleted. Use a credit note or sales return instead."
+                    }
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        return super().destroy(request, *args, **kwargs)
+
+    @action(detail=True, methods=["post"], url_path="post-to-gl")
+    def post_to_gl(self, request, pk=None):
+        """Manually posts this sales invoice to the General Ledger."""
+        invoice = self.get_object()
+        if invoice.is_non_gst:
+            return Response(
+                {
+                    "error": {
+                        "message": "Non-GST bills cannot be posted to the GST general ledger."
+                    }
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        try:
+            entry = post_sales_invoice_to_gl(invoice, request.user)
+            if entry:
+                return Response({
+                    "success": True,
+                    "message": f"Successfully posted to General Ledger (Voucher: {entry.entry_number}).",
+                    "entry_number": entry.entry_number,
+                })
+            return Response({
+                "success": False,
+                "message": "Invoice total amount is zero or already posted.",
+            }, status=status.HTTP_400_BAD_REQUEST)
+        except Exception as e:
+            return Response({
+                "success": False,
+                "error": str(e),
+            }, status=status.HTTP_400_BAD_REQUEST)
+
+    @action(detail=True, methods=["post"], url_path="send-email")
+    def send_email(self, request, pk=None):
+        """Sends or re-sends this sales invoice to the customer via email."""
+        invoice = self.get_object()
+        override_email = request.data.get("email")
+        res = send_sales_invoice_email(
+            invoice,
+            recipient_email=override_email,
+            request_user=request.user,
+        )
+        if res.get("success"):
+            return Response(res, status=status.HTTP_200_OK)
+        return Response(res, status=status.HTTP_400_BAD_REQUEST)
+
+    @action(detail=True, methods=["post"], url_path="send-reminder")
+    def send_reminder(self, request, pk=None):
+        """Sends a payment overdue/balance reminder for this sales invoice to the customer."""
+        invoice = self.get_object()
+        override_email = request.data.get("email")
+        res = send_payment_reminder_email(
+            invoice,
+            recipient_email=override_email,
+            request_user=request.user,
+        )
+        if res.get("success"):
+            return Response(res, status=status.HTTP_200_OK)
+        return Response(res, status=status.HTTP_400_BAD_REQUEST)
+
+    @action(detail=False, methods=["post"], url_path="send-batch-reminders")
+    def send_batch_reminders(self, request):
+        """Sends batch payment reminders for all invoices with outstanding balances."""
+        min_balance = request.data.get("min_balance", 1.0)
+        from decimal import Decimal
+        try:
+            min_bal_dec = Decimal(str(min_balance))
+        except Exception:
+            min_bal_dec = Decimal("1.00")
+
+        res = send_batch_payment_reminders(
+            min_balance=min_bal_dec,
+            request_user=request.user,
+        )
+        return Response(res, status=status.HTTP_200_OK)
+
+
+
+
+class SalesReturnViewSet(viewsets.ModelViewSet):
+    """
+    CRUD ViewSet for Sales Returns (Credit Note Requests).
+    Requires Sales module permissions.
+    """
+
+    queryset = (
+        SalesReturn.objects.select_related("invoice", "invoice__customer")
+        .prefetch_related("lines__item")
+        .all()
+    )
+    serializer_class = SalesReturnSerializer
+    permission_classes = [IsAuthenticated, HasERPModulePermission]
+    erp_module = "Sales"
+
+    def get_object(self):
+        queryset = self.filter_queryset(self.get_queryset())
+        lookup = self.kwargs.get(self.lookup_url_kwarg or self.lookup_field)
+        if str(lookup).isdigit():
+            obj = queryset.filter(pk=lookup).first()
+        else:
+            obj = queryset.filter(code__iexact=lookup).first()
+        if not obj:
+            from rest_framework.exceptions import NotFound
+            raise NotFound(f"Sales return '{lookup}' not found.")
+        self.check_object_permissions(self.request, obj)
+        return obj
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        status_filter = self.request.query_params.get("status")
+        invoice_id = self.request.query_params.get("invoice")
+        q = self.request.query_params.get("q")
+
+        if status_filter:
+            qs = qs.filter(status=status_filter)
+        if invoice_id:
+            qs = qs.filter(invoice_id=invoice_id)
+        if q:
+            qs = qs.filter(
+                Q(code__icontains=q)
+                | Q(invoice__code__icontains=q)
+                | Q(invoice__customer__name__icontains=q)
+            )
+        return qs
+
+
+class CustomerPaymentViewSet(viewsets.ModelViewSet):
+    """
+    CRUD ViewSet for Customer Payments.
+    Requires Sales module permissions.
+    """
+
+    queryset = (
+        CustomerPayment.objects.select_related("customer", "invoice")
+        .all()
+    )
+    serializer_class = CustomerPaymentSerializer
+    permission_classes = [IsAuthenticated, HasERPModulePermission]
+    erp_module = "Sales"
+
+    def get_object(self):
+        queryset = self.filter_queryset(self.get_queryset())
+        lookup = self.kwargs.get(self.lookup_url_kwarg or self.lookup_field)
+        if str(lookup).isdigit():
+            obj = queryset.filter(pk=lookup).first()
+        else:
+            obj = queryset.filter(code__iexact=lookup).first()
+        if not obj:
+            from rest_framework.exceptions import NotFound
+            raise NotFound(f"Customer payment '{lookup}' not found.")
+        self.check_object_permissions(self.request, obj)
+        return obj
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        status_filter = self.request.query_params.get("status")
+        customer_id = self.request.query_params.get("customer")
+        invoice_id = self.request.query_params.get("invoice")
+        q = self.request.query_params.get("q")
+
+        if status_filter:
+            qs = qs.filter(status=status_filter)
+        if customer_id:
+            qs = qs.filter(customer_id=customer_id)
+        if invoice_id:
+            qs = qs.filter(invoice_id=invoice_id)
+        if q:
+            qs = qs.filter(
+                Q(code__icontains=q)
+                | Q(customer__name__icontains=q)
+                | Q(invoice__code__icontains=q)
+                | Q(reference_number__icontains=q)
+            )
+        return qs
+
+    def _handle_cleared_payment(self, payment):
+        try:
+            post_customer_payment_to_gl(payment, self.request.user)
+        except Exception:
+            pass
+
+        from apps.core.models import SystemSetting
+        sales_setting = SystemSetting.objects.filter(section="sales").first()
+        setting_data = sales_setting.data if sales_setting and sales_setting.data else {}
+        auto_receipt = setting_data.get("auto_send_payment_receipt", True)
+
+        if auto_receipt:
+            try:
+                send_customer_payment_receipt_email(payment, request_user=self.request.user)
+            except Exception:
+                pass
+            try:
+                from apps.communication.tasks import dispatch_payment_receipt_whatsapp
+                dispatch_payment_receipt_whatsapp.delay(payment.id)
+            except Exception:
+                pass
+
+    def perform_create(self, serializer):
+        payment = serializer.save()
+        if payment.status == "Cleared":
+            self._handle_cleared_payment(payment)
+
+    def perform_update(self, serializer):
+        payment = serializer.save()
+        if payment.status == "Cleared":
+            self._handle_cleared_payment(payment)
+
+    @action(detail=True, methods=["post"], url_path="post-to-gl")
+    def post_to_gl(self, request, pk=None):
+        """Manually posts this customer payment receipt to the General Ledger."""
+        payment = self.get_object()
+        try:
+            entry = post_customer_payment_to_gl(payment, request.user)
+            if entry:
+                return Response({
+                    "success": True,
+                    "message": f"Successfully posted to General Ledger (Voucher: {entry.entry_number}).",
+                    "entry_number": entry.entry_number,
+                })
+            return Response({
+                "success": False,
+                "message": "Payment is not cleared or already posted.",
+            }, status=status.HTTP_400_BAD_REQUEST)
+        except Exception as e:
+            return Response({
+                "success": False,
+                "error": str(e),
+            }, status=status.HTTP_400_BAD_REQUEST)
+
+    @action(detail=True, methods=["post"], url_path="send-receipt")
+    def send_receipt(self, request, pk=None):
+        """Sends or re-sends official payment receipt to the customer via email."""
+        payment = self.get_object()
+        override_email = request.data.get("email")
+        res = send_customer_payment_receipt_email(
+            payment,
+            recipient_email=override_email,
+            request_user=request.user,
+        )
+        if res.get("success"):
+            return Response(res, status=status.HTTP_200_OK)
+        return Response(res, status=status.HTTP_400_BAD_REQUEST)
+
+
+
+class CreditNoteViewSet(viewsets.ModelViewSet):
+    """
+    CRUD ViewSet for Credit Notes.
+    Requires Sales module permissions.
+    """
+
+    queryset = (
+        CreditNote.objects.select_related("customer", "invoice", "sales_return")
+        .all()
+    )
+    serializer_class = CreditNoteSerializer
+    permission_classes = [IsAuthenticated, HasERPModulePermission]
+    erp_module = "Sales"
+
+    def get_object(self):
+        queryset = self.filter_queryset(self.get_queryset())
+        lookup = self.kwargs.get(self.lookup_url_kwarg or self.lookup_field)
+        if str(lookup).isdigit():
+            obj = queryset.filter(pk=lookup).first()
+        else:
+            obj = queryset.filter(code__iexact=lookup).first()
+        if not obj:
+            from rest_framework.exceptions import NotFound
+            raise NotFound(f"Credit note '{lookup}' not found.")
+        self.check_object_permissions(self.request, obj)
+        return obj
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        status_filter = self.request.query_params.get("status")
+        customer_id = self.request.query_params.get("customer")
+        invoice_id = self.request.query_params.get("invoice")
+        q = self.request.query_params.get("q")
+
+        if status_filter:
+            qs = qs.filter(status=status_filter)
+        if customer_id:
+            qs = qs.filter(customer_id=customer_id)
+        if invoice_id:
+            qs = qs.filter(invoice_id=invoice_id)
+        if q:
+            qs = qs.filter(
+                Q(code__icontains=q)
+                | Q(customer__name__icontains=q)
+                | Q(invoice__code__icontains=q)
+                | Q(reason__icontains=q)
+            )
+        return qs
+
+
+class SalesAttachmentViewSet(viewsets.ModelViewSet):
+    """
+    CRUD ViewSet for Sales Attachments.
+    Requires Sales module permissions.
+    """
+
+    queryset = (
+        SalesAttachment.objects.select_related("customer", "invoice")
+        .all()
+    )
+    serializer_class = SalesAttachmentSerializer
+    permission_classes = [IsAuthenticated, HasERPModulePermission]
+    erp_module = "Sales"
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        category = self.request.query_params.get("category")
+        customer_id = self.request.query_params.get("customer")
+        invoice_id = self.request.query_params.get("invoice")
+        q = self.request.query_params.get("q")
+
+        if category:
+            qs = qs.filter(category=category)
+        if customer_id:
+            qs = qs.filter(customer_id=customer_id)
+        if invoice_id:
+            qs = qs.filter(invoice_id=invoice_id)
+        if q:
+            qs = qs.filter(
+                Q(code__icontains=q)
+                | Q(name__icontains=q)
+                | Q(customer__name__icontains=q)
+                | Q(invoice__code__icontains=q)
+                | Q(record_ref__icontains=q)
+            )
+        return qs
+
+
+class LeadViewSet(viewsets.ModelViewSet):
+    """
+    CRUD ViewSet for CRM Leads.
+    Allows managing sales pipeline stages and converting leads into customers.
+    """
+
+    queryset = Lead.objects.select_related("customer").all()
+    serializer_class = LeadSerializer
+    permission_classes = [IsAuthenticated, HasERPModulePermission]
+    erp_modules = ["CRM", "Sales"]
+
+    def get_object(self):
+        lookup = self.kwargs.get("pk")
+        if lookup and lookup.isdigit():
+            obj = Lead.objects.filter(pk=int(lookup)).first()
+            if obj:
+                return obj
+        obj = Lead.objects.filter(code=lookup).first()
+        if obj:
+            return obj
+        return super().get_object()
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        stage = self.request.query_params.get("stage")
+        lead_type = self.request.query_params.get("type") or self.request.query_params.get("lead_type")
+        owner = self.request.query_params.get("owner")
+        q = self.request.query_params.get("q")
+
+        if stage:
+            qs = qs.filter(stage=stage)
+        if lead_type:
+            qs = qs.filter(lead_type=lead_type)
+        if owner:
+            qs = qs.filter(owner__icontains=owner)
+        if q:
+            qs = qs.filter(
+                Q(code__icontains=q)
+                | Q(name__icontains=q)
+                | Q(org__icontains=q)
+                | Q(city__icontains=q)
+                | Q(phone__icontains=q)
+                | Q(owner__icontains=q)
+            )
+        return qs
+
+    @action(detail=True, methods=["post", "patch"], url_path="move-stage")
+    def move_stage(self, request, pk=None):
+        """Quick endpoint to transition lead pipeline stage."""
+        lead = self.get_object()
+        new_stage = request.data.get("stage")
+        if not new_stage:
+            return Response({"error": "Stage is required"}, status=status.HTTP_400_BAD_REQUEST)
+        valid_stages = [s[0] for s in Lead.STAGE_CHOICES]
+        if new_stage not in valid_stages:
+            return Response(
+                {"error": f"Invalid stage. Choices: {valid_stages}"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        lead.stage = new_stage
+        lead.save(update_fields=["stage", "updated_at"])
+        return Response(LeadSerializer(lead).data)
+
+    @action(detail=True, methods=["post"], url_path="convert-to-customer")
+    def convert_to_customer(self, request, pk=None):
+        """Converts lead into active Customer party."""
+        from apps.parties.models import Customer
+        from apps.parties.serializers import CustomerSerializer
+
+        lead = self.get_object()
+        if lead.customer:
+            return Response(
+                {"message": "Lead already converted", "customer": CustomerSerializer(lead.customer).data},
+                status=status.HTTP_200_OK,
+            )
+
+        with transaction.atomic():
+            from django.contrib.auth import get_user_model
+            User = get_user_model()
+            matched_owner = User.objects.filter(name__icontains=lead.owner).first()
+
+            code = SalesSequence.next_code("CUS")
+            customer = Customer.objects.create(
+                code=code,
+                name=lead.org,
+                customer_type=lead.lead_type if lead.lead_type in ["School", "College", "Institution", "Business", "Distributor", "Individual"] else "Business",
+                contact_person=lead.name,
+                phone=lead.phone,
+                city=lead.city,
+                state="Kerala",
+                assigned_owner=matched_owner,
+                status="Active",
+            )
+            lead.customer = customer
+            lead.stage = "Converted"
+            lead.save(update_fields=["customer", "stage", "updated_at"])
+
+        return Response(
+            {
+                "message": f"Lead {lead.org} converted to customer {customer.code}",
+                "customer": CustomerSerializer(customer).data,
+                "lead": LeadSerializer(lead).data,
+            },
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class SalesFollowUpViewSet(viewsets.ModelViewSet):
+    """
+    CRUD ViewSet for CRM Follow-up tasks.
+    """
+
+    queryset = SalesFollowUp.objects.select_related("lead").all()
+    serializer_class = SalesFollowUpSerializer
+    permission_classes = [IsAuthenticated, HasERPModulePermission]
+    erp_modules = ["CRM", "Sales"]
+
+    def get_object(self):
+        lookup = self.kwargs.get("pk")
+        if lookup and lookup.isdigit():
+            obj = SalesFollowUp.objects.filter(pk=int(lookup)).first()
+            if obj:
+                return obj
+        obj = SalesFollowUp.objects.filter(code=lookup).first()
+        if obj:
+            return obj
+        return super().get_object()
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        status_param = self.request.query_params.get("status")
+        follow_type = self.request.query_params.get("type") or self.request.query_params.get("follow_up_type")
+        assigned = self.request.query_params.get("assigned")
+        q = self.request.query_params.get("q")
+
+        if status_param:
+            qs = qs.filter(status=status_param)
+        if follow_type:
+            qs = qs.filter(follow_up_type=follow_type)
+        if assigned:
+            qs = qs.filter(assigned__icontains=assigned)
+        if q:
+            qs = qs.filter(
+                Q(code__icontains=q)
+                | Q(customer__icontains=q)
+                | Q(contact__icontains=q)
+                | Q(notes__icontains=q)
+                | Q(assigned__icontains=q)
+            )
+        return qs
+
+    @action(detail=True, methods=["post", "patch"], url_path="mark-complete")
+    def mark_complete(self, request, pk=None):
+        """Marks a follow-up task as Completed."""
+        follow_up = self.get_object()
+        follow_up.status = "Completed"
+        follow_up.save(update_fields=["status", "updated_at"])
+        return Response(SalesFollowUpSerializer(follow_up).data)
+

@@ -1,0 +1,1030 @@
+"""
+Serializers for Quotations, Sales Orders, Sales Invoices, and Sales Returns.
+Enforces strict server-side Decimal computations, GST splits, and return quantity limits.
+"""
+
+from decimal import Decimal
+from django.db import transaction
+from django.db.models import Sum
+from rest_framework import serializers
+
+from apps.core.models import Company
+from apps.sales.models import (
+    CreditNote,
+    CustomerPayment,
+    Lead,
+    Quotation,
+    QuotationLine,
+    SalesAttachment,
+    SalesFollowUp,
+    SalesInvoice,
+    SalesInvoiceLine,
+    SalesOrder,
+    SalesOrderLine,
+    SalesReturn,
+    SalesReturnLine,
+    SalesSequence,
+)
+
+
+class QuotationLineSerializer(serializers.ModelSerializer):
+    """Serializes quotation item lines."""
+
+    item_code = serializers.CharField(source="item.code", read_only=True)
+    item_name = serializers.CharField(source="item.name", read_only=True)
+
+    class Meta:
+        model = QuotationLine
+        fields = [
+            "id",
+            "item",
+            "item_code",
+            "item_name",
+            "description",
+            "quantity",
+            "unit_price",
+            "discount_percentage",
+            "tax_rate",
+            "gross_amount",
+            "discount_amount",
+            "taxable_amount",
+            "tax_amount",
+            "cgst_amount",
+            "sgst_amount",
+            "igst_amount",
+            "line_total",
+        ]
+        read_only_fields = [
+            "id",
+            "gross_amount",
+            "discount_amount",
+            "taxable_amount",
+            "tax_amount",
+            "cgst_amount",
+            "sgst_amount",
+            "igst_amount",
+            "line_total",
+        ]
+
+
+class QuotationSerializer(serializers.ModelSerializer):
+    """Serializes quotations with nested lines and atomic total aggregation."""
+
+    customer_name = serializers.CharField(source="customer.name", read_only=True)
+    code = serializers.CharField(required=False, allow_blank=True)
+    lines = QuotationLineSerializer(many=True, required=False)
+
+    class Meta:
+        model = Quotation
+        fields = [
+            "id",
+            "uuid",
+            "code",
+            "customer",
+            "customer_name",
+            "branch",
+            "quotation_date",
+            "valid_till",
+            "status",
+            "assigned_owner",
+            "terms",
+            "notes",
+            "converted_to",
+            "gross_amount",
+            "discount_amount",
+            "taxable_amount",
+            "tax_amount",
+            "cgst_amount",
+            "sgst_amount",
+            "igst_amount",
+            "total_amount",
+            "lines",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = [
+            "id",
+            "uuid",
+            "gross_amount",
+            "discount_amount",
+            "taxable_amount",
+            "tax_amount",
+            "cgst_amount",
+            "sgst_amount",
+            "igst_amount",
+            "total_amount",
+            "created_at",
+            "updated_at",
+        ]
+
+    def validate_code(self, value):
+        if value:
+            code = value.strip().upper()
+            qs = Quotation.objects.filter(code=code)
+            if self.instance:
+                qs = qs.exclude(pk=self.instance.pk)
+            if qs.exists():
+                raise serializers.ValidationError(
+                    f"Quotation with code '{code}' already exists."
+                )
+            return code
+        return value
+
+    def _resolve_states(self, branch, customer):
+        branch_state = None
+        if branch and branch.state_code:
+            branch_state = branch.state_code
+        else:
+            comp = Company.objects.first()
+            if comp and comp.state_code:
+                branch_state = comp.state_code
+
+        customer_state = customer.state_code if customer else None
+        return branch_state, customer_state
+
+    def create(self, validated_data):
+        lines_data = validated_data.pop("lines", [])
+        code = validated_data.get("code")
+        if not code:
+            code = SalesSequence.next_code("QT")
+            validated_data["code"] = code
+
+        branch = validated_data.get("branch")
+        customer = validated_data.get("customer")
+        branch_state, customer_state = self._resolve_states(branch, customer)
+
+        with transaction.atomic():
+            quote = Quotation.objects.create(**validated_data)
+            for line_data in lines_data:
+                line = QuotationLine(quotation=quote, **line_data)
+                line.compute_amounts(branch_state, customer_state)
+                line.save()
+
+            quote.recalculate_totals()
+            quote.save()
+            return quote
+
+    def update(self, instance, validated_data):
+        lines_data = validated_data.pop("lines", None)
+        for attr, value in validated_data.items():
+            setattr(instance, attr, value)
+
+        branch_state, customer_state = self._resolve_states(
+            instance.branch, instance.customer
+        )
+
+        with transaction.atomic():
+            instance.save()
+            if lines_data is not None:
+                instance.lines.all().delete()
+                for line_data in lines_data:
+                    line = QuotationLine(quotation=instance, **line_data)
+                    line.compute_amounts(branch_state, customer_state)
+                    line.save()
+
+            instance.recalculate_totals()
+            instance.save()
+            return instance
+
+
+class SalesOrderLineSerializer(serializers.ModelSerializer):
+    """Serializes sales order item lines."""
+
+    item_code = serializers.CharField(source="item.code", read_only=True)
+    item_name = serializers.CharField(source="item.name", read_only=True)
+
+    class Meta:
+        model = SalesOrderLine
+        fields = [
+            "id",
+            "item",
+            "item_code",
+            "item_name",
+            "description",
+            "quantity",
+            "unit_price",
+            "discount_percentage",
+            "tax_rate",
+            "gross_amount",
+            "discount_amount",
+            "taxable_amount",
+            "tax_amount",
+            "cgst_amount",
+            "sgst_amount",
+            "igst_amount",
+            "line_total",
+        ]
+        read_only_fields = [
+            "id",
+            "gross_amount",
+            "discount_amount",
+            "taxable_amount",
+            "tax_amount",
+            "cgst_amount",
+            "sgst_amount",
+            "igst_amount",
+            "line_total",
+        ]
+
+
+class SalesOrderSerializer(serializers.ModelSerializer):
+    """Serializes sales orders with nested lines."""
+
+    customer_name = serializers.CharField(source="customer.name", read_only=True)
+    code = serializers.CharField(required=False, allow_blank=True)
+    lines = SalesOrderLineSerializer(many=True, required=False)
+
+    class Meta:
+        model = SalesOrder
+        fields = [
+            "id",
+            "uuid",
+            "code",
+            "customer",
+            "customer_name",
+            "quotation",
+            "branch",
+            "order_date",
+            "delivery_date",
+            "status",
+            "notes",
+            "gross_amount",
+            "discount_amount",
+            "taxable_amount",
+            "tax_amount",
+            "cgst_amount",
+            "sgst_amount",
+            "igst_amount",
+            "total_amount",
+            "lines",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = [
+            "id",
+            "uuid",
+            "gross_amount",
+            "discount_amount",
+            "taxable_amount",
+            "tax_amount",
+            "cgst_amount",
+            "sgst_amount",
+            "igst_amount",
+            "total_amount",
+            "created_at",
+            "updated_at",
+        ]
+
+    def validate_code(self, value):
+        if value:
+            code = value.strip().upper()
+            qs = SalesOrder.objects.filter(code=code)
+            if self.instance:
+                qs = qs.exclude(pk=self.instance.pk)
+            if qs.exists():
+                raise serializers.ValidationError(
+                    f"Sales order with code '{code}' already exists."
+                )
+            return code
+        return value
+
+    def _resolve_states(self, branch, customer):
+        branch_state = None
+        if branch and branch.state_code:
+            branch_state = branch.state_code
+        else:
+            comp = Company.objects.first()
+            if comp and comp.state_code:
+                branch_state = comp.state_code
+
+        customer_state = customer.state_code if customer else None
+        return branch_state, customer_state
+
+    def create(self, validated_data):
+        lines_data = validated_data.pop("lines", [])
+        code = validated_data.get("code")
+        if not code:
+            code = SalesSequence.next_code("SO")
+            validated_data["code"] = code
+
+        branch = validated_data.get("branch")
+        customer = validated_data.get("customer")
+        branch_state, customer_state = self._resolve_states(branch, customer)
+
+        with transaction.atomic():
+            order = SalesOrder.objects.create(**validated_data)
+            for line_data in lines_data:
+                line = SalesOrderLine(order=order, **line_data)
+                line.compute_amounts(branch_state, customer_state)
+                line.save()
+
+            order.recalculate_totals()
+            order.save()
+            return order
+
+    def update(self, instance, validated_data):
+        lines_data = validated_data.pop("lines", None)
+        for attr, value in validated_data.items():
+            setattr(instance, attr, value)
+
+        branch_state, customer_state = self._resolve_states(
+            instance.branch, instance.customer
+        )
+
+        with transaction.atomic():
+            instance.save()
+            if lines_data is not None:
+                instance.lines.all().delete()
+                for line_data in lines_data:
+                    line = SalesOrderLine(order=instance, **line_data)
+                    line.compute_amounts(branch_state, customer_state)
+                    line.save()
+
+            instance.recalculate_totals()
+            instance.save()
+            return instance
+
+
+class SalesInvoiceLineSerializer(serializers.ModelSerializer):
+    """Serializes sales invoice item lines."""
+
+    item_code = serializers.CharField(source="item.code", read_only=True)
+    item_name = serializers.CharField(source="item.name", read_only=True)
+
+    class Meta:
+        model = SalesInvoiceLine
+        fields = [
+            "id",
+            "item",
+            "item_code",
+            "item_name",
+            "description",
+            "quantity",
+            "unit_price",
+            "discount_percentage",
+            "tax_rate",
+            "gross_amount",
+            "discount_amount",
+            "taxable_amount",
+            "tax_amount",
+            "cgst_amount",
+            "sgst_amount",
+            "igst_amount",
+            "line_total",
+        ]
+        read_only_fields = [
+            "id",
+            "gross_amount",
+            "discount_amount",
+            "taxable_amount",
+            "tax_amount",
+            "cgst_amount",
+            "sgst_amount",
+            "igst_amount",
+            "line_total",
+        ]
+
+
+class InvoicePaymentSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = CustomerPayment
+        fields = [
+            "id",
+            "code",
+            "payment_date",
+            "amount",
+            "payment_mode",
+            "reference_number",
+            "status",
+        ]
+
+
+class SalesInvoiceSerializer(serializers.ModelSerializer):
+    """
+    Serializes Sales Invoices with payment calculations, balance tracking,
+    and overpayment prevention.
+    """
+
+    customer_name = serializers.CharField(source="customer.name", read_only=True)
+    customer_contact = serializers.CharField(
+        source="customer.contact_person", read_only=True
+    )
+    customer_email = serializers.CharField(source="customer.email", read_only=True)
+    customer_phone = serializers.CharField(source="customer.phone", read_only=True)
+    customer_gstin = serializers.CharField(source="customer.gstin", read_only=True)
+    customer_city = serializers.CharField(source="customer.city", read_only=True)
+    customer_address = serializers.CharField(
+        source="customer.billing_address", read_only=True
+    )
+    code = serializers.CharField(required=False, allow_blank=True)
+    lines = SalesInvoiceLineSerializer(many=True, required=False)
+    payments = InvoicePaymentSerializer(many=True, read_only=True)
+
+    class Meta:
+        model = SalesInvoice
+        fields = [
+            "id",
+            "uuid",
+            "code",
+            "customer",
+            "customer_name",
+            "customer_contact",
+            "customer_email",
+            "customer_phone",
+            "customer_gstin",
+            "customer_city",
+            "customer_address",
+            "sales_order",
+            "quotation",
+            "branch",
+            "customer_po_ref",
+            "invoice_date",
+            "due_date",
+            "status",
+            "salesperson",
+            "gross_amount",
+            "discount_amount",
+            "taxable_amount",
+            "tax_amount",
+            "cgst_amount",
+            "sgst_amount",
+            "igst_amount",
+            "total_amount",
+            "received_amount",
+            "balance_amount",
+            "last_reminder_sent_at",
+            "reminder_count",
+            "is_non_gst",
+            "notes",
+            "lines",
+            "payments",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = [
+            "id",
+            "uuid",
+            "gross_amount",
+            "discount_amount",
+            "taxable_amount",
+            "tax_amount",
+            "cgst_amount",
+            "sgst_amount",
+            "igst_amount",
+            "total_amount",
+            "balance_amount",
+            "last_reminder_sent_at",
+            "reminder_count",
+            "created_at",
+            "updated_at",
+        ]
+
+    def validate_code(self, value):
+        if value:
+            code = value.strip().upper()
+            qs = SalesInvoice.objects.filter(code=code)
+            if self.instance:
+                qs = qs.exclude(pk=self.instance.pk)
+            if qs.exists():
+                raise serializers.ValidationError(
+                    f"Sales invoice with code '{code}' already exists."
+                )
+            return code
+        return value
+
+    def validate(self, attrs):
+        rec = attrs.get(
+            "received_amount",
+            getattr(self.instance, "received_amount", Decimal("0.00")),
+        )
+        if rec < Decimal("0.00"):
+            raise serializers.ValidationError(
+                {"received_amount": "Received amount cannot be negative."}
+            )
+
+        request = self.context.get("request")
+        from apps.core.non_gst import request_in_non_gst_mode
+
+        in_non_gst = bool(request and request_in_non_gst_mode(request))
+        requested_non_gst = attrs.get(
+            "is_non_gst",
+            getattr(self.instance, "is_non_gst", False) if self.instance else False,
+        )
+
+        if requested_non_gst and not in_non_gst:
+            raise serializers.ValidationError(
+                {
+                    "is_non_gst": "Non-GST bills can only be created or edited while Non-GST Mode is active."
+                }
+            )
+
+        if in_non_gst:
+            # Force Non-GST categorization and zero tax while mode is active.
+            attrs["is_non_gst"] = True
+        elif "is_non_gst" not in attrs and not self.instance:
+            attrs["is_non_gst"] = False
+
+        return attrs
+
+    def _resolve_states(self, branch, customer):
+        branch_state = None
+        if branch and branch.state_code:
+            branch_state = branch.state_code
+        else:
+            comp = Company.objects.first()
+            if comp and comp.state_code:
+                branch_state = comp.state_code
+
+        customer_state = customer.state_code if customer else None
+        return branch_state, customer_state
+
+    def _prepare_line_data(self, line_data, *, is_non_gst: bool):
+        data = dict(line_data)
+        if is_non_gst:
+            data["tax_rate"] = Decimal("0.00")
+        return data
+
+    def create(self, validated_data):
+        lines_data = validated_data.pop("lines", [])
+        is_non_gst = bool(validated_data.get("is_non_gst", False))
+        code = validated_data.get("code")
+        if not code:
+            code = SalesSequence.next_code("NG" if is_non_gst else "INV")
+            validated_data["code"] = code
+
+        branch = validated_data.get("branch")
+        customer = validated_data.get("customer")
+        branch_state, customer_state = self._resolve_states(branch, customer)
+
+        with transaction.atomic():
+            invoice = SalesInvoice.objects.create(**validated_data)
+            for line_data in lines_data:
+                prepared = self._prepare_line_data(line_data, is_non_gst=is_non_gst)
+                line = SalesInvoiceLine(invoice=invoice, **prepared)
+                line.compute_amounts(branch_state, customer_state)
+                line.save()
+
+            invoice.recalculate_totals()
+            if invoice.received_amount > invoice.total_amount:
+                raise serializers.ValidationError(
+                    {
+                        "received_amount": f"Received amount ({invoice.received_amount}) cannot exceed total invoice amount ({invoice.total_amount})."
+                    }
+                )
+            invoice.save()
+            return invoice
+
+    def update(self, instance, validated_data):
+        lines_data = validated_data.pop("lines", None)
+        # Never flip GST ↔ Non-GST after creation.
+        validated_data.pop("is_non_gst", None)
+        is_non_gst = bool(instance.is_non_gst)
+
+        for attr, value in validated_data.items():
+            setattr(instance, attr, value)
+
+        branch_state, customer_state = self._resolve_states(
+            instance.branch, instance.customer
+        )
+
+        with transaction.atomic():
+            instance.save()
+            if lines_data is not None:
+                instance.lines.all().delete()
+                for line_data in lines_data:
+                    prepared = self._prepare_line_data(line_data, is_non_gst=is_non_gst)
+                    line = SalesInvoiceLine(invoice=instance, **prepared)
+                    line.compute_amounts(branch_state, customer_state)
+                    line.save()
+
+            instance.recalculate_totals()
+            if instance.received_amount > instance.total_amount:
+                raise serializers.ValidationError(
+                    {
+                        "received_amount": f"Received amount ({instance.received_amount}) cannot exceed total invoice amount ({instance.total_amount})."
+                    }
+                )
+            instance.save()
+            return instance
+
+
+class SalesReturnLineSerializer(serializers.ModelSerializer):
+    """Serializes sales return item lines."""
+
+    item_code = serializers.CharField(source="item.code", read_only=True)
+    item_name = serializers.CharField(source="item.name", read_only=True)
+
+    class Meta:
+        model = SalesReturnLine
+        fields = [
+            "id",
+            "item",
+            "item_code",
+            "item_name",
+            "quantity",
+            "unit_price",
+            "tax_rate",
+            "tax_amount",
+            "line_total",
+            "reason",
+        ]
+        read_only_fields = [
+            "id",
+            "tax_amount",
+            "line_total",
+        ]
+
+
+class SalesReturnSerializer(serializers.ModelSerializer):
+    """
+    Serializes Sales Returns and strictly validates returnable quantities against the original invoice.
+    """
+
+    invoice_code = serializers.CharField(source="invoice.code", read_only=True)
+    customer_name = serializers.CharField(
+        source="invoice.customer.name", read_only=True
+    )
+    code = serializers.CharField(required=False, allow_blank=True)
+    lines = SalesReturnLineSerializer(many=True, required=False)
+
+    class Meta:
+        model = SalesReturn
+        fields = [
+            "id",
+            "uuid",
+            "code",
+            "invoice",
+            "invoice_code",
+            "customer_name",
+            "return_date",
+            "reason",
+            "status",
+            "total_amount",
+            "notes",
+            "lines",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = [
+            "id",
+            "uuid",
+            "total_amount",
+            "created_at",
+            "updated_at",
+        ]
+
+    def validate_code(self, value):
+        if value:
+            code = value.strip().upper()
+            qs = SalesReturn.objects.filter(code=code)
+            if self.instance:
+                qs = qs.exclude(pk=self.instance.pk)
+            if qs.exists():
+                raise serializers.ValidationError(
+                    f"Sales return with code '{code}' already exists."
+                )
+            return code
+        return value
+
+    def validate(self, attrs):
+        invoice = attrs.get("invoice", getattr(self.instance, "invoice", None))
+        if not invoice:
+            raise serializers.ValidationError(
+                {"invoice": "Original sales invoice is required."}
+            )
+
+        if invoice.status == "Draft":
+            raise serializers.ValidationError(
+                {
+                    "invoice": "Cannot create returns against a Draft invoice. Invoice must be confirmed or active."
+                }
+            )
+
+        return attrs
+
+    def _validate_return_lines(self, invoice, lines_data, instance=None):
+        active_statuses = ["Pending", "Approved"]
+
+        for line_data in lines_data:
+            item = line_data["item"]
+            qty = line_data["quantity"]
+
+            if qty <= Decimal("0.0000"):
+                raise serializers.ValidationError(
+                    {
+                        "lines": f"Return quantity for item {item.code} must be strictly greater than zero."
+                    }
+                )
+
+            inv_lines = invoice.lines.filter(item=item)
+            if not inv_lines.exists():
+                raise serializers.ValidationError(
+                    {
+                        "lines": f"Item {item.code} ({item.name}) was not invoiced on {invoice.code}."
+                    }
+                )
+
+            invoiced_qty = inv_lines.aggregate(t=Sum("quantity"))["t"] or Decimal(
+                "0.00"
+            )
+
+            existing_returns_qs = SalesReturnLine.objects.filter(
+                return_order__invoice=invoice,
+                item=item,
+                return_order__status__in=active_statuses,
+            )
+            if instance:
+                existing_returns_qs = existing_returns_qs.exclude(return_order=instance)
+
+            previously_returned = existing_returns_qs.aggregate(t=Sum("quantity"))[
+                "t"
+            ] or Decimal("0.00")
+            remaining = invoiced_qty - previously_returned
+
+            if qty > remaining:
+                raise serializers.ValidationError(
+                    {
+                        "lines": f"Requested return quantity {qty} exceeds remaining returnable quantity {remaining} for item {item.code}."
+                    }
+                )
+
+    def create(self, validated_data):
+        lines_data = validated_data.pop("lines", [])
+        code = validated_data.get("code")
+        if not code:
+            code = SalesSequence.next_code("SR")
+            validated_data["code"] = code
+
+        invoice = validated_data["invoice"]
+
+        with transaction.atomic():
+            self._validate_return_lines(invoice, lines_data)
+            return_order = SalesReturn.objects.create(**validated_data)
+
+            for line_data in lines_data:
+                line = SalesReturnLine(return_order=return_order, **line_data)
+                line.compute_amounts()
+                line.save()
+
+            return_order.recalculate_totals()
+            return_order.save()
+            return return_order
+
+    def update(self, instance, validated_data):
+        lines_data = validated_data.pop("lines", None)
+        for attr, value in validated_data.items():
+            setattr(instance, attr, value)
+
+        invoice = instance.invoice
+
+        with transaction.atomic():
+            if lines_data is not None:
+                self._validate_return_lines(invoice, lines_data, instance=instance)
+                instance.lines.all().delete()
+                for line_data in lines_data:
+                    line = SalesReturnLine(return_order=instance, **line_data)
+                    line.compute_amounts()
+                    line.save()
+
+            instance.recalculate_totals()
+            instance.save()
+            return instance
+
+
+class CustomerPaymentSerializer(serializers.ModelSerializer):
+    """Serializes customer payment receipts against invoices."""
+
+    customer_name = serializers.CharField(source="customer.name", read_only=True)
+    invoice_code = serializers.CharField(source="invoice.code", read_only=True)
+    code = serializers.CharField(required=False, allow_blank=True)
+
+    class Meta:
+        model = CustomerPayment
+        fields = [
+            "id",
+            "code",
+            "customer",
+            "customer_name",
+            "invoice",
+            "invoice_code",
+            "payment_date",
+            "amount",
+            "payment_mode",
+            "reference_number",
+            "status",
+            "notes",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = ["id", "created_at", "updated_at"]
+
+    def validate(self, attrs):
+        amount = attrs.get("amount")
+        invoice = attrs.get("invoice")
+        if amount is not None and amount <= Decimal("0.00"):
+            raise serializers.ValidationError({"amount": "Payment amount must be greater than zero."})
+        if invoice and amount:
+            # Overpayment protection
+            if amount > invoice.balance_amount:
+                raise serializers.ValidationError(
+                    {"amount": f"Payment amount ({amount}) cannot exceed remaining balance ({invoice.balance_amount})."}
+                )
+        return attrs
+
+    def create(self, validated_data):
+        code = validated_data.get("code")
+        if not code:
+            code = SalesSequence.next_code("RCPT")
+            validated_data["code"] = code
+
+        with transaction.atomic():
+            payment = super().create(validated_data)
+            if payment.invoice and payment.status == "Cleared":
+                inv = payment.invoice
+                inv.received_amount = (inv.received_amount or Decimal("0.00")) + payment.amount
+                inv.balance_amount = max(Decimal("0.00"), inv.total_amount - inv.received_amount)
+                if inv.balance_amount == Decimal("0.00"):
+                    inv.status = "Paid"
+                elif inv.received_amount > Decimal("0.00"):
+                    inv.status = "Partial"
+                inv.save(update_fields=["received_amount", "balance_amount", "status"])
+            return payment
+
+
+class CreditNoteSerializer(serializers.ModelSerializer):
+    """Serializes credit notes issued to customers."""
+
+    customer_name = serializers.CharField(source="customer.name", read_only=True)
+    invoice_code = serializers.CharField(source="invoice.code", read_only=True)
+    sales_return_code = serializers.CharField(source="sales_return.code", read_only=True)
+    code = serializers.CharField(required=False, allow_blank=True)
+
+    class Meta:
+        model = CreditNote
+        fields = [
+            "id",
+            "code",
+            "customer",
+            "customer_name",
+            "invoice",
+            "invoice_code",
+            "sales_return",
+            "sales_return_code",
+            "note_date",
+            "amount",
+            "adjusted_amount",
+            "status",
+            "reason",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = ["id", "created_at", "updated_at"]
+
+    def create(self, validated_data):
+        code = validated_data.get("code")
+        if not code:
+            code = SalesSequence.next_code("CN")
+            validated_data["code"] = code
+        return super().create(validated_data)
+
+
+class SalesAttachmentSerializer(serializers.ModelSerializer):
+    """Serializes files and delivery proofs linked to sales."""
+
+    customer_name = serializers.CharField(source="customer.name", read_only=True)
+    invoice_code = serializers.CharField(source="invoice.code", read_only=True)
+    code = serializers.CharField(required=False, allow_blank=True)
+
+    class Meta:
+        model = SalesAttachment
+
+        fields = [
+            "id",
+            "code",
+            "name",
+            "file_type",
+            "file_size",
+            "category",
+            "customer",
+            "customer_name",
+            "invoice",
+            "invoice_code",
+            "record_ref",
+            "uploaded_by",
+            "created_at",
+        ]
+        read_only_fields = ["id", "created_at"]
+
+    def create(self, validated_data):
+        code = validated_data.get("code")
+        if not code:
+            code = SalesSequence.next_code("ATT")
+            validated_data["code"] = code
+        return super().create(validated_data)
+
+
+class LeadSerializer(serializers.ModelSerializer):
+    """
+    Serializes CRM Leads for pipeline Kanban and detail sheet.
+    Maps directly to frontend Lead contract in src/data/sales.ts.
+    """
+
+    id = serializers.CharField(source="code", read_only=True)
+    backend_id = serializers.IntegerField(source="id", read_only=True)
+    type = serializers.CharField(source="lead_type", required=False)
+    created = serializers.SerializerMethodField()
+    customer_name = serializers.CharField(source="customer.name", read_only=True)
+
+    class Meta:
+        model = Lead
+        fields = [
+            "id",
+            "backend_id",
+            "code",
+            "name",
+            "org",
+            "type",
+            "lead_type",
+            "phone",
+            "city",
+            "value",
+            "stage",
+            "owner",
+            "source",
+            "customer",
+            "customer_name",
+            "created",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = ["code", "created_at", "updated_at"]
+
+    def get_created(self, obj):
+        return obj.created_at.strftime("%d %b %Y") if obj.created_at else ""
+
+    def to_internal_value(self, data):
+        data = data.copy() if hasattr(data, "copy") else dict(data)
+        if "type" in data and "lead_type" not in data:
+            data["lead_type"] = data["type"]
+        return super().to_internal_value(data)
+
+    def create(self, validated_data):
+        code = validated_data.get("code")
+        if not code:
+            code = SalesSequence.next_code("LD")
+            validated_data["code"] = code
+        return super().create(validated_data)
+
+
+class SalesFollowUpSerializer(serializers.ModelSerializer):
+    """
+    Serializes CRM Follow-up tasks.
+    Maps directly to frontend FollowUp contract in src/data/sales.ts.
+    """
+
+    id = serializers.CharField(source="code", read_only=True)
+    backend_id = serializers.IntegerField(source="id", read_only=True)
+    type = serializers.CharField(source="follow_up_type", required=False)
+    iso = serializers.DateField(source="scheduled_date", required=False)
+    date = serializers.SerializerMethodField()
+
+    class Meta:
+        model = SalesFollowUp
+        fields = [
+            "id",
+            "backend_id",
+            "code",
+            "customer",
+            "lead",
+            "contact",
+            "scheduled_date",
+            "iso",
+            "date",
+            "type",
+            "follow_up_type",
+            "assigned",
+            "notes",
+            "status",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = ["code", "created_at", "updated_at"]
+
+    def get_date(self, obj):
+        return obj.scheduled_date.strftime("%d %b %Y") if obj.scheduled_date else ""
+
+    def to_internal_value(self, data):
+        data = data.copy() if hasattr(data, "copy") else dict(data)
+        if "type" in data and "follow_up_type" not in data:
+            data["follow_up_type"] = data["type"]
+        if "iso" in data and "scheduled_date" not in data:
+            data["scheduled_date"] = data["iso"]
+        return super().to_internal_value(data)
+
+    def create(self, validated_data):
+        code = validated_data.get("code")
+        if not code:
+            code = SalesSequence.next_code("FU")
+            validated_data["code"] = code
+        return super().create(validated_data)
+

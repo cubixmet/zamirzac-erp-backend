@@ -1,0 +1,34 @@
+﻿.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.class
+
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+local_settings.py
+*.pem
+*.key
+
+# Databases, Static & Media
+*.sqlite3*
+celerydb.sqlite3*
+celerybeat-schedule*
+dump.rdb
+staticfiles/
+media/
+private_media/
+
+# Tests, Dev Scripts & Caches
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+coverage.xml
+
+# Logs & OS
+logs/
+*.log
+.DS_Store
