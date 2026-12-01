@@ -3,6 +3,7 @@ Serializers for authentication, users, roles, branches, and company configuratio
 Conforms strictly to frontend contracts in src/data/admin.ts and src/lib/access.tsx.
 """
 
+import uuid
 from rest_framework import serializers
 from rest_framework_simplejwt.serializers import TokenObtainPairSerializer, TokenRefreshSerializer
 from rest_framework_simplejwt.tokens import RefreshToken
@@ -80,6 +81,18 @@ class BranchSerializer(serializers.ModelSerializer):
             counter += 1
         validated_data["code"] = code
         return super().create(validated_data)
+
+
+class UserProfileUpdateSerializer(serializers.ModelSerializer):
+    """Validates self-service profile updates via /api/v1/auth/me/."""
+
+    name = serializers.CharField(max_length=150, min_length=1)
+    phone = serializers.CharField(max_length=25, required=False, allow_blank=True)
+    department = serializers.CharField(max_length=100, required=False, allow_blank=True)
+
+    class Meta:
+        model = User
+        fields = ["name", "phone", "department"]
 
 
 class UserSerializer(serializers.ModelSerializer):
@@ -431,15 +444,22 @@ class CompanyDocumentSerializer(serializers.ModelSerializer):
         return obj.created_at.strftime("%Y-%m-%d")
 
     def create(self, validated_data):
-        from apps.core.models import CompanyDocument
+        from django.utils import timezone
+
         file_obj = validated_data.get("file")
         if file_obj:
             validated_data["size_bytes"] = file_obj.size
             if not validated_data.get("name"):
                 validated_data["name"] = file_obj.name
-        code_count = CompanyDocument.objects.count() + 1
-        validated_data["code"] = f"DOC-{3500 + code_count}"
-        user = self.context["request"].user if self.context.get("request") and self.context["request"].user.is_authenticated else None
+        if not validated_data.get("code"):
+            validated_data["code"] = (
+                f"DOC-{timezone.now().strftime('%Y%m')}-{uuid.uuid4().hex[:8].upper()}"
+            )
+        user = (
+            self.context["request"].user
+            if self.context.get("request") and self.context["request"].user.is_authenticated
+            else None
+        )
         validated_data["uploaded_by"] = user
         return super().create(validated_data)
 

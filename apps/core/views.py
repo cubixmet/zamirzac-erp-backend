@@ -2,13 +2,18 @@
 API views and ViewSets for authentication, users, roles, branches, and company configuration.
 """
 
+import logging
 import secrets
 import string
+import uuid
 from django.conf import settings
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.signing import BadSignature, SignatureExpired, TimestampSigner
+from django.core.validators import validate_email
 from django.db import connection, models, transaction
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
+from rest_framework.exceptions import ValidationError
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -32,9 +37,12 @@ from apps.core.serializers import (
     RoleSerializer,
     SystemSettingSerializer,
     UserCreateSerializer,
+    UserProfileUpdateSerializer,
     UserSerializer,
     build_auth_user_payload,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class LogoutView(APIView):
@@ -169,15 +177,10 @@ class UserMeView(APIView):
 
     def patch(self, request):
         user = request.user
-        allowed_fields = ["name", "phone", "department"]
-        fields_to_update = []
-        for f in allowed_fields:
-            if f in request.data:
-                setattr(user, f, request.data[f])
-                fields_to_update.append(f)
-
-        if fields_to_update:
-            user.save(update_fields=fields_to_update)
+        serializer = UserProfileUpdateSerializer(user, data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        if serializer.validated_data:
+            serializer.save()
             try:
                 AuditLog.objects.create(
                     user=user,
@@ -187,8 +190,8 @@ class UserMeView(APIView):
                     record=user.email,
                     description=f"User {user.name} ({user.email}) updated profile information.",
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Failed recording profile update audit log: %s", exc)
 
         return Response(self._payload(request))
 
@@ -718,6 +721,11 @@ class SystemSettingViewSet(viewsets.ModelViewSet):
                 {"detail": "The 'section' parameter is required."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        if not isinstance(data, dict):
+            return Response(
+                {"detail": "The 'data' payload must be a JSON object."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         setting, _ = SystemSetting.objects.update_or_create(
             section=section,
             defaults={"data": data},
@@ -727,6 +735,11 @@ class SystemSettingViewSet(viewsets.ModelViewSet):
     def update(self, request, *args, **kwargs):
         section = self.kwargs.get(self.lookup_field)
         data = request.data.get("data", request.data)
+        if not isinstance(data, dict):
+            return Response(
+                {"detail": "The 'data' payload must be a JSON object."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         setting, _ = SystemSetting.objects.update_or_create(
             section=section,
             defaults={"data": data},
@@ -755,6 +768,13 @@ class SystemSettingViewSet(viewsets.ModelViewSet):
         from_email = comm_data.get("from_address") or getattr(settings, "DEFAULT_FROM_EMAIL", "info@zamirzac.com")
 
         recipient = request.data.get("recipient") or getattr(settings, "TEST_EMAIL_RECIPIENT", from_email)
+        try:
+            validate_email(str(recipient or "").strip())
+        except DjangoValidationError:
+            return Response(
+                {"success": False, "error": "A valid recipient email address is required."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         try:
             conn = get_connection(
@@ -775,8 +795,9 @@ class SystemSettingViewSet(viewsets.ModelViewSet):
                 fail_silently=False,
             )
             return Response({"success": True, "recipient": recipient, "message": f"Test email dispatched to {recipient} via {host}:{port}"})
-        except Exception as e:
-            return Response({"success": False, "error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+        except Exception as exc:
+            logger.warning("SMTP test email failed for host %s:%s: %s", host, port, exc)
+            return Response({"success": False, "error": "Failed to send test email via configured SMTP server."}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
     @action(detail=False, methods=["post"], url_path="test-whatsapp")
     def test_whatsapp(self, request):
@@ -952,12 +973,13 @@ class AuditLogViewSet(viewsets.ReadOnlyModelViewSet):
 
     queryset = AuditLog.objects.select_related("user").all()
     serializer_class = AuditLogSerializer
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, HasERPModulePermission]
+    erp_modules = ["Settings", "Reports"]
     filterset_fields = ["module", "action"]
     search_fields = ["user_name", "action", "module", "record", "description"]
 
 
-class NotificationViewSet(viewsets.ModelViewSet):
+class NotificationViewSet(viewsets.ReadOnlyModelViewSet):
     """
     ViewSet for In-App Notifications.
     Supports list, mark-read, mark-all-read, clear-all, and live event alert synchronization.
@@ -1008,8 +1030,10 @@ class NotificationViewSet(viewsets.ModelViewSet):
 
     @action(detail=False, methods=["post", "delete"], url_path="clear-all")
     def clear_all(self, request):
-        qs = self.get_queryset()
-        deleted_count, _ = qs.delete()
+        # Only delete personal notifications owned by the user; mark global broadcasts read.
+        personal_qs = Notification.objects.filter(user=request.user)
+        deleted_count, _ = personal_qs.delete()
+        Notification.objects.filter(user__isnull=True, is_read=False).update(is_read=True)
         return Response({"success": True, "deleted_count": deleted_count})
 
     @action(detail=False, methods=["post"], url_path="sync-alerts")
@@ -1476,9 +1500,12 @@ class CompanyDocumentViewSet(viewsets.ModelViewSet):
 
     def perform_create(self, serializer):
         from django.utils import timezone
-        import time
-        code = f"DOC-{timezone.now().strftime('%Y%m')}-{int(time.time() * 1000) % 10000:04d}"
+
         file_obj = self.request.FILES.get("file")
+        max_doc_bytes = 20 * 1024 * 1024
+        if file_obj and file_obj.size and file_obj.size > max_doc_bytes:
+            raise ValidationError({"file": "Uploaded document exceeds maximum size of 20 MB."})
+        code = f"DOC-{timezone.now().strftime('%Y%m')}-{uuid.uuid4().hex[:8].upper()}"
         size_bytes = file_obj.size if file_obj else 0
         name = serializer.validated_data.get("name")
         if not name and file_obj:
