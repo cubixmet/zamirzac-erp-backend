@@ -179,3 +179,24 @@ class TestCoreFollowUps:
         assert dl.status_code == status.HTTP_200_OK
         assert dl.headers.get("X-Content-Type-Options") == "nosniff"
         assert "attachment" in (dl.headers.get("Content-Disposition") or "").lower()
+
+        # Role without Documents View permission receives 403 Forbidden
+        self.client.force_authenticate(user=self.user_b)
+        dl_denied = self.client.get(f"/api/v1/documents/{doc_id}/download/")
+        assert dl_denied.status_code == status.HTTP_403_FORBIDDEN
+
+        # Filename header injection / traversal characters are sanitized
+        import io
+        from unittest.mock import patch
+
+        doc = CompanyDocument.objects.get(id=doc_id)
+        doc.file.name = '..\\..\\evil";\r\nname.pdf'
+        self.client.force_authenticate(user=self.user_a)
+        with (
+            patch("apps.core.views.CompanyDocumentViewSet.get_object", return_value=doc),
+            patch.object(doc.file, "open", return_value=io.BytesIO(b"%PDF-1.4")),
+        ):
+            dl_sanitized = self.client.get(f"/api/v1/documents/{doc_id}/download/")
+        assert dl_sanitized.status_code == status.HTTP_200_OK
+        disp = dl_sanitized.headers.get("Content-Disposition") or ""
+        assert disp == 'attachment; filename="evil_name.pdf"'

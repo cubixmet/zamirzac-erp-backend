@@ -15,7 +15,7 @@ import uuid
 from datetime import timedelta
 from typing import Any
 from django.db.models import Count, Q
-from django.http import HttpResponse, JsonResponse
+from django.http import HttpResponse
 from django.utils import timezone
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
@@ -114,7 +114,6 @@ class WhatsAppWebhookView(APIView):
                     for stat in statuses:
                         wamid = stat.get("id")
                         raw_status = stat.get("status")  # sent, delivered, read, failed
-                        recipient_id = stat.get("recipient_id")
                         errors = stat.get("errors", [])
 
                         status_map = {

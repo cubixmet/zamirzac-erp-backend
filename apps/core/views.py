@@ -1679,11 +1679,15 @@ class CompanyDocumentViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["get"], url_path="download")
     def download(self, request, pk=None):
         import os
+        import re
 
         doc = self.get_object()
         if not doc.file:
             raise Http404("Document file not found.")
-        filename = os.path.basename(doc.file.name or doc.name or f"document-{doc.pk}")
+        raw_name = (doc.file.name or doc.name or f"document-{doc.pk}").replace("\\", "/")
+        base_name = os.path.basename(raw_name)
+        safe_name = re.sub(r'[\x00-\x1f\x7f"\\/;<>:|?*]+', "_", base_name).replace("..", "_").strip(" ._")
+        filename = safe_name or f"document-{doc.pk}"
         response = FileResponse(doc.file.open("rb"), as_attachment=True, filename=filename)
         response["X-Content-Type-Options"] = "nosniff"
         return response

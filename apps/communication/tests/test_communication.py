@@ -267,3 +267,24 @@ def test_production_settings_require_whatsapp_app_secret_when_enabled(monkeypatc
     with pytest.raises(ImproperlyConfigured, match="WHATSAPP_APP_SECRET"):
         import config.settings.production  # noqa: F401
     sys.modules.pop("config.settings.production", None)
+
+
+@pytest.mark.django_db
+def test_webhook_get_non_ascii_verify_token_returns_403(monkeypatch):
+    """Non-ASCII verify tokens must be compared as UTF-8 bytes without raising 500."""
+    monkeypatch.setenv("WHATSAPP_WEBHOOK_VERIFY_TOKEN", "verify_secret_123")
+    client = APIClient()
+
+    resp_bad = client.get(
+        "/api/v1/communication/webhook/",
+        {"hub.mode": "subscribe", "hub.verify_token": "tok\u00e9n_non_ascii", "hub.challenge": "abc"},
+    )
+    assert resp_bad.status_code == 403
+
+    monkeypatch.setenv("WHATSAPP_WEBHOOK_VERIFY_TOKEN", "tok\u00e9n_non_ascii")
+    resp_ok = client.get(
+        "/api/v1/communication/webhook/",
+        {"hub.mode": "subscribe", "hub.verify_token": "tok\u00e9n_non_ascii", "hub.challenge": "abc"},
+    )
+    assert resp_ok.status_code == 200
+    assert resp_ok.content == b"abc"
