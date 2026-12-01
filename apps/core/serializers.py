@@ -32,6 +32,11 @@ class RoleSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = ["id", "created_at", "updated_at"]
 
+    def validate_matrix(self, value):
+        if not isinstance(value, dict):
+            raise serializers.ValidationError("Permission matrix must be a JSON object.")
+        return value
+
 
 class BranchSerializer(serializers.ModelSerializer):
     """Serializes configurable physical branch locations."""
@@ -132,12 +137,12 @@ class UserSerializer(serializers.ModelSerializer):
     def to_internal_value(self, data):
         data = data.copy() if hasattr(data, "copy") else dict(data)
         role_val = data.get("role")
-        if role_val and not str(role_val).isdigit():
-            role_obj = Role.objects.filter(name__iexact=role_val).first()
+        if role_val is not None and role_val != "" and not str(role_val).isdigit():
+            role_obj = Role.objects.filter(name__iexact=str(role_val)).first()
             if role_obj:
                 data["role"] = role_obj.pk
             else:
-                data.pop("role", None)
+                raise serializers.ValidationError({"role": f"Role '{role_val}' does not exist."})
         return super().to_internal_value(data)
 
 
@@ -163,12 +168,12 @@ class UserCreateSerializer(serializers.ModelSerializer):
     def to_internal_value(self, data):
         data = data.copy() if hasattr(data, "copy") else dict(data)
         role_val = data.get("role")
-        if role_val and not str(role_val).isdigit():
-            role_obj = Role.objects.filter(name__iexact=role_val).first()
+        if role_val is not None and role_val != "" and not str(role_val).isdigit():
+            role_obj = Role.objects.filter(name__iexact=str(role_val)).first()
             if role_obj:
                 data["role"] = role_obj.pk
             else:
-                data.pop("role", None)
+                raise serializers.ValidationError({"role": f"Role '{role_val}' does not exist."})
         return super().to_internal_value(data)
 
     def create(self, validated_data):

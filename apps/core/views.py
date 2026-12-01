@@ -13,7 +13,7 @@ from django.core.validators import validate_email
 from django.db import connection, models, transaction
 from rest_framework import mixins, status, viewsets
 from rest_framework.decorators import action
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -406,6 +406,92 @@ def sync_user_to_employee(user, raw_password=None, frontend_url=None, request_us
     return employee, email_result
 
 
+def _actor_matrix(user) -> dict:
+    role = getattr(user, "role", None)
+    matrix = getattr(role, "matrix", None) if role else None
+    return matrix if isinstance(matrix, dict) else {}
+
+
+def _matrix_exceeds_actor(candidate_matrix, actor_matrix: dict) -> bool:
+    """Return True if candidate_matrix grants any permission not present in actor_matrix."""
+    if not isinstance(candidate_matrix, dict):
+        return False
+    for module, actions in candidate_matrix.items():
+        if not isinstance(actions, dict):
+            if actions:
+                return True
+            continue
+        actor_actions = actor_matrix.get(module)
+        if not isinstance(actor_actions, dict):
+            actor_actions = {}
+        for action_name, allowed in actions.items():
+            if isinstance(allowed, dict):
+                actor_sub = actor_actions.get(action_name)
+                actor_sub_map = actor_sub if isinstance(actor_sub, dict) else {}
+                for sub_key, sub_val in allowed.items():
+                    if sub_val and not bool(actor_sub_map.get(sub_key, False)):
+                        return True
+            elif allowed and not bool(actor_actions.get(action_name, False)):
+                return True
+    return False
+
+
+def _role_exceeds_actor(role_obj, actor) -> bool:
+    if role_obj is None or getattr(actor, "is_superuser", False):
+        return False
+    if getattr(role_obj, "is_system", False):
+        return True
+    return _matrix_exceeds_actor(getattr(role_obj, "matrix", None), _actor_matrix(actor))
+
+
+def _user_exceeds_actor(target, actor) -> bool:
+    if getattr(actor, "is_superuser", False):
+        return False
+    if getattr(target, "is_superuser", False):
+        return True
+    if getattr(target, "is_staff", False) and not getattr(actor, "is_staff", False):
+        return True
+    return _role_exceeds_actor(getattr(target, "role", None), actor)
+
+
+def _is_active_admin_or_superuser(user) -> bool:
+    if not user or not user.is_active or user.status != "Active":
+        return False
+    if user.is_superuser:
+        return True
+    role = getattr(user, "role", None)
+    return bool(role and (role.name == "Administrator" or role.is_system))
+
+
+def _ensure_not_last_active_admin(target, *, removing_admin_access: bool) -> None:
+    if not removing_admin_access or not _is_active_admin_or_superuser(target):
+        return
+    other_exists = (
+        User.objects.filter(is_active=True, status="Active")
+        .filter(
+            models.Q(is_superuser=True)
+            | models.Q(role__name="Administrator")
+            | models.Q(role__is_system=True)
+        )
+        .exclude(pk=target.pk)
+        .exists()
+    )
+    if not other_exists:
+        raise ValidationError(
+            {"detail": "Cannot delete or deactivate the last remaining active administrator or superuser."}
+        )
+
+
+def _is_truthy_flag(val) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return val != 0
+    if isinstance(val, str):
+        return val.strip().lower() in ("true", "1", "yes")
+    return bool(val)
+
+
 class UserViewSet(viewsets.ModelViewSet):
     """
     CRUD ViewSet for managing user accounts.
@@ -424,8 +510,22 @@ class UserViewSet(viewsets.ModelViewSet):
 
     @transaction.atomic
     def create(self, request, *args, **kwargs):
+        actor = request.user
+        if not getattr(actor, "is_superuser", False):
+            if _is_truthy_flag(request.data.get("is_superuser")):
+                raise PermissionDenied("Only a superuser can grant superuser privileges.")
+            if _is_truthy_flag(request.data.get("is_staff")):
+                raise PermissionDenied("Only a superuser can grant is_staff privileges.")
+
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
+
+        if not getattr(actor, "is_superuser", False):
+            assigned_role = serializer.validated_data.get("role")
+            if _role_exceeds_actor(assigned_role, actor):
+                raise PermissionDenied(
+                    "You cannot assign a system role or a role with permissions exceeding your own."
+                )
 
         raw_password = request.data.get("password")
         if not raw_password:
@@ -451,8 +551,55 @@ class UserViewSet(viewsets.ModelViewSet):
         return Response(response_data, status=status.HTTP_201_CREATED, headers=headers)
 
     def perform_update(self, serializer):
+        target = serializer.instance
+        actor = self.request.user
+        if not getattr(actor, "is_superuser", False):
+            if target.pk != actor.pk and _user_exceeds_actor(target, actor):
+                raise PermissionDenied(
+                    "You cannot modify a superuser or a user with higher privileges than your own."
+                )
+            if "is_superuser" in self.request.data and (
+                _is_truthy_flag(self.request.data.get("is_superuser")) != target.is_superuser
+                or _is_truthy_flag(self.request.data.get("is_superuser"))
+            ):
+                raise PermissionDenied("Only a superuser can modify superuser privileges.")
+            if serializer.validated_data.get("is_staff") is True and not target.is_staff:
+                raise PermissionDenied("Only a superuser can grant is_staff privileges.")
+            if target.pk == actor.pk and "role" in serializer.validated_data:
+                if serializer.validated_data["role"] != target.role:
+                    raise PermissionDenied("You cannot change your own role.")
+            if "role" in serializer.validated_data:
+                new_role = serializer.validated_data["role"]
+                if new_role != target.role and _role_exceeds_actor(new_role, actor):
+                    raise PermissionDenied(
+                        "You cannot assign a system role or a role with permissions exceeding your own."
+                    )
+
+        next_active = serializer.validated_data.get("is_active", target.is_active)
+        next_status = serializer.validated_data.get("status", target.status)
+        next_role = serializer.validated_data.get("role", target.role)
+        still_admin = bool(
+            next_active
+            and next_status == "Active"
+            and (
+                target.is_superuser
+                or (next_role and (next_role.name == "Administrator" or next_role.is_system))
+            )
+        )
+        _ensure_not_last_active_admin(target, removing_admin_access=not still_admin)
+
         user = serializer.save()
         sync_user_to_employee(user, send_email=False)
+
+    def destroy(self, request, *args, **kwargs):
+        target = self.get_object()
+        actor = request.user
+        if not getattr(actor, "is_superuser", False) and _user_exceeds_actor(target, actor):
+            raise PermissionDenied(
+                "You cannot delete a superuser or a user with higher privileges than your own."
+            )
+        _ensure_not_last_active_admin(target, removing_admin_access=True)
+        return super().destroy(request, *args, **kwargs)
 
     @action(detail=True, methods=["post"], url_path="resend-welcome")
     def resend_welcome(self, request, pk=None):
@@ -505,6 +652,29 @@ class RoleViewSet(viewsets.ModelViewSet):
     permission_classes = [IsAuthenticated, HasERPModulePermission]
     erp_module = "Settings"
 
+    def perform_create(self, serializer):
+        actor = self.request.user
+        if not getattr(actor, "is_superuser", False):
+            if serializer.validated_data.get("is_system"):
+                raise PermissionDenied("Only a superuser can create a system role.")
+            if _matrix_exceeds_actor(serializer.validated_data.get("matrix"), _actor_matrix(actor)):
+                raise PermissionDenied("You cannot create a role with permissions you do not hold.")
+        serializer.save()
+
+    def perform_update(self, serializer):
+        role = serializer.instance
+        actor = self.request.user
+        if not getattr(actor, "is_superuser", False):
+            if role.is_system:
+                raise PermissionDenied("Non-superusers cannot modify system roles.")
+            if serializer.validated_data.get("is_system"):
+                raise PermissionDenied("Only a superuser can mark a role as a system role.")
+            if "matrix" in serializer.validated_data and _matrix_exceeds_actor(
+                serializer.validated_data.get("matrix"), _actor_matrix(actor)
+            ):
+                raise PermissionDenied("You cannot grant permissions you do not hold.")
+        serializer.save()
+
     def destroy(self, request, *args, **kwargs):
         role = self.get_object()
         if role.is_system:
@@ -512,6 +682,10 @@ class RoleViewSet(viewsets.ModelViewSet):
                 {"detail": "System-defined roles cannot be deleted."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        if not getattr(request.user, "is_superuser", False) and _matrix_exceeds_actor(
+            role.matrix, _actor_matrix(request.user)
+        ):
+            raise PermissionDenied("You cannot delete a role with permissions you do not hold.")
         return super().destroy(request, *args, **kwargs)
 
 
