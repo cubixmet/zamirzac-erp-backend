@@ -4,7 +4,7 @@ Conforms strictly to frontend contracts in src/data/hr.ts and ERP RBAC matrix.
 """
 
 from decimal import Decimal
-from django.db import transaction
+from django.db import connection, transaction
 from django.db.models import Q, Sum
 from django.utils import timezone
 from django.utils.dateparse import parse_date
@@ -16,6 +16,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.request import Request
 from rest_framework.response import Response
 
+import hashlib
 import secrets
 import string
 from apps.common.permissions import HasERPModulePermission
@@ -92,6 +93,18 @@ def _is_same_employee(user: Any, employee: Employee | None) -> bool:
     u_name = str(getattr(user, "name", "") or "").strip().lower()
     e_name = str(getattr(employee, "name", "") or "").strip().lower()
     return bool(u_name and e_name and u_name == e_name)
+
+
+def _acquire_payroll_month_lock(code: str) -> None:
+    """Acquire a transaction-scoped PostgreSQL advisory lock for uncreated payroll runs."""
+    if connection.vendor == "postgresql":
+        lock_key = int.from_bytes(
+            hashlib.sha256(f"payroll_generate:{code}".encode("utf-8")).digest()[:8],
+            "big",
+            signed=True,
+        )
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT pg_advisory_xact_lock(%s)", [lock_key])
 
 
 def _filter_by_safe_date(qs, date_val: Any):
@@ -847,6 +860,9 @@ class PayrollRunViewSet(HRModelViewSet):
 
         with transaction.atomic():
             code = f"PR-{year}-{month_num:02d}"
+            # select_for_update cannot lock nonexistent rows; serialize uncreated-month creation on PostgreSQL.
+            _acquire_payroll_month_lock(code)
+
             payroll_run = (
                 PayrollRun.objects.select_for_update()
                 .filter(Q(code=code) | Q(month__iexact=month_str))

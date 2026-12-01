@@ -322,13 +322,42 @@ class TestHRSecurityHardening(APITestCase):
         self.client.force_authenticate(user=self.hr_officer)
 
         res1 = self.client.post("/api/v1/hr/payroll-runs/generate_monthly/", {"month": "Oct 2026"}, format="json")
+        res_repeat = self.client.post("/api/v1/hr/payroll-runs/generate_monthly/", {"month": "Oct 2026"}, format="json")
         res2 = self.client.post("/api/v1/hr/payroll-runs/generate_monthly/", {"month": "October 2026"}, format="json")
 
         assert res1.status_code == status.HTTP_200_OK
+        assert res_repeat.status_code == status.HTTP_200_OK
         assert res2.status_code == status.HTTP_200_OK
 
         runs = PayrollRun.objects.filter(code="PR-2026-10")
         assert runs.count() == 1
+        assert res1.data["id"] == res_repeat.data["id"] == res2.data["id"]
         active_emp_count = Employee.objects.filter(is_active=True).count()
         assert PayrollSlip.objects.filter(payroll_run=runs.first()).count() == active_emp_count
         assert PayrollSlip.objects.filter(employee=self.emp_a, payroll_run=runs.first()).count() == 1
+
+    def test_payroll_generate_monthly_acquires_advisory_lock_on_postgresql(self):
+        from unittest.mock import MagicMock, patch
+        from apps.hr.views import _acquire_payroll_month_lock
+
+        self.client.force_authenticate(user=self.hr_officer)
+        with patch("apps.hr.views._acquire_payroll_month_lock") as mock_lock:
+            res = self.client.post("/api/v1/hr/payroll-runs/generate_monthly/", {"month": "Nov 2026"}, format="json")
+
+        assert res.status_code == status.HTTP_200_OK
+        mock_lock.assert_called_once_with("PR-2026-11")
+
+        fake_cursor = MagicMock()
+        fake_cm = MagicMock()
+        fake_cm.__enter__.return_value = fake_cursor
+        fake_cm.__exit__.return_value = False
+        with (
+            patch("apps.hr.views.connection.vendor", "postgresql"),
+            patch("apps.hr.views.connection.cursor", return_value=fake_cm),
+        ):
+            _acquire_payroll_month_lock("PR-2026-11")
+
+        fake_cursor.execute.assert_called_once()
+        sql_arg, params_arg = fake_cursor.execute.call_args[0]
+        assert "pg_advisory_xact_lock" in sql_arg
+        assert isinstance(params_arg[0], int)
