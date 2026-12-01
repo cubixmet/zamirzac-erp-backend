@@ -426,6 +426,7 @@ REDIS_URL = os.getenv("REDIS_URL", "").strip()
 CACHES = build_cache_config(REDIS_URL)
 
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
+SECURE_CONTENT_TYPE_NOSNIFF = True
 
 # Django REST Framework Configuration
 REST_FRAMEWORK = {

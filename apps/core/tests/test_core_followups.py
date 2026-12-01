@@ -76,6 +76,36 @@ class TestCoreFollowUps:
         global_notif.refresh_from_db()
         assert global_notif.is_read is False
 
+    def test_notification_mark_read_and_mark_all_read_leave_global_broadcasts_untouched(self):
+        own_notif = Notification.objects.create(user=self.user_a, title="Mine", is_read=False)
+        other_notif = Notification.objects.create(user=self.user_b, title="Other", is_read=False)
+        global_notif = Notification.objects.create(user=None, title="Broadcast", is_read=False)
+
+        self.client.force_authenticate(user=self.user_a)
+
+        # Marking global broadcast directly is blocked (shared is_read flag)
+        res_global = self.client.post(f"/api/v1/notifications/{global_notif.id}/mark-read/", {"read": True}, format="json")
+        assert res_global.status_code == status.HTTP_405_METHOD_NOT_ALLOWED
+        global_notif.refresh_from_db()
+        assert global_notif.is_read is False
+
+        # mark-all-read marks user_a's notifications read, leaves global & user_b untouched
+        res_all = self.client.post("/api/v1/notifications/mark-all-read/")
+        assert res_all.status_code == status.HTTP_200_OK
+        assert res_all.data["updated_count"] == 1
+        own_notif.refresh_from_db()
+        other_notif.refresh_from_db()
+        global_notif.refresh_from_db()
+        assert own_notif.is_read is True
+        assert other_notif.is_read is False
+        assert global_notif.is_read is False
+
+        # Marking own notification unread/read works
+        res_own = self.client.post(f"/api/v1/notifications/{own_notif.id}/mark-read/", {"read": False}, format="json")
+        assert res_own.status_code == status.HTTP_200_OK
+        own_notif.refresh_from_db()
+        assert own_notif.is_read is False
+
     def test_audit_log_requires_settings_only_not_reports(self):
         AuditLog.objects.create(user=self.user_a, user_name="User A", action="Login", module="Auth")
 
@@ -133,3 +163,19 @@ class TestCoreFollowUps:
         )
         assert res.status_code == status.HTTP_201_CREATED
         assert CompanyDocument.objects.filter(id=res.data["id"]).exists()
+
+    def test_company_document_download_sets_attachment_and_nosniff(self):
+        self.client.force_authenticate(user=self.user_a)
+        upload = SimpleUploadedFile("contract.pdf", b"%PDF-1.4 sample", content_type="application/pdf")
+        res = self.client.post(
+            "/api/v1/documents/",
+            {"name": "contract.pdf", "category": "Other", "file": upload},
+            format="multipart",
+        )
+        assert res.status_code == status.HTTP_201_CREATED
+        doc_id = res.data["id"]
+
+        dl = self.client.get(f"/api/v1/documents/{doc_id}/download/")
+        assert dl.status_code == status.HTTP_200_OK
+        assert dl.headers.get("X-Content-Type-Options") == "nosniff"
+        assert "attachment" in (dl.headers.get("Content-Disposition") or "").lower()

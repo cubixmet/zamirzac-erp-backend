@@ -283,3 +283,99 @@ class TestPrivilegeEscalationGuards:
         )
         assert res_ok.status_code == status.HTTP_200_OK
         assert User.objects.filter(pk=second_super.id, is_active=True).exists()
+
+    def test_administrator_role_non_superuser_can_manage_lower_users_and_assign_subset_roles(self):
+        """A non-superuser holding Administrator role can manage lower-role users, while lower roles cannot create Administrator users."""
+        company_admin = User.objects.create_user(
+            email="comp.admin@zamirzac.com",
+            name="Company Admin",
+            password="StrongPassword99!",
+            role=self.system_admin_role,
+        )
+        self.client.force_authenticate(user=company_admin)
+
+        # Can create a user with a lower role
+        res_create = self.client.post(
+            "/api/v1/users/",
+            {
+                "email": "managed@zamirzac.com",
+                "name": "Managed User",
+                "role": self.subset_role.id,
+            },
+            format="json",
+        )
+        assert res_create.status_code == status.HTTP_201_CREATED
+        uid = res_create.data["id"]
+
+        # Can edit and deactivate that lower-role user
+        assert (
+            self.client.patch(
+                f"/api/v1/users/{uid}/",
+                {"name": "Managed Updated", "status": "Inactive"},
+                format="json",
+            ).status_code
+            == status.HTTP_200_OK
+        )
+
+        # Can assign Administrator role (subset of caller's own Administrator matrix), though cannot touch its definition
+        res_assign_admin = self.client.post(
+            "/api/v1/users/",
+            {
+                "email": "second.admin@zamirzac.com",
+                "name": "Second Admin",
+                "role": self.system_admin_role.id,
+            },
+            format="json",
+        )
+        assert res_assign_admin.status_code == status.HTTP_201_CREATED
+
+        # Can delete the lower-role user
+        assert self.client.delete(f"/api/v1/users/{uid}/").status_code == status.HTTP_204_NO_CONTENT
+
+        # Still cannot edit system role definition or superusers
+        assert (
+            self.client.patch(
+                f"/api/v1/roles/{self.system_admin_role.id}/",
+                {"description": "Blocked"},
+                format="json",
+            ).status_code
+            == status.HTTP_403_FORBIDDEN
+        )
+        assert (
+            self.client.patch(
+                f"/api/v1/users/{self.superuser.id}/",
+                {"name": "Blocked"},
+                format="json",
+            ).status_code
+            == status.HTTP_403_FORBIDDEN
+        )
+
+        # Lower role (Settings Manager) still cannot create an Administrator user
+        self.client.force_authenticate(user=self.manager)
+        assert (
+            self.client.post(
+                "/api/v1/users/",
+                {
+                    "email": "escalated@zamirzac.com",
+                    "name": "Escalated",
+                    "role": self.system_admin_role.id,
+                },
+                format="json",
+            ).status_code
+            == status.HTTP_403_FORBIDDEN
+        )
+
+    def test_is_staff_non_superuser_cannot_edit_or_delete_superuser(self):
+        staff_mgr = User.objects.create_user(
+            email="staff.mgr@zamirzac.com",
+            name="Staff Manager",
+            password="StrongPassword99!",
+            role=self.settings_manager_role,
+            is_staff=True,
+        )
+        self.client.force_authenticate(user=staff_mgr)
+        assert (
+            self.client.patch(f"/api/v1/users/{self.superuser.id}/", {"name": "Nope"}, format="json").status_code
+            == status.HTTP_403_FORBIDDEN
+        )
+        assert self.client.delete(f"/api/v1/users/{self.superuser.id}/").status_code == status.HTTP_403_FORBIDDEN

@@ -8,7 +8,7 @@ import pytest
 from django.core.management import call_command
 
 from apps.catalog.models import Category, Item, StockMovement, UnitOfMeasure
-from apps.core.models import Branch
+from apps.core.models import Branch, CompanyDocument
 from apps.finance.models import AccountingPeriod, FiscalYear, JournalEntry
 from apps.parties.models import Supplier
 from apps.purchases.models import PurchaseBill
@@ -86,6 +86,9 @@ def test_audit_data_integrity_reports_anomalies_without_mutating_db():
         reference_document=bill_ok.code,
     )
 
+    CompanyDocument.objects.create(code="DOC-OK-1", name="invoice.pdf", category="Other")
+    CompanyDocument.objects.create(code="DOC-BAD-1", name="legacy.html", category="Other")
+
     out = StringIO()
     call_command("audit_data_integrity", stdout=out)
     text = out.getvalue()
@@ -99,6 +102,11 @@ def test_audit_data_integrity_reports_anomalies_without_mutating_db():
     assert "Branches with null latitude or longitude: 1" in text
     assert "code=BR-NOGEO" in text
     assert "BR-OK" not in text
+
+    assert "Total CompanyDocuments: 2" in text
+    assert "Documents with disallowed extensions: 1" in text
+    assert "code=DOC-BAD-1" in text
+    assert "DOC-OK-1" not in text
 
     # Strictly read-only: no GL or stock rows created for bill_missing
     assert JournalEntry.objects.count() == 1

@@ -5,11 +5,14 @@ Reports:
 2. Branches with null latitude or longitude (where geofence validation would be skipped).
 """
 
+import os
+
 from django.core.management.base import BaseCommand
 from django.db.models import Q
 
 from apps.catalog.models import StockMovement
-from apps.core.models import Branch
+from apps.core.models import Branch, CompanyDocument
+from apps.core.serializers import ALLOWED_DOCUMENT_EXTENSIONS
 from apps.finance.models import JournalEntry
 from apps.purchases.models import PurchaseBill
 
@@ -67,4 +70,20 @@ class Command(BaseCommand):
             self.stdout.write(
                 f"  - id={branch.id} code={branch.code} name={branch.name} "
                 f"is_active={branch.is_active} lat={branch.latitude} lng={branch.longitude}"
+            )
+
+        all_docs = list(CompanyDocument.objects.order_by("id"))
+        disallowed_docs = []
+        for doc in all_docs:
+            candidate = (doc.file.name if doc.file else "") or doc.name or ""
+            _, ext = os.path.splitext(candidate.strip().lower())
+            if ext not in ALLOWED_DOCUMENT_EXTENSIONS:
+                disallowed_docs.append((doc, ext))
+
+        self.stdout.write("=== CompanyDocument Extension Check (Read-Only) ===")
+        self.stdout.write(f"Total CompanyDocuments: {len(all_docs)}")
+        self.stdout.write(f"Documents with disallowed extensions: {len(disallowed_docs)}")
+        for doc, ext in disallowed_docs:
+            self.stdout.write(
+                f"  - id={doc.id} code={doc.code} name={doc.name} ext={ext or 'none'}"
             )

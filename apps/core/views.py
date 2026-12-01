@@ -11,6 +11,7 @@ from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.signing import BadSignature, SignatureExpired, TimestampSigner
 from django.core.validators import validate_email
 from django.db import connection, models, transaction
+from django.http import FileResponse, Http404
 from rest_framework import mixins, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied, ValidationError
@@ -439,8 +440,6 @@ def _matrix_exceeds_actor(candidate_matrix, actor_matrix: dict) -> bool:
 def _role_exceeds_actor(role_obj, actor) -> bool:
     if role_obj is None or getattr(actor, "is_superuser", False):
         return False
-    if getattr(role_obj, "is_system", False):
-        return True
     return _matrix_exceeds_actor(getattr(role_obj, "matrix", None), _actor_matrix(actor))
 
 
@@ -1202,6 +1201,16 @@ class NotificationViewSet(mixins.DestroyModelMixin, viewsets.ReadOnlyModelViewSe
     @action(detail=True, methods=["post", "patch"], url_path="mark-read")
     def mark_read(self, request, pk=None):
         notification = self.get_object()
+        if notification.user_id is None:
+            return Response(
+                {"detail": "Global broadcast notifications cannot be marked read per user."},
+                status=status.HTTP_405_METHOD_NOT_ALLOWED,
+            )
+        if notification.user_id != request.user.id:
+            return Response(
+                {"detail": "You can only update your own notifications."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
         read_val = request.data.get("read", True)
         if isinstance(read_val, str):
             read_val = read_val.lower() in ["true", "1"]
@@ -1212,7 +1221,7 @@ class NotificationViewSet(mixins.DestroyModelMixin, viewsets.ReadOnlyModelViewSe
 
     @action(detail=False, methods=["post"], url_path="mark-all-read")
     def mark_all_read(self, request):
-        qs = self.get_queryset().filter(is_read=False)
+        qs = self.get_queryset().filter(user=request.user, is_read=False)
         updated_count = qs.update(is_read=True)
         return Response({"success": True, "updated_count": updated_count})
 
@@ -1665,6 +1674,19 @@ class CompanyDocumentViewSet(viewsets.ModelViewSet):
     serializer_class = CompanyDocumentSerializer
     permission_classes = [IsAuthenticated, HasERPModulePermission]
     erp_module = "Documents"
+    action_permissions_map = {"download": "View"}
+
+    @action(detail=True, methods=["get"], url_path="download")
+    def download(self, request, pk=None):
+        import os
+
+        doc = self.get_object()
+        if not doc.file:
+            raise Http404("Document file not found.")
+        filename = os.path.basename(doc.file.name or doc.name or f"document-{doc.pk}")
+        response = FileResponse(doc.file.open("rb"), as_attachment=True, filename=filename)
+        response["X-Content-Type-Options"] = "nosniff"
+        return response
 
     def get_queryset(self):
         from apps.core.models import CompanyDocument
