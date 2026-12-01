@@ -5,20 +5,19 @@ Conforms strictly to frontend contracts in src/data/hr.ts and ERP RBAC matrix.
 
 from decimal import Decimal
 from django.db import transaction
-from django.db.models import Sum
+from django.db.models import Q, Sum
 from django.utils import timezone
+from django.utils.dateparse import parse_date
 from typing import Any, cast
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
-from rest_framework.exceptions import NotFound
+from rest_framework.exceptions import NotFound, ValidationError
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.request import Request
 from rest_framework.response import Response
 
-import base64
 import secrets
 import string
-from django.core.files.base import ContentFile
 from apps.common.permissions import HasERPModulePermission
 from apps.common.utils import haversine_distance_meters
 from apps.core.models import Branch, Role, User, UserManager
@@ -47,6 +46,7 @@ from apps.hr.serializers import (
     PayrollRunSerializer,
     PayrollSlipSerializer,
     TravelClaimSerializer,
+    validate_and_decode_selfie,
 )
 
 
@@ -76,6 +76,32 @@ def get_user_employee(user: Any) -> Employee | None:
     if name:
         return Employee.objects.filter(name__iexact=name, is_active=True).first()
     return None
+
+
+def _is_same_employee(user: Any, employee: Employee | None) -> bool:
+    """Return True if the authenticated user owns/matches the target Employee record."""
+    if not user or not employee:
+        return False
+    user_emp = get_user_employee(user)
+    if user_emp and user_emp.pk == employee.pk:
+        return True
+    u_email = str(getattr(user, "email", "") or "").strip().lower()
+    e_email = str(getattr(employee, "email", "") or "").strip().lower()
+    if u_email and e_email and u_email == e_email:
+        return True
+    u_name = str(getattr(user, "name", "") or "").strip().lower()
+    e_name = str(getattr(employee, "name", "") or "").strip().lower()
+    return bool(u_name and e_name and u_name == e_name)
+
+
+def _filter_by_safe_date(qs, date_val: Any):
+    """Safely filter a queryset on `date` using parse_date, returning empty queryset on invalid dates."""
+    if not date_val:
+        return qs
+    parsed_date = parse_date(str(date_val).strip())
+    if not parsed_date:
+        return qs.none()
+    return qs.filter(date=parsed_date)
 
 
 class HRModelViewSet(viewsets.ModelViewSet):
@@ -274,8 +300,7 @@ class AttendanceRecordViewSet(HRModelViewSet):
             elif not is_hr_manager:
                 qs = qs.none()
 
-        if date:
-            qs = qs.filter(date=date)
+        qs = _filter_by_safe_date(qs, date)
         if emp and is_hr_manager:
             if str(emp).isdigit():
                 qs = qs.filter(employee_id=emp)
@@ -423,17 +448,10 @@ class AttendanceRecordViewSet(HRModelViewSet):
         selfie_raw = data.get("selfie")
         selfie_file = None
         if selfie_raw:
-            try:
-                if "," in selfie_raw:
-                    _, b64_str = selfie_raw.split(",", 1)
-                else:
-                    b64_str = selfie_raw
-                decoded = base64.b64decode(b64_str)
-                ext = "png" if "image/png" in str(selfie_raw) else "jpg"
-                filename = f"selfie_{employee.code}_{today}_{now_time_str.replace(':', '')}.{ext}"
-                selfie_file = ContentFile(decoded, name=filename)
-            except Exception:
-                pass
+            selfie_file = validate_and_decode_selfie(
+                selfie_raw,
+                filename_prefix=f"selfie_{employee.code}_{today}_{now_time_str.replace(':', '')}",
+            )
 
         with transaction.atomic():
             record = (
@@ -457,7 +475,7 @@ class AttendanceRecordViewSet(HRModelViewSet):
                     longitude=data.get("longitude"),
                     accuracy_meters=data.get("accuracy"),
                 )
-                if selfie_file and record.selfie:
+                if selfie_file:
                     record.selfie.save(selfie_file.name or f"selfie_{record.pk}.jpg", selfie_file, save=True)
                 action_taken = "Check-in"
             else:
@@ -478,7 +496,7 @@ class AttendanceRecordViewSet(HRModelViewSet):
                     except Exception:
                         pass
                 record.location = f"{branch.name} (Verified GPS)" if dist is not None else branch.name
-                if selfie_file and record.selfie:
+                if selfie_file:
                     record.selfie.save(selfie_file.name or f"selfie_{record.pk}.jpg", selfie_file, save=False)
                 record.save(update_fields=["check_out", "hours_worked", "location", "latitude", "longitude", "accuracy_meters", "selfie", "updated_at"])
                 action_taken = "Check-out"
@@ -541,15 +559,16 @@ class AttendanceAppealViewSet(HRModelViewSet):
                 qs = qs.filter(employee_id=emp)
             else:
                 qs = qs.filter(employee__code__iexact=emp)
-        if date:
-            qs = qs.filter(date=date)
+        qs = _filter_by_safe_date(qs, date)
         return qs
 
     def perform_create(self, serializer):
         user = self.request.user
         employee = get_user_employee(user)
-        if not employee and is_hr_admin_user(user):
-            employee = Employee.objects.filter(is_active=True).first()
+
+        target_emp = serializer.validated_data.get("employee") or employee
+        if not target_emp:
+            raise ValidationError({"detail": "No active employee profile is linked to your user account."})
 
         count = AttendanceAppeal.objects.count() + 1
         code = f"APL-{count + 100}"
@@ -557,25 +576,12 @@ class AttendanceAppealViewSet(HRModelViewSet):
             count += 1
             code = f"APL-{count + 100}"
 
-        target_emp = serializer.validated_data.get("employee") or employee
-        if not target_emp:
-            target_emp = Employee.objects.filter(is_active=True).first()
-
-        req_data = cast(dict[str, Any], getattr(self.request, "data", {}))
-        selfie_raw = req_data.get("selfie")
         selfie_file = None
-        if selfie_raw:
-            try:
-                if "," in selfie_raw:
-                    _, b64_str = selfie_raw.split(",", 1)
-                else:
-                    b64_str = selfie_raw
-                decoded = base64.b64decode(b64_str)
-                ext = "png" if "image/png" in str(selfie_raw) else "jpg"
-                filename = f"appeal_{code}.{ext}"
-                selfie_file = ContentFile(decoded, name=filename)
-            except Exception:
-                pass
+        if not serializer.validated_data.get("selfie"):
+            req_data = cast(dict[str, Any], getattr(self.request, "data", {}))
+            selfie_raw = req_data.get("selfie")
+            if selfie_raw:
+                selfie_file = validate_and_decode_selfie(selfie_raw, filename_prefix=f"appeal_{code}")
 
         instance = serializer.save(
             code=code,
@@ -841,17 +847,21 @@ class PayrollRunViewSet(HRModelViewSet):
 
         with transaction.atomic():
             code = f"PR-{year}-{month_num:02d}"
-            payroll_run, _ = PayrollRun.objects.get_or_create(
-                month=month_str,
-                defaults={
-                    "code": code,
-                    "status": "Draft",
-                    "gross_amount": Decimal("0.00"),
-                    "deductions_amount": Decimal("0.00"),
-                    "net_amount": Decimal("0.00"),
-                    "total_employees": 0,
-                }
+            payroll_run = (
+                PayrollRun.objects.select_for_update()
+                .filter(Q(code=code) | Q(month__iexact=month_str))
+                .first()
             )
+            if not payroll_run:
+                payroll_run = PayrollRun.objects.create(
+                    code=code,
+                    month=month_str,
+                    status="Draft",
+                    gross_amount=Decimal("0.00"),
+                    deductions_amount=Decimal("0.00"),
+                    net_amount=Decimal("0.00"),
+                    total_employees=0,
+                )
 
             active_emps = Employee.objects.filter(is_active=True).order_by("code")
             total_gross = Decimal("0.00")
@@ -885,7 +895,7 @@ class PayrollRunViewSet(HRModelViewSet):
                     from_date__year=year,
                     from_date__month=month_num
                 )
-                leave_lop = sum(float(l.days) for l in leave_qs)
+                leave_lop = sum(float(leave_req.days) for leave_req in leave_qs)
 
                 total_lop = min(30.0, att_lop + leave_lop)
                 paid_days = max(0.0, 30.0 - total_lop)
@@ -909,32 +919,41 @@ class PayrollRunViewSet(HRModelViewSet):
 
                 clean_emp_code = (emp.code or str(emp.pk)).replace("EMP-", "")
                 slip_code = f"PS-{year}{month_num:02d}-{clean_emp_code}"
-
-                PayrollSlip.objects.update_or_create(
-                    employee=emp,
-                    month=month_str,
-                    defaults={
-                        "code": slip_code,
-                        "payroll_run": payroll_run,
-                        "working_days": round(paid_days),
-                        "lop_days": round(total_lop),
-                        "basic": Decimal(str(earned_basic)),
-                        "hra": Decimal(str(earned_hra)),
-                        "conveyance": Decimal(str(earned_conveyance)),
-                        "special": Decimal(str(earned_special)),
-                        "overtime": Decimal("0.00"),
-                        "ta": Decimal("0.00"),
-                        "adjust": Decimal("0.00"),
-                        "pf": Decimal(str(pf)),
-                        "esi": Decimal(str(esi)),
-                        "pt": Decimal(str(pt)),
-                        "tds": Decimal(str(tds)),
-                        "advance": Decimal("0.00"),
-                        "gross": Decimal(str(earned_gross)),
-                        "deductions": Decimal(str(emp_deductions)),
-                        "net": Decimal(str(net)),
-                    }
+                slip_defaults = {
+                    "code": slip_code,
+                    "employee": emp,
+                    "payroll_run": payroll_run,
+                    "month": payroll_run.month,
+                    "working_days": round(paid_days),
+                    "lop_days": round(total_lop),
+                    "basic": Decimal(str(earned_basic)),
+                    "hra": Decimal(str(earned_hra)),
+                    "conveyance": Decimal(str(earned_conveyance)),
+                    "special": Decimal(str(earned_special)),
+                    "overtime": Decimal("0.00"),
+                    "ta": Decimal("0.00"),
+                    "adjust": Decimal("0.00"),
+                    "pf": Decimal(str(pf)),
+                    "esi": Decimal(str(esi)),
+                    "pt": Decimal(str(pt)),
+                    "tds": Decimal(str(tds)),
+                    "advance": Decimal("0.00"),
+                    "gross": Decimal(str(earned_gross)),
+                    "deductions": Decimal(str(emp_deductions)),
+                    "net": Decimal(str(net)),
+                }
+                existing_slip = (
+                    PayrollSlip.objects.select_for_update()
+                    .filter(Q(code=slip_code) | Q(payroll_run=payroll_run, employee=emp))
+                    .first()
                 )
+                if existing_slip:
+                    for field, val in slip_defaults.items():
+                        if field != "code":
+                            setattr(existing_slip, field, val)
+                    existing_slip.save()
+                else:
+                    PayrollSlip.objects.create(**slip_defaults)
 
                 total_gross += Decimal(str(earned_gross))
                 total_deductions += Decimal(str(emp_deductions))
@@ -1002,8 +1021,8 @@ class TravelClaimViewSet(HRModelViewSet):
     permission_classes = [IsAuthenticated, HasERPModulePermission]
     erp_module = "Employees"
     action_permissions_map = {
-        "approve": "Edit",
-        "reject": "Edit",
+        "approve": "Approve",
+        "reject": "Approve",
     }
 
     def get_object(self):
@@ -1020,11 +1039,22 @@ class TravelClaimViewSet(HRModelViewSet):
 
     def get_queryset(self):
         qs = super().get_queryset()
+        user = self.request.user
         status_val = self.request.query_params.get("status")
         emp = self.request.query_params.get("employee")
+        my_only = self.request.query_params.get("my") in ["true", "1", True]
+
+        is_hr_manager = is_hr_admin_user(user)
+        if my_only or not is_hr_manager:
+            user_emp = get_user_employee(user)
+            if user_emp:
+                qs = qs.filter(employee=user_emp)
+            elif not is_hr_manager:
+                qs = qs.none()
+
         if status_val:
             qs = qs.filter(status=status_val)
-        if emp:
+        if emp and is_hr_manager:
             if str(emp).isdigit():
                 qs = qs.filter(employee_id=emp)
             else:
@@ -1034,32 +1064,48 @@ class TravelClaimViewSet(HRModelViewSet):
     @action(detail=True, methods=["post"], url_path="approve")
     def approve(self, request, pk=None):
         instance = self.get_object()
-        instance.status = "Approved"
-        instance.save(update_fields=["status", "updated_at"])
-
-        # Auto-credit approved allowance to employee's monthly PayrollSlip
-        month_str = instance.claim_date.strftime("%b %Y")
-        slip = PayrollSlip.objects.filter(employee=instance.employee, month__icontains=month_str).first()
-        if slip:
-            total_ta = TravelClaim.objects.filter(
-                employee=instance.employee,
-                claim_date__year=instance.claim_date.year,
-                claim_date__month=instance.claim_date.month,
-                status__in=["Approved", "Paid"],
-            ).aggregate(total=Sum("allowance"))["total"] or Decimal("0.00")
-            slip.ta = total_ta
-            slip.gross = (
-                slip.basic + slip.hra + slip.conveyance + slip.special + slip.overtime + slip.ta + slip.adjust
+        if _is_same_employee(request.user, instance.employee):
+            return Response(
+                {"detail": "Self-approval is prohibited. Travel claims must be approved by another manager or administrator."},
+                status=status.HTTP_403_FORBIDDEN,
             )
-            slip.net = slip.gross - slip.deductions
-            slip.save(update_fields=["ta", "gross", "net", "updated_at"])
+
+        with transaction.atomic():
+            instance = TravelClaim.objects.select_for_update().select_related("employee").get(pk=instance.pk)
+            instance.status = "Approved"
+            instance.save(update_fields=["status", "updated_at"])
+
+            # Auto-credit approved allowance to employee's monthly PayrollSlip
+            month_str = instance.claim_date.strftime("%b %Y")
+            slip = PayrollSlip.objects.select_for_update().filter(employee=instance.employee, month__icontains=month_str).first()
+            if slip:
+                total_ta = TravelClaim.objects.filter(
+                    employee=instance.employee,
+                    claim_date__year=instance.claim_date.year,
+                    claim_date__month=instance.claim_date.month,
+                    status__in=["Approved", "Paid"],
+                ).aggregate(total=Sum("allowance"))["total"] or Decimal("0.00")
+                slip.ta = total_ta
+                slip.gross = (
+                    slip.basic + slip.hra + slip.conveyance + slip.special + slip.overtime + slip.ta + slip.adjust
+                )
+                slip.net = slip.gross - slip.deductions
+                slip.save(update_fields=["ta", "gross", "net", "updated_at"])
 
         return Response(self.get_serializer(instance).data, status=status.HTTP_200_OK)
 
     @action(detail=True, methods=["post"], url_path="reject")
     def reject(self, request, pk=None):
         instance = self.get_object()
-        instance.status = "Rejected"
-        instance.save(update_fields=["status", "updated_at"])
+        if _is_same_employee(request.user, instance.employee):
+            return Response(
+                {"detail": "Self-rejection is prohibited. Travel claims must be reviewed by another manager or administrator."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        with transaction.atomic():
+            instance = TravelClaim.objects.select_for_update().get(pk=instance.pk)
+            instance.status = "Rejected"
+            instance.save(update_fields=["status", "updated_at"])
         return Response(self.get_serializer(instance).data, status=status.HTTP_200_OK)
 
