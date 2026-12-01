@@ -56,8 +56,8 @@ class HasERPModulePermission(BasePermission):
             modules = [module] if module else []
 
         if not modules:
-            # If view does not declare erp_module(s), default to authenticated
-            return True
+            # Fail closed: views using HasERPModulePermission must explicitly declare erp_module(s)
+            return False
 
         method_map = {
             "GET": "View",
@@ -84,7 +84,10 @@ class HasERPModulePermission(BasePermission):
         if not isinstance(matrix, dict):
             return False
 
-        return any(bool(matrix.get(m, {}).get(perm_action, False)) for m in modules)
+        return any(
+            isinstance(matrix.get(m), dict) and bool(matrix[m].get(perm_action, False))
+            for m in modules
+        )
 
 
 
