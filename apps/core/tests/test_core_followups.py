@@ -1,0 +1,135 @@
+"""Follow-up regression tests for Notifications, AuditLog RBAC, UserMeView, and CompanyDocument uploads."""
+
+import pytest
+from django.core.files.uploadedfile import SimpleUploadedFile
+from rest_framework import status
+from rest_framework.test import APIClient
+
+from apps.core.models import AuditLog, CompanyDocument, Notification, Role, User
+
+
+@pytest.mark.django_db
+class TestCoreFollowUps:
+    @pytest.fixture(autouse=True)
+    def setup_data(self):
+        self.client = APIClient()
+        self.settings_role = Role.objects.create(
+            name="Settings Admin",
+            matrix={"Settings": {"View": True}, "Documents": {"View": True, "Create": True}},
+        )
+        self.reports_only_role = Role.objects.create(
+            name="Reports Viewer",
+            matrix={"Reports": {"View": True, "Export": True}},
+        )
+        self.user_a = User.objects.create_user(
+            email="usera@zamirzac.com",
+            name="User A",
+            password="StrongPassword99!",
+            role=self.settings_role,
+        )
+        self.user_b = User.objects.create_user(
+            email="userb@zamirzac.com",
+            name="User B",
+            password="StrongPassword99!",
+            role=self.reports_only_role,
+        )
+
+    def test_notification_dismiss_allows_own_only_blocks_other_and_global(self):
+        own_notif = Notification.objects.create(user=self.user_a, title="Own Alert", body="Hello A")
+        other_notif = Notification.objects.create(user=self.user_b, title="Other Alert", body="Hello B")
+        global_notif = Notification.objects.create(user=None, title="Global Alert", body="Broadcast")
+
+        self.client.force_authenticate(user=self.user_a)
+
+        # Can delete own personal notification (Dismiss button)
+        res_own = self.client.delete(f"/api/v1/notifications/{own_notif.id}/")
+        assert res_own.status_code == status.HTTP_204_NO_CONTENT
+        assert not Notification.objects.filter(id=own_notif.id).exists()
+
+        # Cannot delete another user's notification
+        res_other = self.client.delete(f"/api/v1/notifications/{other_notif.id}/")
+        assert res_other.status_code in (status.HTTP_403_FORBIDDEN, status.HTTP_404_NOT_FOUND)
+        assert Notification.objects.filter(id=other_notif.id).exists()
+
+        # Cannot delete global broadcast
+        res_global = self.client.delete(f"/api/v1/notifications/{global_notif.id}/")
+        assert res_global.status_code == status.HTTP_405_METHOD_NOT_ALLOWED
+        assert Notification.objects.filter(id=global_notif.id).exists()
+
+        # Cannot POST spoofed notifications
+        assert (
+            self.client.post("/api/v1/notifications/", {"title": "Spoof"}, format="json").status_code
+            == status.HTTP_405_METHOD_NOT_ALLOWED
+        )
+
+    def test_notification_clear_all_leaves_global_broadcast_untouched(self):
+        own_notif = Notification.objects.create(user=self.user_a, title="Mine", is_read=False)
+        global_notif = Notification.objects.create(user=None, title="Global", is_read=False)
+
+        self.client.force_authenticate(user=self.user_a)
+        res = self.client.post("/api/v1/notifications/clear-all/")
+        assert res.status_code == status.HTTP_200_OK
+        assert res.data["deleted_count"] == 1
+        assert not Notification.objects.filter(id=own_notif.id).exists()
+
+        # Global broadcast must remain intact and unread for other users
+        global_notif.refresh_from_db()
+        assert global_notif.is_read is False
+
+    def test_audit_log_requires_settings_only_not_reports(self):
+        AuditLog.objects.create(user=self.user_a, user_name="User A", action="Login", module="Auth")
+
+        self.client.force_authenticate(user=self.user_b)
+        assert self.client.get("/api/v1/activity/").status_code == status.HTTP_403_FORBIDDEN
+
+        self.client.force_authenticate(user=self.user_a)
+        assert self.client.get("/api/v1/activity/").status_code == status.HTTP_200_OK
+
+    def test_auth_me_patch_accepts_profile_fields_and_blocks_privilege_fields(self):
+        self.client.force_authenticate(user=self.user_b)
+        res = self.client.patch(
+            "/api/v1/auth/me/",
+            {
+                "name": "User B Updated",
+                "phone": "+91 9876543210",
+                "department": "Sales",
+                "role": self.settings_role.id,
+                "is_staff": True,
+                "is_superuser": True,
+                "email": "hijacked@zamirzac.com",
+            },
+            format="json",
+        )
+        assert res.status_code == status.HTTP_200_OK
+        self.user_b.refresh_from_db()
+        assert self.user_b.name == "User B Updated"
+        assert self.user_b.phone == "+91 9876543210"
+        assert self.user_b.department == "Sales"
+        assert self.user_b.role_id == self.reports_only_role.id
+        assert self.user_b.is_staff is False
+        assert self.user_b.is_superuser is False
+        assert self.user_b.email == "userb@zamirzac.com"
+
+    @pytest.mark.parametrize("bad_name", ["evil.html", "xss.svg", "payload.js", "malware.exe", "run.sh"])
+    def test_company_document_rejects_dangerous_extensions(self, bad_name):
+        self.client.force_authenticate(user=self.user_a)
+        upload = SimpleUploadedFile(bad_name, b"<script>alert(1)</script>", content_type="text/html")
+        res = self.client.post(
+            "/api/v1/documents/",
+            {"name": bad_name, "category": "Other", "file": upload},
+            format="multipart",
+        )
+        assert res.status_code == status.HTTP_400_BAD_REQUEST
+        assert CompanyDocument.objects.filter(name=bad_name).count() == 0
+
+    @pytest.mark.parametrize("good_name", ["spec.pdf", "photo.png", "sheet.xlsx", "notes.txt", "data.csv", "doc.docx"])
+    def test_company_document_allows_safe_extensions(self, good_name):
+        self.client.force_authenticate(user=self.user_a)
+        upload = SimpleUploadedFile(good_name, b"safe content", content_type="application/octet-stream")
+        res = self.client.post(
+            "/api/v1/documents/",
+            {"name": good_name, "category": "Other", "file": upload},
+            format="multipart",
+        )
+        assert res.status_code == status.HTTP_201_CREATED
+        assert CompanyDocument.objects.filter(id=res.data["id"]).exists()

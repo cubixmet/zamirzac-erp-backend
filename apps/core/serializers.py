@@ -3,6 +3,7 @@ Serializers for authentication, users, roles, branches, and company configuratio
 Conforms strictly to frontend contracts in src/data/admin.ts and src/lib/access.tsx.
 """
 
+import os
 import uuid
 from rest_framework import serializers
 from rest_framework_simplejwt.serializers import TokenObtainPairSerializer, TokenRefreshSerializer
@@ -387,6 +388,23 @@ class NotificationSerializer(serializers.ModelSerializer):
             return f"{days} days ago"
 
 
+ALLOWED_DOCUMENT_EXTENSIONS = {
+    ".pdf",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".webp",
+    ".docx",
+    ".doc",
+    ".xlsx",
+    ".xls",
+    ".csv",
+    ".txt",
+    ".zip",
+}
+MAX_DOCUMENT_BYTES = 20 * 1024 * 1024
+
+
 class CompanyDocumentSerializer(serializers.ModelSerializer):
     """Serializer for CompanyDocument records with formatted fields."""
 
@@ -442,6 +460,19 @@ class CompanyDocumentSerializer(serializers.ModelSerializer):
         if not obj.created_at:
             return ""
         return obj.created_at.strftime("%Y-%m-%d")
+
+    def validate_file(self, file_obj):
+        if not file_obj:
+            return file_obj
+        filename = (getattr(file_obj, "name", "") or "").strip()
+        _, ext = os.path.splitext(filename.lower())
+        if ext not in ALLOWED_DOCUMENT_EXTENSIONS:
+            raise serializers.ValidationError(
+                f"File extension '{ext or 'none'}' is not allowed. Allowed types: {', '.join(sorted(ALLOWED_DOCUMENT_EXTENSIONS))}."
+            )
+        if getattr(file_obj, "size", 0) and file_obj.size > MAX_DOCUMENT_BYTES:
+            raise serializers.ValidationError("Uploaded document exceeds maximum size of 20 MB.")
+        return file_obj
 
     def create(self, validated_data):
         from django.utils import timezone

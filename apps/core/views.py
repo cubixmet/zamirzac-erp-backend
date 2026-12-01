@@ -11,7 +11,7 @@ from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.signing import BadSignature, SignatureExpired, TimestampSigner
 from django.core.validators import validate_email
 from django.db import connection, models, transaction
-from rest_framework import status, viewsets
+from rest_framework import mixins, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError
 from rest_framework.permissions import AllowAny, IsAuthenticated
@@ -974,12 +974,12 @@ class AuditLogViewSet(viewsets.ReadOnlyModelViewSet):
     queryset = AuditLog.objects.select_related("user").all()
     serializer_class = AuditLogSerializer
     permission_classes = [IsAuthenticated, HasERPModulePermission]
-    erp_modules = ["Settings", "Reports"]
+    erp_module = "Settings"
     filterset_fields = ["module", "action"]
     search_fields = ["user_name", "action", "module", "record", "description"]
 
 
-class NotificationViewSet(viewsets.ReadOnlyModelViewSet):
+class NotificationViewSet(mixins.DestroyModelMixin, viewsets.ReadOnlyModelViewSet):
     """
     ViewSet for In-App Notifications.
     Supports list, mark-read, mark-all-read, clear-all, and live event alert synchronization.
@@ -1011,6 +1011,20 @@ class NotificationViewSet(viewsets.ReadOnlyModelViewSet):
                 pass
         return super().list(request, *args, **kwargs)
 
+    def destroy(self, request, *args, **kwargs):
+        notification = self.get_object()
+        if notification.user_id is None:
+            return Response(
+                {"detail": "Global broadcast notifications cannot be deleted."},
+                status=status.HTTP_405_METHOD_NOT_ALLOWED,
+            )
+        if notification.user_id != request.user.id:
+            return Response(
+                {"detail": "You can only delete your own notifications."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        return super().destroy(request, *args, **kwargs)
+
     @action(detail=True, methods=["post", "patch"], url_path="mark-read")
     def mark_read(self, request, pk=None):
         notification = self.get_object()
@@ -1030,10 +1044,10 @@ class NotificationViewSet(viewsets.ReadOnlyModelViewSet):
 
     @action(detail=False, methods=["post", "delete"], url_path="clear-all")
     def clear_all(self, request):
-        # Only delete personal notifications owned by the user; mark global broadcasts read.
+        # Notification.is_read is a single shared row flag (no per-user read tracking),
+        # so clear_all only removes personal notifications and leaves global broadcasts untouched.
         personal_qs = Notification.objects.filter(user=request.user)
         deleted_count, _ = personal_qs.delete()
-        Notification.objects.filter(user__isnull=True, is_read=False).update(is_read=True)
         return Response({"success": True, "deleted_count": deleted_count})
 
     @action(detail=False, methods=["post"], url_path="sync-alerts")
