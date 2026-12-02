@@ -10,9 +10,12 @@ Running list of frontend changes needed to stay compatible with backend security
    - `AuditLogViewSet` requires `Settings.View` permission (aligned with frontend route `/activity` gating behind Settings), so non-Settings roles cannot fetch audit logs via API.
    - Action required: Confirm no screens outside Settings attempt to fetch `/api/v1/audit-logs/`.
 
-3. **Bank Account Numbers Masking (`Employee` API)**
-   - `EmployeeSerializer.account_number` is `write_only=True` and responses return `account_number_masked` (e.g., `XXXX1234`); blank edits omit `account_number` so existing stored account numbers are preserved untouched.
-   - Action required: Update employee edit/view forms (`employee-sections.tsx` and related unit tests) to display `account_number_masked` and only send `account_number` when the user types a new value.
+3. **Bank Account Numbers Masking (`BankAccount` & `Employee` APIs)**
+   - Both `BankAccountSerializer` (`/api/v1/finance/bank-accounts/`) and `EmployeeSerializer` (`/api/v1/hr/employees/`) mark `account_number` as `write_only=True` and return read-only `account_number_masked` (`•••• •••• {last4}`). Submitting a masked placeholder string (`••••`, `····`, `****`, `XXXX...`) on `POST`/`PATCH`/`PUT` is rejected with `400 Bad Request`; omitting `account_number` on `PATCH`/`PUT` preserves the stored number unchanged. `?q=` search on `/api/v1/finance/bank-accounts/` matches `account_number` strictly on exact last 4 digits (`?q=<last4>`).
+   - Actions required:
+     - `zamirzac-erp-frontend/src/components/accounting/sections.tsx` (lines ~47 & ~768): read `b.account_number_masked` instead of `b.account_number ? ...slice(-4) : "—"`.
+     - `zamirzac-erp-frontend/src/components/hr/attendance-sections.tsx` (line ~158): read `e.account_number_masked || ""` instead of `e.account_number || ""`.
+     - `zamirzac-erp-frontend/src/components/hr/employee-sections.tsx` (line ~96, `openEditSalary`, `handleSaveSalary`, salary dialog): map `e.account_number_masked || "—"` for display/payslip input, show the masked value as a hint in the salary modal while leaving the `account_number` input blank (`""`) unless the user enters a new full account number, and omit `account_number` from the `PATCH /hr/employees/{id}/` payload unless non-empty/changed (and update related frontend unit tests).
 
 4. **Remove Developer Mode GPS Bypass Button**
    - Remove the Developer Mode GPS bypass button and forced `"verified"` geofence fallback on the frontend (`hr-sections.tsx` / attendance check-in), relying solely on backend geofence validation.

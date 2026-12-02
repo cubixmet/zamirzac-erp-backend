@@ -70,3 +70,8 @@ Running checklist of manual configuration, database, and server actions required
 
 13. **Committed Full Test Suite & Testing Configuration**
     - `pytest.ini`, `config/settings/testing.py`, and all app `tests/` packages (with synthetic email fixtures instead of personal Gmail addresses) are now committed directly on `fix/security-and-qa` as real files rather than untracked external copies, so clean checkouts and CI run the full suite.
+
+14. **Masked Bank Account APIs & Search Restriction (`BankAccount`, `Employee`)**
+    - `BankAccountSerializer` and `EmployeeSerializer` keep `account_number` `write_only=True` and return `account_number_masked` (`•••• •••• {last4}`). Masked strings sent in writes are rejected with `400`; omitting `account_number` on `PATCH`/`PUT` leaves the DB value unchanged.
+    - `/api/v1/finance/bank-accounts/?q=` matches `account_number` only for an exact 4-digit query (`iendswith`), blocking prefix/substring enumeration.
+    - Note for Bank Execution CSV: `/api/v1/finance/payment-batches/{id}/download-file/` intentionally emits decrypted unmasked beneficiary account numbers for portal execution and logs an `ExportBankFile` `AuditLog` entry.
