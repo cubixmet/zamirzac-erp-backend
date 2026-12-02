@@ -40,3 +40,17 @@ Running list of frontend changes needed to stay compatible with backend security
 10. **Stock Movements & Transfers Immutability (`StockMovementViewSet`, `StockTransferViewSet`)**
     - Both ViewSets allow only `GET` and `POST` (`PATCH`/`PUT`/`DELETE` return `405 Method Not Allowed`).
     - Action required: Confirm no frontend screen offers edit/delete actions on stock movements or stock transfers.
+
+11. **Known Gap — Unwired or Backend-Unsupported `Void` Buttons in UI**
+    - `DataTable` (`src/components/erp/DataTable.tsx`) removes a row from local React state only and shows `"<id> voided"` when `removeLabel="Void"` is set without an `onDelete` handler (calling **no backend API**), and no backend `void` / reversing-entry endpoint exists for `CustomerPayment`, supplier payments, `SalesInvoice`, or `PurchaseBill` (only `JournalEntry` has `POST /api/v1/finance/journal-entries/{id}/reverse/`):
+      - `Receipts` (`src/components/accounting/sections.tsx:1068`) & `CustomerReceipts` (`src/components/sales/sales-sections.tsx:729`): `removeLabel="Void"` with no `onDelete`; no backend void/reversal endpoint for `CustomerPayment` (`DELETE` is blocked with `400` once a `JournalEntry` exists).
+      - `Payments` (`src/components/accounting/sections.tsx:1211`): `removeLabel="Void"` with no `onDelete`; no backend supplier-payment delete/void/reversal endpoint exists.
+      - `CashBank` Transfers tab (`src/components/accounting/sections.tsx:928`) & `JournalEntries` (`src/components/accounting/sections.tsx:689`): `removeLabel="Void"` with no `onDelete` (`JournalEntries` does not invoke existing `POST /finance/journal-entries/{id}/reverse/`, and Cash/Bank transfers have no dedicated void/reversal endpoint).
+      - `PurchaseBills` (`src/components/ops/purchase-sections.tsx:680`): `removeLabel="Void"` with no `onDelete`; backend blocks `DELETE` (`400`) on `Posted`/`Paid`/`Partial` bills (requires Purchase Return / Debit Note).
+      - `SalesInvoices` (`src/components/sales/sales-sections.tsx:291`): `removeLabel="Void"` calls `DELETE /api/v1/sales/invoices/{id}/`, which backend blocks (`400`) on `Pending`/`Partial`/`Paid`/GL-posted invoices (requires Credit Note / Sales Return).
+      - `CreditNotes` (`src/components/sales/sales-sections.tsx:986`): `removeLabel="Void"` calls `DELETE /api/v1/sales/credit-notes/{id}/` (hard delete, not a reversing void).
+    - Action required: Wire `JournalEntries` Void to `/reverse/`, disable/hide Void on GL-posted/settled records until reversing/void endpoints are designed, or clarify reversal workflow with Product/Accounting.
+
+12. **Manufacturing Order Completion (`ProductionOrderViewSet`)**
+    - `POST /api/v1/manufacturing/orders/{id}/complete/` now requires `Manufacturing.Edit` permission (`action_permissions_map = {"complete": "Edit"}`).
+    - Action required: Ensure the Completion button on Manufacturing Production Orders is gated on `Manufacturing.Edit` rather than only `Manufacturing.Create`/`View`.

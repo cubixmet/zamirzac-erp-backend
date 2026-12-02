@@ -48,3 +48,22 @@ Running checklist of manual configuration, database, and server actions required
 7. **Frontend Follow-Ups Required (Purchases)**
    - **Supplier Payments screen (`zamirzac-erp-frontend/src/components/ops/purchase-sections.tsx` `SupplierPayments`)**: Currently records bill payments by calling `PATCH /api/v1/purchases/bills/{id}/` with `{"paid_amount": ...}`, which is now blocked on `Posted` bills. Switch this screen to a dedicated supplier payment endpoint once approved/implemented.
    - **Purchase Bill Branch Selection (`NewBill` & `AiBillEntry` in `purchase-sections.tsx`)**: Neither form sends a `branch` ID in the payload yet. When multiple active branches exist in the DB and the user has no `user.branch` set, creating a `Posted` bill will return `400` asking to select a branch until a branch picker is wired into the form.
+
+8. **GitHub Actions CI Workflow (`.github/workflows/tests.yml`) Has Never Been Executed**
+   - `.github/workflows/tests.yml` has been added and validated locally with PyYAML (`yaml.safe_load`; `actionlint` is not installed in this environment), but **it has never been executed on GitHub Actions** and no local PostgreSQL 16 / Docker instance was available to run it.
+   - Action required: Push to CI or run `pytest --ds=config.settings.local -q` against PostgreSQL 16 (ensuring `ENVIRONMENT=ci`, `DJANGO_DEBUG=False`, and `assert connection.vendor == 'postgresql'`) before merge/deployment.
+   - Note on test discovery: `main` (`fc37dca`) did not commit `pytest.ini`, `config/settings/testing.py`, or the legacy symlinked `apps/**/tests/test_*.py` files; only the newly committed security/QA test suites are tracked in Git on `fix/security-and-qa`.
+
+9. **Parties Concurrent Code Generation Test Must Be Verified on PostgreSQL CI**
+   - On SQLite, `apps/parties/tests/test_party_code_concurrency.py` (`test_concurrent_customer_creation` / `test_concurrent_supplier_creation`) is flaky under multi-threaded write contention (`database table is locked`) because SQLite uses database-wide write locks and ignores `SELECT ... FOR UPDATE`.
+   - Action required: Verify both concurrency tests pass reliably under PostgreSQL 16 in the CI run (`SELECT ... FOR UPDATE` row locking on `PartySequence` + unique constraints on `Customer.code` / `Supplier.code`).
+
+10. **Known Accounting Gap — Void / Reversing-Entry Endpoints**
+    - Only `JournalEntryViewSet` exposes `POST /api/v1/finance/journal-entries/{id}/reverse/`. There is no void or reversing-entry endpoint for `CustomerPayment`, supplier payments (`PaymentBatch` has `cancel`/`recall`, not a GL-reversing void), `SalesInvoice`, or `PurchaseBill`.
+    - Posted GL entries, GL-posted `CustomerPayment`s, `Posted`/`Paid` `PurchaseBill`s, and `Pending`/`Partial`/`Paid` `SalesInvoice`s cannot be deleted or edited directly.
+
+11. **Supplier Payment Flow Gap (Reported Only — Pending Approval)**
+    - Neither the old `PATCH /api/v1/purchases/bills/{id}/` (`paid_amount`) flow nor `reconcile_payment_batch_responses` posts a GL `JournalEntry` (Debit Sundry Creditors `2110` / Credit Bank `1120` or Cash `1110`). Dedicated supplier payment recording/posting is not built yet.
+
+12. **Manufacturing `complete` Permission Change**
+    - `ProductionOrderViewSet.complete` now requires `Manufacturing.Edit` (`action_permissions_map = {"complete": "Edit"}`) instead of defaulting to `Create`. Review any custom roles that hold `Manufacturing.Create` without `Manufacturing.Edit`.
