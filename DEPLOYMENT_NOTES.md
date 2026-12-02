@@ -67,3 +67,6 @@ Running checklist of manual configuration, database, and server actions required
 
 12. **Manufacturing `complete` Permission Change**
     - `ProductionOrderViewSet.complete` now requires `Manufacturing.Edit` (`action_permissions_map = {"complete": "Edit"}`) instead of defaulting to `Create`. Review any custom roles that hold `Manufacturing.Create` without `Manufacturing.Edit`.
+
+13. **Committed Full Test Suite & Testing Configuration**
+    - `pytest.ini`, `config/settings/testing.py`, and all app `tests/` packages (with synthetic email fixtures instead of personal Gmail addresses) are now committed directly on `fix/security-and-qa` as real files rather than untracked external copies, so clean checkouts and CI run the full suite.
