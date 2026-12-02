@@ -41,6 +41,9 @@ class ProductionOrderViewSet(viewsets.ModelViewSet):
     serializer_class = ProductionOrderSerializer
     permission_classes = [IsAuthenticated, HasERPModulePermission]
     erp_module = "Manufacturing"
+    action_permissions_map = {
+        "complete": "Edit",
+    }
 
     def get_queryset(self):
         qs = super().get_queryset()
