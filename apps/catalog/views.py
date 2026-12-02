@@ -3,9 +3,12 @@ API views for Category, Unit of Measure, Item, and Bill of Materials (BOM).
 Conforms strictly to frontend contracts in src/data/ops.ts.
 """
 
-from django.db.models import Prefetch, Q
+from django.db.models import Count, Max, Prefetch, Q, Sum
+from django.utils import timezone
 from rest_framework import viewsets
 from rest_framework.permissions import IsAuthenticated
+from rest_framework.response import Response
+from rest_framework.views import APIView
 
 from apps.catalog.models import (
     BillOfMaterials,
@@ -13,6 +16,7 @@ from apps.catalog.models import (
     Category,
     Item,
     StockMovement,
+    StockTransfer,
     UnitOfMeasure,
     WarehouseStock,
 )
@@ -22,10 +26,12 @@ from apps.catalog.serializers import (
     ItemSerializer,
     StockMovementCreateSerializer,
     StockMovementSerializer,
+    StockTransferSerializer,
     UnitOfMeasureSerializer,
     WarehouseStockSerializer,
 )
 from apps.common.permissions import HasERPModulePermission
+from apps.common.utils import safe_date_param, safe_int_param
 
 
 class CategoryViewSet(viewsets.ModelViewSet):
@@ -106,7 +112,10 @@ class ItemViewSet(viewsets.ModelViewSet):
         if item_type and item_type != "all":
             qs = qs.filter(item_type=item_type)
         if category_id and category_id != "all":
-            qs = qs.filter(category_id=category_id)
+            parsed_cat = safe_int_param(category_id)
+            if parsed_cat is None:
+                return qs.none()
+            qs = qs.filter(category_id=parsed_cat)
         if status_filter:
             qs = qs.filter(status=status_filter)
         if q:
@@ -138,7 +147,10 @@ class BillOfMaterialsViewSet(viewsets.ModelViewSet):
         if status_filter:
             qs = qs.filter(status=status_filter)
         if finished_good_id:
-            qs = qs.filter(finished_good_id=finished_good_id)
+            parsed_fg = safe_int_param(finished_good_id)
+            if parsed_fg is None:
+                return qs.none()
+            qs = qs.filter(finished_good_id=parsed_fg)
         if q:
             qs = qs.filter(Q(code__icontains=q) | Q(finished_good__name__icontains=q))
         return qs
@@ -180,16 +192,18 @@ class WarehouseStockViewSet(viewsets.ReadOnlyModelViewSet):
         q = self.request.query_params.get("q")
 
         if branch_param and branch_param != "all":
-            if str(branch_param).isdigit():
-                qs = qs.filter(branch_id=branch_param)
+            parsed_branch = safe_int_param(branch_param)
+            if parsed_branch is not None and str(branch_param).strip().isdigit():
+                qs = qs.filter(branch_id=parsed_branch)
             else:
                 qs = qs.filter(
                     Q(branch__code__iexact=branch_param) | Q(branch__name__iexact=branch_param)
                 )
 
         if item_param and item_param != "all":
-            if str(item_param).isdigit():
-                qs = qs.filter(item_id=item_param)
+            parsed_item = safe_int_param(item_param)
+            if parsed_item is not None and str(item_param).strip().isdigit():
+                qs = qs.filter(item_id=parsed_item)
             else:
                 qs = qs.filter(item__code__iexact=item_param)
 
@@ -221,6 +235,7 @@ class StockMovementViewSet(viewsets.ModelViewSet):
     )
     permission_classes = [IsAuthenticated, HasERPModulePermission]
     erp_module = "Inventory"
+    http_method_names = ["get", "post", "head", "options"]
 
     def get_serializer_class(self):
         if self.action in ("create",):
@@ -239,16 +254,18 @@ class StockMovementViewSet(viewsets.ModelViewSet):
         q = self.request.query_params.get("q")
 
         if branch_param and branch_param != "all":
-            if str(branch_param).isdigit():
-                qs = qs.filter(branch_id=branch_param)
+            parsed_branch = safe_int_param(branch_param)
+            if parsed_branch is not None and str(branch_param).strip().isdigit():
+                qs = qs.filter(branch_id=parsed_branch)
             else:
                 qs = qs.filter(
                     Q(branch__code__iexact=branch_param) | Q(branch__name__iexact=branch_param)
                 )
 
         if item_param and item_param != "all":
-            if str(item_param).isdigit():
-                qs = qs.filter(item_id=item_param)
+            parsed_item = safe_int_param(item_param)
+            if parsed_item is not None and str(item_param).strip().isdigit():
+                qs = qs.filter(item_id=parsed_item)
             else:
                 qs = qs.filter(item__code__iexact=item_param)
 
@@ -262,10 +279,16 @@ class StockMovementViewSet(viewsets.ModelViewSet):
             qs = qs.filter(reference_document__icontains=ref_doc)
 
         if date_from:
-            qs = qs.filter(created_at__date__gte=date_from)
+            parsed_from = safe_date_param(date_from)
+            if parsed_from is None:
+                return qs.none()
+            qs = qs.filter(created_at__date__gte=parsed_from)
 
         if date_to:
-            qs = qs.filter(created_at__date__lte=date_to)
+            parsed_to = safe_date_param(date_to)
+            if parsed_to is None:
+                return qs.none()
+            qs = qs.filter(created_at__date__lte=parsed_to)
 
         if q:
             qs = qs.filter(
@@ -283,7 +306,6 @@ class StockMovementViewSet(viewsets.ModelViewSet):
         movement = serializer.save()
         output_serializer = StockMovementSerializer(movement)
         from rest_framework import status
-        from rest_framework.response import Response
         return Response(output_serializer.data, status=status.HTTP_201_CREATED)
 
 
@@ -293,13 +315,11 @@ class StockTransferViewSet(viewsets.ModelViewSet):
     Atomic ledger postings are coordinated on create.
     """
 
-    from apps.catalog.models import StockTransfer
-    from apps.catalog.serializers import StockTransferSerializer
-
     queryset = StockTransfer.objects.select_related("item", "from_branch", "to_branch", "created_by").all()
     serializer_class = StockTransferSerializer
     permission_classes = [IsAuthenticated, HasERPModulePermission]
     erp_module = "Inventory"
+    http_method_names = ["get", "post", "head", "options"]
 
     def get_queryset(self):
         qs = super().get_queryset()
@@ -308,7 +328,11 @@ class StockTransferViewSet(viewsets.ModelViewSet):
         from_b = self.request.query_params.get("from")
         to_b = self.request.query_params.get("to")
         if item_param and item_param != "all":
-            qs = qs.filter(Q(item__code__iexact=item_param) | Q(item__id=item_param if str(item_param).isdigit() else 0))
+            parsed_item = safe_int_param(item_param)
+            if parsed_item is not None and str(item_param).strip().isdigit():
+                qs = qs.filter(Q(item__code__iexact=item_param) | Q(item_id=parsed_item))
+            else:
+                qs = qs.filter(item__code__iexact=item_param)
         if status_param and status_param != "all":
             qs = qs.filter(status=status_param)
         if from_b and from_b != "all":
@@ -318,16 +342,10 @@ class StockTransferViewSet(viewsets.ModelViewSet):
         return qs
 
 
-from rest_framework.views import APIView
-from rest_framework.response import Response
-from django.db.models import Sum
-from django.utils import timezone
-
-
 class ProductAnalyticsView(APIView):
     """
     Calculates live product performance analytics across sales invoices,
-    purchase bills, and production orders.
+    purchase bills, and production orders using constant-count grouped queries.
     """
 
     permission_classes = [IsAuthenticated, HasERPModulePermission]
@@ -338,34 +356,70 @@ class ProductAnalyticsView(APIView):
         from apps.purchases.models import PurchaseBillLine
         from apps.manufacturing.models import ProductionOrder
 
-        items = Item.objects.select_related("category", "uom").prefetch_related("warehouse_stocks").all()
+        items = list(Item.objects.select_related("category", "uom").all())
         now = timezone.now()
+
+        # Aggregate each related table independently to avoid JOIN row multiplication
+        # while eliminating N+1 queries per item.
+        sales_by_item = {
+            row["item_id"]: row
+            for row in SalesInvoiceLine.objects.values("item_id").annotate(
+                q=Sum("quantity"),
+                r=Sum("taxable_amount"),
+                freq=Count("invoice_id", distinct=True),
+            )
+        }
+        purch_by_item = {
+            row["item_id"]: row
+            for row in PurchaseBillLine.objects.values("item_id").annotate(
+                q=Sum("quantity"),
+                c=Sum("taxable_amount"),
+            )
+        }
+        prod_by_item = {
+            row["product_id"]: row
+            for row in ProductionOrder.objects.values("product_id").annotate(
+                p=Sum("produced_quantity"),
+            )
+        }
+        ws_by_item = {
+            row["item_id"]: row
+            for row in WarehouseStock.objects.values("item_id").annotate(
+                s=Sum("quantity"),
+                last_ws=Max("last_movement_at"),
+            )
+        }
+        mov_by_item = {
+            row["item_id"]: row["last_mov"]
+            for row in StockMovement.objects.values("item_id").annotate(
+                last_mov=Max("created_at"),
+            )
+        }
+
         results = []
 
         for item in items:
-            # Sales stats
-            sales_lines = SalesInvoiceLine.objects.filter(item=item)
-            sales_qty = float(sales_lines.aggregate(q=Sum("quantity"))["q"] or 0)
-            sales_revenue = float(sales_lines.aggregate(r=Sum("taxable_amount"))["r"] or 0)
-            sales_freq = sales_lines.values("invoice_id").distinct().count()
+            s_row = sales_by_item.get(item.id) or {}
+            sales_qty = float(s_row.get("q") or 0)
+            sales_revenue = float(s_row.get("r") or 0)
+            sales_freq = int(s_row.get("freq") or 0)
 
-            # Purchase stats
-            purch_lines = PurchaseBillLine.objects.filter(item=item)
-            purch_qty = float(purch_lines.aggregate(q=Sum("quantity"))["q"] or 0)
-            purch_cost = float(purch_lines.aggregate(c=Sum("taxable_amount"))["c"] or 0)
+            p_row = purch_by_item.get(item.id) or {}
+            purch_qty = float(p_row.get("q") or 0)
+            purch_cost = float(p_row.get("c") or 0)
 
-            # Production stats
-            prod_orders = ProductionOrder.objects.filter(product=item)
-            production_qty = float(prod_orders.aggregate(p=Sum("produced_quantity"))["p"] or 0)
+            pr_row = prod_by_item.get(item.id) or {}
+            production_qty = float(pr_row.get("p") or 0)
 
-            # Stock stats
-            current_stock = float(item.warehouse_stocks.aggregate(s=Sum("quantity"))["s"] or 0)
-            mov = StockMovement.objects.filter(item=item).order_by("-created_at").first()
-            latest_mov = item.warehouse_stocks.filter(last_movement_at__isnull=False).order_by("-last_movement_at").first()
-            if mov and mov.created_at:
-                days_idle = (now - mov.created_at).days
-            elif latest_mov and latest_mov.last_movement_at:
-                days_idle = (now - latest_mov.last_movement_at).days
+            ws_row = ws_by_item.get(item.id) or {}
+            current_stock = float(ws_row.get("s") or 0)
+
+            last_mov_at = mov_by_item.get(item.id)
+            last_ws_at = ws_row.get("last_ws")
+            if last_mov_at:
+                days_idle = (now - last_mov_at).days
+            elif last_ws_at:
+                days_idle = (now - last_ws_at).days
             elif item.created_at:
                 days_idle = (now - item.created_at).days
             else:
@@ -374,7 +428,6 @@ class ProductAnalyticsView(APIView):
             unit_purchase = float(item.purchase_price or 0)
             unit_sell = float(item.selling_price or 0)
 
-            # Financial metrics
             cost = purch_cost if purch_cost > 0 else (sales_qty * unit_purchase)
             sell_value = sales_revenue if sales_revenue > 0 else (sales_qty * unit_sell)
             profit = sell_value - (sales_qty * unit_purchase)
