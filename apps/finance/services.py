@@ -967,6 +967,7 @@ def post_sales_invoice_to_gl(invoice, user=None) -> JournalEntry | None:
         cgst = invoice.cgst_amount or Decimal("0.00")
         sgst = invoice.sgst_amount or Decimal("0.00")
         igst = invoice.igst_amount or Decimal("0.00")
+        posted_tax = Decimal("0.00")
 
         if cgst > Decimal("0.00") or sgst > Decimal("0.00") or igst > Decimal("0.00"):
             if is_interstate and igst > Decimal("0.00"):
@@ -980,6 +981,7 @@ def post_sales_invoice_to_gl(invoice, user=None) -> JournalEntry | None:
                     description=f"Output IGST on {invoice.code}",
                 )
                 line_num += 1
+                posted_tax += igst
             else:
                 if cgst > Decimal("0.00"):
                     cgst_acct = get_or_create_gl_account("2120", "GST Output Payable", "Liabilities")
@@ -992,6 +994,7 @@ def post_sales_invoice_to_gl(invoice, user=None) -> JournalEntry | None:
                         description=f"Output CGST on {invoice.code}",
                     )
                     line_num += 1
+                    posted_tax += cgst
                 if sgst > Decimal("0.00"):
                     sgst_acct = get_or_create_gl_account("2120", "GST Output Payable", "Liabilities")
                     JournalEntryLine.objects.create(
@@ -1003,6 +1006,7 @@ def post_sales_invoice_to_gl(invoice, user=None) -> JournalEntry | None:
                         description=f"Output SGST on {invoice.code}",
                     )
                     line_num += 1
+                    posted_tax += sgst
         elif tax_total > Decimal("0.00"):
             gst_acct = get_or_create_gl_account("2120", "GST Output Payable", "Liabilities")
             JournalEntryLine.objects.create(
@@ -1014,10 +1018,11 @@ def post_sales_invoice_to_gl(invoice, user=None) -> JournalEntry | None:
                 description=f"Output GST on {invoice.code}",
             )
             line_num += 1
+            posted_tax += tax_total
 
         # Dedicated Round Off GL line when invoice total is rounded from line totals (< 1.00 INR)
-        round_off = (invoice.total_amount or Decimal("0.00")) - (taxable + tax_total)
-        if round_off != Decimal("0.00"):
+        round_off = (invoice.total_amount or Decimal("0.00")) - (taxable + posted_tax)
+        if round_off != Decimal("0.00") and abs(round_off) < Decimal("1.00"):
             round_off_acct = get_or_create_gl_account("5290", "Round Off", "Expenses")
             if round_off > Decimal("0.00"):
                 JournalEntryLine.objects.create(
