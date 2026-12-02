@@ -9,7 +9,7 @@ from django.core.management import call_command
 
 from apps.catalog.models import Category, Item, StockMovement, UnitOfMeasure
 from apps.core.models import Branch, CompanyDocument, User
-from apps.finance.models import AccountingPeriod, FiscalYear, JournalEntry
+from apps.finance.models import Account, AccountingPeriod, FiscalYear, JournalEntry, JournalEntryLine
 from apps.hr.models import Department, Designation, Employee, PayrollRun, PayrollSlip
 from apps.parties.models import Customer, Supplier
 from apps.purchases.models import PurchaseBill
@@ -158,6 +158,25 @@ def test_audit_data_integrity_reports_anomalies_without_mutating_db():
         balance_amount=Decimal("400.00"),
     )
 
+    # Manual Debit 2110 / Credit 1120 journal entry unlinked to any bill
+    acct_creditors = Account.objects.create(code="2110", name="Sundry Creditors", account_type="Liabilities")
+    acct_bank = Account.objects.create(code="1120", name="Bank Accounts", account_type="Assets")
+    manual_je = JournalEntry.objects.create(
+        entry_number="JE-MAN-SUP-1",
+        entry_type="Payment",
+        date=date(2026, 10, 16),
+        fiscal_year=fy,
+        accounting_period=period,
+        status="Posted",
+        narration="Manual supplier payment without bill link",
+    )
+    JournalEntryLine.objects.create(
+        journal_entry=manual_je, line_number=1, account=acct_creditors, debit_amount=Decimal("200.00"), credit_amount=Decimal("0.00")
+    )
+    JournalEntryLine.objects.create(
+        journal_entry=manual_je, line_number=2, account=acct_bank, debit_amount=Decimal("0.00"), credit_amount=Decimal("200.00")
+    )
+
     out = StringIO()
     call_command("audit_data_integrity", stdout=out)
     text = out.getvalue()
@@ -193,7 +212,11 @@ def test_audit_data_integrity_reports_anomalies_without_mutating_db():
     assert "GL-eligible SalesInvoices missing JournalEntry: 1" in text
     assert "PurchaseBills with paid/balance/payment_status mismatch: 1" in text
     assert "code=BILL-PAY-MISMATCH" in text
+    assert "SalesInvoices with received_amount > 0 missing cleared payment or GL receipt: 1" in text
+    assert "PurchaseBills with paid_amount > 0 missing payment GL (debit 2110): 1" in text
+    assert "Manual Debit 2110 / Credit bank-or-cash entries not linked to any bill: 1" in text
+    assert "entry_number=JE-MAN-SUP-1" in text
 
     # Strictly read-only: no GL or stock rows created for bill_missing
-    assert JournalEntry.objects.count() == 1
+    assert JournalEntry.objects.count() == 2
     assert StockMovement.objects.count() == 1

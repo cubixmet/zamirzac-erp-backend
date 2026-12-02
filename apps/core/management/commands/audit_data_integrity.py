@@ -20,7 +20,7 @@ from django.db.models import Count, F, Q, Sum
 from apps.catalog.models import StockMovement
 from apps.core.models import Branch, CompanyDocument, User
 from apps.core.serializers import ALLOWED_DOCUMENT_EXTENSIONS
-from apps.finance.models import JournalEntry
+from apps.finance.models import JournalEntry, JournalEntryLine
 from apps.hr.models import Employee, PayrollRun, PayrollSlip
 from apps.purchases.models import PurchaseBill
 from apps.sales.models import CustomerPayment, Quotation, SalesInvoice
@@ -303,4 +303,111 @@ class Command(BaseCommand):
                 f"  - id={bill.id} code={bill.code} stage={bill.stage} "
                 f"payment_status={bill.payment_status} total={total} paid={paid} "
                 f"balance={balance} expected_balance={expected_balance}"
+            )
+
+        # 12. SalesInvoices with received_amount > 0 and no Cleared CustomerPayment or receipt JournalEntry
+        received_invoices = list(
+            SalesInvoice.objects.filter(received_amount__gt=Decimal("0.00")).order_by("id")
+        )
+        cleared_payments = list(
+            CustomerPayment.objects.filter(
+                invoice_id__in=[inv.id for inv in received_invoices],
+                status="Cleared",
+            )
+        )
+        payments_by_inv: dict[int, list[int]] = defaultdict(list)
+        for pay in cleared_payments:
+            if pay.invoice_id:
+                payments_by_inv[pay.invoice_id].append(pay.id)
+
+        all_cleared_pay_ids = [pay.id for pay in cleared_payments]
+        pay_gl_by_doc = set(
+            JournalEntry.objects.filter(
+                source_document_type="CustomerPayment",
+                source_document_id__in=all_cleared_pay_ids,
+            ).values_list("source_document_id", flat=True)
+        )
+        pay_gl_by_key = set(
+            JournalEntry.objects.filter(
+                idempotency_key__in=[f"CUST-PAY-{pid}" for pid in all_cleared_pay_ids]
+            ).values_list("idempotency_key", flat=True)
+        )
+        invoices_missing_receipt_gl = []
+        for inv in received_invoices:
+            pids = payments_by_inv.get(inv.id, [])
+            has_payment = bool(pids)
+            has_gl = any(
+                (pid in pay_gl_by_doc) or (f"CUST-PAY-{pid}" in pay_gl_by_key)
+                for pid in pids
+            )
+            if not has_payment or not has_gl:
+                invoices_missing_receipt_gl.append((inv, has_payment, has_gl))
+        self.stdout.write(
+            "=== SalesInvoice Received > 0 Missing Cleared Payment or Receipt GL Check (Read-Only) ==="
+        )
+        self.stdout.write(f"Total SalesInvoices with received_amount > 0: {len(received_invoices)}")
+        self.stdout.write(
+            f"SalesInvoices with received_amount > 0 missing cleared payment or GL receipt: {len(invoices_missing_receipt_gl)}"
+        )
+        for inv, has_payment, has_gl in invoices_missing_receipt_gl:
+            self.stdout.write(
+                f"  - id={inv.id} code={inv.code} received_amount={inv.received_amount} "
+                f"has_cleared_payment={has_payment} has_receipt_gl={has_gl}"
+            )
+
+        # 13. PurchaseBills with paid_amount > 0 and no payment JournalEntry debiting 2110
+        paid_bills = list(
+            PurchaseBill.objects.filter(paid_amount__gt=Decimal("0.00")).order_by("id")
+        )
+        bill_debit_2110_ids = set(
+            JournalEntryLine.objects.filter(
+                account__code="2110",
+                debit_amount__gt=Decimal("0.00"),
+                journal_entry__source_document_type__in=["PurchaseBill", "SupplierPayment"],
+                journal_entry__source_document_id__isnull=False,
+            ).values_list("journal_entry__source_document_id", flat=True)
+        )
+        paid_bills_no_gl = [bill for bill in paid_bills if bill.id not in bill_debit_2110_ids]
+        self.stdout.write("=== PurchaseBill Paid > 0 Missing Debit-2110 Payment GL Check (Read-Only) ===")
+        self.stdout.write(f"Total PurchaseBills with paid_amount > 0: {len(paid_bills)}")
+        self.stdout.write(
+            f"PurchaseBills with paid_amount > 0 missing payment GL (debit 2110): {len(paid_bills_no_gl)}"
+        )
+        for bill in paid_bills_no_gl:
+            self.stdout.write(
+                f"  - id={bill.id} code={bill.code} stage={bill.stage} paid_amount={bill.paid_amount}"
+            )
+
+        # 14. Manual Debit 2110 / Credit bank-or-cash JournalEntries not linked to any bill
+        debit_2110_je_ids = set(
+            JournalEntryLine.objects.filter(
+                account__code="2110",
+                debit_amount__gt=Decimal("0.00"),
+            ).values_list("journal_entry_id", flat=True)
+        )
+        credit_cash_bank_je_ids = set(
+            JournalEntryLine.objects.filter(credit_amount__gt=Decimal("0.00"))
+            .filter(
+                Q(account__code__in=["1110", "1120"])
+                | Q(account__bank_accounts__isnull=False)
+                | Q(account__cash_accounts__isnull=False)
+            )
+            .values_list("journal_entry_id", flat=True)
+        )
+        manual_supplier_payment_jes = list(
+            JournalEntry.objects.filter(id__in=(debit_2110_je_ids & credit_cash_bank_je_ids))
+            .exclude(
+                source_document_type__in=["PurchaseBill", "SupplierPayment"],
+                source_document_id__isnull=False,
+            )
+            .order_by("id")
+        )
+        self.stdout.write("=== Manual Debit 2110 / Credit Bank-or-Cash Unlinked JournalEntries (Read-Only) ===")
+        self.stdout.write(
+            f"Manual Debit 2110 / Credit bank-or-cash entries not linked to any bill: {len(manual_supplier_payment_jes)}"
+        )
+        for je in manual_supplier_payment_jes:
+            self.stdout.write(
+                f"  - id={je.id} entry_number={je.entry_number} date={je.date} "
+                f"status={je.status} source_document_type={je.source_document_type!r}"
             )
