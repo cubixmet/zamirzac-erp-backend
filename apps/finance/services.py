@@ -1283,7 +1283,7 @@ def get_system_financial_reconciliation():
     debtor_gl_balance = _get_account_balance("1120")
 
     # 4. Accounts Payable (AP) check
-    ap_bill_unpaid = PurchaseBill.objects.filter(stage="Posted", payment_status__in=["Pending", "Partially Paid"]).aggregate(
+    ap_bill_unpaid = PurchaseBill.objects.filter(stage="Posted", payment_status__in=["Pending", "Partial", "Partially Paid"]).aggregate(
         total=Coalesce(Sum("balance_amount"), Value(Decimal("0.00")), output_field=DecimalField())
     )["total"]
 

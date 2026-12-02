@@ -221,8 +221,8 @@ class TestPurchasesHardening:
         fake_pdf = SimpleUploadedFile("fake.pdf", b"not actually pdf", content_type="application/pdf")
         assert self.client.post(extract_url, {"file": fake_pdf}, format="multipart").status_code == status.HTTP_400_BAD_REQUEST
 
-        # Crafted zlib decompression bomb (> 5 MB uncompressed inside valid PDF stream wrapper)
-        bomb_payload = zlib.compress(b"A" * (6 * 1024 * 1024))
+        # Crafted zlib decompression bomb (> 10 MB uncompressed inside non-image PDF stream wrapper)
+        bomb_payload = zlib.compress(b"A" * (11 * 1024 * 1024))
         bomb_pdf_bytes = b"%PDF-1.4\n1 0 obj\n<< /Length 999 >>\nstream\n" + bomb_payload + b"\nendstream\nendobj\n"
 
         with pytest.raises(PDFDecompressionLimitError):
@@ -231,5 +231,82 @@ class TestPurchasesHardening:
         bomb_file = SimpleUploadedFile("bomb.pdf", bomb_pdf_bytes, content_type="application/pdf")
         res_bomb = self.client.post(extract_url, {"file": bomb_file}, format="multipart")
         assert res_bomb.status_code == status.HTTP_400_BAD_REQUEST
-        assert "limit" in str(res_bomb.json()).lower()
+        bomb_msg = str(res_bomb.json()).lower()
+        assert "20 mb" in bomb_msg
+        assert "smaller pdf" in bomb_msg or "png/jpg" in bomb_msg
         assert CompanyDocument.objects.count() == 0
+
+    def test_extract_bill_allows_multipage_scanned_pdf_with_large_image_streams(self):
+        extract_url = "/api/v1/purchases/bills/extract-bill/"
+        img1 = zlib.compress(b"\x01\x02\x03\x04" * (1600 * 1024))  # ~6.25 MB decompressed
+        img2 = zlib.compress(b"\x05\x06\x07\x08" * (800 * 1024))   # ~3.125 MB decompressed
+        img3 = zlib.compress(b"\x09\x0a\x0b\x0c" * (800 * 1024))   # ~3.125 MB decompressed
+        text_stream = zlib.compress(b"BT [(Bill No: INV-SCAN-2026)] TJ ET")
+
+        scanned_pdf = (
+            b"%PDF-1.4\n"
+            b"1 0 obj << /Type /XObject /Subtype /Image /Width 2480 /Height 3508 /Filter /FlateDecode >>\nstream\n"
+            + img1
+            + b"\nendstream\nendobj\n"
+            b"2 0 obj << /Type /XObject /Subtype /Image /Width 2480 /Height 3508 /Filter /FlateDecode >>\nstream\n"
+            + img2
+            + b"\nendstream\nendobj\n"
+            b"3 0 obj << /Type /XObject /Subtype /Image /Width 2480 /Height 3508 /Filter /FlateDecode >>\nstream\n"
+            + img3
+            + b"\nendstream\nendobj\n"
+            b"4 0 obj << /Filter /FlateDecode >>\nstream\n"
+            + text_stream
+            + b"\nendstream\nendobj\n"
+        )
+        extracted = extract_text_from_pdf_stream(scanned_pdf)
+        assert "INV-SCAN-2026" in extracted
+
+        scanned_file = SimpleUploadedFile("multipage_scan.pdf", scanned_pdf, content_type="application/pdf")
+        res = self.client.post(extract_url, {"file": scanned_file}, format="multipart")
+        assert res.status_code == status.HTTP_200_OK
+        assert res.json()["extracted_text_chars"] > 0
+        assert res.json()["invoice_number"]["value"] == "SCAN-2026"
+
+    def test_branch_resolution_priority_for_posted_bill(self):
+        base_lines = [{"item": self.item.id, "quantity": "3.0000", "unit_price": "100.00", "tax_rate": "18.00"}]
+
+        # 1. Explicit branch in payload takes priority over user.branch
+        self.user.branch = self.branch
+        self.user.save(update_fields=["branch"])
+        r1 = self.client.post(
+            "/api/v1/purchases/bills/",
+            {"supplier": self.supplier.id, "branch": self.branch2.id, "bill_date": "2026-10-15", "stage": "Posted", "lines": base_lines},
+            format="json",
+        )
+        assert r1.status_code == status.HTTP_201_CREATED
+        assert r1.json()["branch"] == self.branch2.id
+
+        # 2. Omitted branch falls back to user's active branch even when multiple active branches exist
+        r2 = self.client.post(
+            "/api/v1/purchases/bills/",
+            {"supplier": self.supplier.id, "bill_date": "2026-10-15", "stage": "Posted", "lines": base_lines},
+            format="json",
+        )
+        assert r2.status_code == status.HTTP_201_CREATED
+        assert r2.json()["branch"] == self.branch.id
+
+        # 3. Omitted branch + no user.branch + multiple active branches -> clear 400 (no bill saved)
+        self.user.branch = None
+        self.user.save(update_fields=["branch"])
+        r3 = self.client.post(
+            "/api/v1/purchases/bills/",
+            {"supplier": self.supplier.id, "bill_date": "2026-10-15", "stage": "Posted", "lines": base_lines},
+            format="json",
+        )
+        assert r3.status_code == status.HTTP_400_BAD_REQUEST
+        assert "multiple active branches" in str(r3.json()).lower()
+
+        # 4. Omitted branch + no user.branch + exactly one active branch -> uses sole active branch
+        Branch.objects.filter(id=self.branch2.id).update(is_active=False)
+        r4 = self.client.post(
+            "/api/v1/purchases/bills/",
+            {"supplier": self.supplier.id, "bill_date": "2026-10-15", "stage": "Posted", "lines": base_lines},
+            format="json",
+        )
+        assert r4.status_code == status.HTTP_201_CREATED
+        assert r4.json()["branch"] == self.branch.id

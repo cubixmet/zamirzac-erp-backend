@@ -11,7 +11,7 @@ Coordinates:
 from __future__ import annotations
 
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from django.core.exceptions import ValidationError
 from django.db import transaction
@@ -65,16 +65,42 @@ def post_purchase_bill(
                 f"Cannot post purchase bill {locked_bill.code}: total amount must be positive."
             )
 
-        # Validation: branch / warehouse
+        # Validation: branch / warehouse resolution in strict priority order:
+        # 1) Explicit branch on bill
+        # 2) Acting user's branch (or linked employee branch if present)
+        # 3) Sole active branch (ambiguous multi-branch fallback returns 400)
         branch = locked_bill.branch
+        if not branch and user is not None:
+            user_branch = getattr(user, "branch", None)
+            if user_branch and getattr(user_branch, "is_active", False):
+                branch = user_branch
+            else:
+                try:
+                    from apps.hr.views import get_user_employee
+                    emp = get_user_employee(user)
+                    emp_branch = getattr(emp, "branch", None) if emp else None
+                    if emp_branch and getattr(emp_branch, "is_active", False):
+                        branch = emp_branch
+                except Exception:
+                    pass
+            if branch:
+                locked_bill.branch = branch
+                locked_bill.save(update_fields=["branch", "updated_at"])
+
         if not branch:
-            branch = Branch.objects.filter(is_active=True).first()
-            if not branch:
+            active_branches = list(Branch.objects.filter(is_active=True).order_by("id")[:2])
+            if len(active_branches) == 1:
+                branch = active_branches[0]
+                locked_bill.branch = branch
+                locked_bill.save(update_fields=["branch", "updated_at"])
+            elif len(active_branches) > 1:
+                raise ValidationError(
+                    f"Cannot post purchase bill {locked_bill.code}: multiple active branches exist; please select a branch/warehouse on the bill."
+                )
+            else:
                 raise ValidationError(
                     f"Cannot post purchase bill {locked_bill.code}: no active branch/warehouse configured."
                 )
-            locked_bill.branch = branch
-            locked_bill.save(update_fields=["branch"])
 
         # 1. Update Inventory and record Stock Movements
         for line in lines:

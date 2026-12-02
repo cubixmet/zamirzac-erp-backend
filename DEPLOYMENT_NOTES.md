@@ -33,4 +33,18 @@ Running checklist of manual configuration, database, and server actions required
 5. **PostgreSQL Advisory Lock Behavior (`generate_monthly`)**
    - `PayrollRunViewSet.generate_monthly` uses `pg_advisory_xact_lock` inside `transaction.atomic()` when running on PostgreSQL (no-op on SQLite) so concurrent requests for an uncreated month wait cleanly instead of racing on `PayrollRun.objects.create`.
    - The lock key is derived from the normalized `(year, month)` (`PR-{year}-{month:02d}`) as a signed 64-bit integer (`bigint`), so `"Oct 2026"` and `"October 2026"` acquire the identical lock key.
-   - Note: Neither Docker nor local PostgreSQL was available on the test workstation, so payroll tests have been run on SQLite only. Run `pytest apps/hr/tests/test_hr.py apps/hr/tests/test_hr_security.py` against a real PostgreSQL instance in staging/CI before release.
+   - Note: Neither Docker nor local PostgreSQL was available on the test workstation, so payroll tests have been run on SQLite only. Run the `.github/workflows/tests.yml` GitHub Actions PostgreSQL suite (`pytest --ds=config.settings.local` against `postgres:16`) before deployment.
+
+6. **Compare Chart of Accounts Before First Posting**
+   - Auto-posting lookups in `get_or_create_gl_account` search **by `code` only** (not `name` or `account_type`) and create these leaf accounts on demand if missing:
+     - `5100` — `Purchases` (`Expense`)
+     - `1150` — `GST Input Tax` (`Assets`)
+     - `2110` — `Sundry Creditors` (`Liabilities`)
+     - `1130` — `Sundry Debtors` (`Assets`)
+     - `2120` — `GST Output Payable` (`Liabilities`)
+     - `4100` / `4110` — `Sales — Kerala` / `Sales — Interstate` (`Income`), `1110` (`Cash in Hand`), `1120` (`Bank Accounts`)
+   - Action required: Compare your real Chart of Accounts against these exact `code` values before posting bills or invoices so duplicate accounts under different codes are not created automatically.
+
+7. **Frontend Follow-Ups Required (Purchases)**
+   - **Supplier Payments screen (`zamirzac-erp-frontend/src/components/ops/purchase-sections.tsx` `SupplierPayments`)**: Currently records bill payments by calling `PATCH /api/v1/purchases/bills/{id}/` with `{"paid_amount": ...}`, which is now blocked on `Posted` bills. Switch this screen to a dedicated supplier payment endpoint once approved/implemented.
+   - **Purchase Bill Branch Selection (`NewBill` & `AiBillEntry` in `purchase-sections.tsx`)**: Neither form sends a `branch` ID in the payload yet. When multiple active branches exist in the DB and the user has no `user.branch` set, creating a `Posted` bill will return `400` asking to select a branch until a branch picker is wired into the form.

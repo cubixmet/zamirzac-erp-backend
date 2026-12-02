@@ -16,8 +16,12 @@ from apps.catalog.models import Item
 
 logger = logging.getLogger(__name__)
 
-MAX_PDF_STREAM_DECOMPRESSED_BYTES = 5 * 1024 * 1024  # 5 MB per stream
+MAX_PDF_STREAM_DECOMPRESSED_BYTES = 10 * 1024 * 1024  # 10 MB per non-image text stream
 MAX_PDF_TOTAL_DECOMPRESSED_BYTES = 20 * 1024 * 1024  # 20 MB total across PDF
+_PDF_BOMB_GUIDANCE = (
+    "This PDF's compressed content exceeds the safe processing limit (20 MB). "
+    "Please upload a smaller PDF, split it into fewer pages, or upload PNG/JPG images instead."
+)
 
 
 class PDFDecompressionLimitError(ValueError):
@@ -29,14 +33,10 @@ def _safe_zlib_decompress(raw_stream: bytes, max_bytes: int) -> bytes:
     decomp = zlib.decompressobj()
     out = decomp.decompress(raw_stream, max_bytes)
     if decomp.unconsumed_tail:
-        raise PDFDecompressionLimitError(
-            "PDF compressed stream exceeds maximum safe decompressed size limit."
-        )
+        raise PDFDecompressionLimitError(_PDF_BOMB_GUIDANCE)
     tail = decomp.flush(max(0, max_bytes - len(out)))
     if decomp.unconsumed_tail or len(out) + len(tail) > max_bytes:
-        raise PDFDecompressionLimitError(
-            "PDF compressed stream exceeds maximum safe decompressed size limit."
-        )
+        raise PDFDecompressionLimitError(_PDF_BOMB_GUIDANCE)
     return out + tail
 
 
@@ -50,12 +50,15 @@ def extract_text_from_pdf_stream(content_bytes: bytes) -> str:
     # Search for all PDF streams (stream ... endstream)
     stream_pattern = re.compile(rb"stream[\r\n]+(.*?)[\r\n]+endstream", re.DOTALL)
     for match in stream_pattern.finditer(content_bytes):
+        # Skip embedded scanned image XObjects; they contain raw pixel data, never PDF text operators.
+        dict_slice = content_bytes[max(0, match.start() - 512):match.start()]
+        if re.search(rb"/Subtype\s*/Image\b", dict_slice):
+            continue
+
         raw_stream = match.group(1)
         remaining_budget = MAX_PDF_TOTAL_DECOMPRESSED_BYTES - total_decompressed
         if remaining_budget <= 0:
-            raise PDFDecompressionLimitError(
-                "Total decompressed PDF content exceeds safe memory limit."
-            )
+            raise PDFDecompressionLimitError(_PDF_BOMB_GUIDANCE)
         stream_cap = min(MAX_PDF_STREAM_DECOMPRESSED_BYTES, remaining_budget)
         try:
             decompressed = _safe_zlib_decompress(raw_stream, stream_cap)
@@ -66,9 +69,7 @@ def extract_text_from_pdf_stream(content_bytes: bytes) -> str:
 
         total_decompressed += len(decompressed)
         if total_decompressed > MAX_PDF_TOTAL_DECOMPRESSED_BYTES:
-            raise PDFDecompressionLimitError(
-                "Total decompressed PDF content exceeds safe memory limit."
-            )
+            raise PDFDecompressionLimitError(_PDF_BOMB_GUIDANCE)
 
         # 1. Match standard Tj operators: (text) Tj
         for m in re.finditer(rb"\((.*?)\)\s*Tj", decompressed):

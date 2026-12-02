@@ -200,3 +200,57 @@ class TestCoreFollowUps:
         assert dl_sanitized.status_code == status.HTTP_200_OK
         disp = dl_sanitized.headers.get("Content-Disposition") or ""
         assert disp == 'attachment; filename="evil_name.pdf"'
+
+    def test_custom_exception_handler_converts_django_validation_error_to_400(self):
+        from django.core.exceptions import ValidationError as DjangoValidationError
+        from rest_framework.test import APIRequestFactory
+        from rest_framework.views import APIView
+        from apps.common.exceptions import custom_exception_handler
+
+        req = APIRequestFactory().get("/dummy/")
+        view = APIView()
+
+        resp_list = custom_exception_handler(DjangoValidationError("Invalid business state"), {"view": view, "request": req})
+        assert resp_list is not None
+        assert resp_list.status_code == status.HTTP_400_BAD_REQUEST
+        assert resp_list.data["success"] is False
+        assert resp_list.data["error"]["code"] == "VALIDATION_ERROR"
+        assert "Invalid business state" in resp_list.data["error"]["message"]
+
+        resp_dict = custom_exception_handler(DjangoValidationError({"branch": "Select a branch"}), {"view": view, "request": req})
+        assert resp_dict is not None
+        assert resp_dict.status_code == status.HTTP_400_BAD_REQUEST
+        assert resp_dict.data["error"]["code"] == "VALIDATION_ERROR"
+        assert "branch" in resp_dict.data["error"]["details"]
+
+    def test_financial_reconciliation_includes_partial_purchase_bills(self):
+        from datetime import date
+        from decimal import Decimal
+        from apps.finance.services import get_system_financial_reconciliation
+        from apps.parties.models import Supplier
+        from apps.purchases.models import PurchaseBill
+
+        sup = Supplier.objects.create(code="SUP-REC", name="Reconcile Supplier")
+        PurchaseBill.objects.create(
+            code="BILL-REC-PARTIAL",
+            supplier=sup,
+            bill_date=date(2026, 10, 15),
+            stage="Posted",
+            payment_status="Partial",
+            total_amount=Decimal("1000.00"),
+            paid_amount=Decimal("400.00"),
+            balance_amount=Decimal("600.00"),
+        )
+        PurchaseBill.objects.create(
+            code="BILL-REC-PENDING",
+            supplier=sup,
+            bill_date=date(2026, 10, 16),
+            stage="Posted",
+            payment_status="Pending",
+            total_amount=Decimal("250.00"),
+            paid_amount=Decimal("0.00"),
+            balance_amount=Decimal("250.00"),
+        )
+
+        rec = get_system_financial_reconciliation()
+        assert Decimal(rec["accounts_payable"]["unpaid_bills_balance"]) == Decimal("850.00")

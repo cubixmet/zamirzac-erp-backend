@@ -6,7 +6,9 @@ Adheres to Rule 17 (Clean naming & meaningful comments).
 """
 
 import logging
+from django.core.exceptions import ValidationError as DjangoValidationError
 from rest_framework import status
+from rest_framework.exceptions import ValidationError as DRFValidationError
 from rest_framework.response import Response
 from rest_framework.views import exception_handler
 
@@ -27,6 +29,12 @@ def custom_exception_handler(exc, context):
         }
     }
     """
+    if isinstance(exc, DjangoValidationError):
+        if hasattr(exc, "message_dict"):
+            exc = DRFValidationError(detail=exc.message_dict)
+        else:
+            exc = DRFValidationError(detail=exc.messages)
+
     response = exception_handler(exc, context)
 
     if response is not None:

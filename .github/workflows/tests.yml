@@ -1,0 +1,58 @@
+name: Backend CI (PostgreSQL)
+
+on:
+  push:
+    branches: [main, "fix/*"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  pytest-postgres:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: zamirzac_test
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres_ci_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run full pytest suite against PostgreSQL 16
+        env:
+          ENVIRONMENT: development
+          DJANGO_DEBUG: "True"
+          DJANGO_SECRET_KEY: ci-synthetic-secret-key-at-least-64-characters-long-for-ci-testing
+          DB_ENGINE: django.db.backends.postgresql
+          DB_NAME: zamirzac_test
+          DB_USER: postgres
+          DB_PASSWORD: postgres_ci_password
+          DB_HOST: 127.0.0.1
+          DB_PORT: "5432"
+          DB_SSLMODE: disable
+          REDIS_URL: ""
+          CELERY_BROKER_URL: memory://
+          CELERY_RESULT_BACKEND: cache+memory://
+          CELERY_TASK_ALWAYS_EAGER: "True"
+        run: |
+          pytest --ds=config.settings.local -q
