@@ -3,12 +3,14 @@ Serializers for Quotations, Sales Orders, Sales Invoices, and Sales Returns.
 Enforces strict server-side Decimal computations, GST splits, and return quantity limits.
 """
 
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
+from typing import Any
 from django.db import transaction
-from django.db.models import Sum
+from django.db.models import Q, Sum
 from rest_framework import serializers
 
 from apps.core.models import Company
+from apps.finance.models import JournalEntry
 from apps.sales.models import (
     CreditNote,
     CustomerPayment,
@@ -26,8 +28,96 @@ from apps.sales.models import (
     SalesSequence,
 )
 
+ROUNDING_TOLERANCE = Decimal("1.00")
 
-class QuotationLineSerializer(serializers.ModelSerializer):
+
+def _validate_sales_line_amounts(attrs: dict, initial_data: Any = None, *, has_discount: bool = True) -> dict:
+    """
+    Validate commercial line bounds using Decimal arithmetic:
+    - quantity > 0
+    - unit_price >= 0
+    - 0 <= discount_percentage <= 100 (when applicable)
+    - 0 <= tax_rate <= 100 (allows 0% for Non-GST and multi-rate GST lines)
+    - Optional client-supplied tax_amount/line_total checked within +/- 1.00 rounding tolerance
+    """
+    qty = attrs.get("quantity")
+    if qty is not None and qty <= Decimal("0.0000"):
+        raise serializers.ValidationError({"quantity": "Quantity must be greater than zero."})
+
+    unit_price = attrs.get("unit_price")
+    if unit_price is not None and unit_price < Decimal("0.00"):
+        raise serializers.ValidationError({"unit_price": "Unit price cannot be negative."})
+
+    discount_pct = Decimal("0.00")
+    if has_discount and "discount_percentage" in attrs and attrs["discount_percentage"] is not None:
+        discount_pct = attrs["discount_percentage"]
+        if discount_pct < Decimal("0.00") or discount_pct > Decimal("100.00"):
+            raise serializers.ValidationError(
+                {"discount_percentage": "Discount percentage must be between 0 and 100."}
+            )
+
+    tax_rate = attrs.get("tax_rate", Decimal("0.00"))
+    if tax_rate is not None and (tax_rate < Decimal("0.00") or tax_rate > Decimal("100.00")):
+        raise serializers.ValidationError({"tax_rate": "Tax rate must be between 0 and 100."})
+
+    if isinstance(initial_data, dict) and qty is not None and unit_price is not None:
+        gross = (qty * unit_price).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        disc = (gross * (discount_pct / Decimal("100.00"))).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        taxable = gross - disc
+        expected_tax = (taxable * ((tax_rate or Decimal("0.00")) / Decimal("100.00"))).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP
+        )
+        expected_total = taxable + expected_tax
+
+        if initial_data.get("tax_amount") not in (None, ""):
+            try:
+                client_tax = Decimal(str(initial_data["tax_amount"]))
+            except Exception as exc:
+                raise serializers.ValidationError({"tax_amount": "Invalid decimal tax_amount."}) from exc
+            if abs(client_tax - expected_tax) > ROUNDING_TOLERANCE:
+                raise serializers.ValidationError(
+                    {"tax_amount": f"Submitted tax_amount ({client_tax}) diverges from calculated tax ({expected_tax})."}
+                )
+
+        if initial_data.get("line_total") not in (None, ""):
+            try:
+                client_total = Decimal(str(initial_data["line_total"]))
+            except Exception as exc:
+                raise serializers.ValidationError({"line_total": "Invalid decimal line_total."}) from exc
+            if abs(client_total - expected_total) > ROUNDING_TOLERANCE:
+                raise serializers.ValidationError(
+                    {"line_total": f"Submitted line_total ({client_total}) diverges from calculated total ({expected_total})."}
+                )
+
+    return attrs
+
+
+class SalesLineValidationMixin:
+    """Shared Decimal validation for sales line serializers (including nested ListSerializer children)."""
+
+    has_discount = True
+
+    def to_internal_value(self, data):
+        raw_tax = data.get("tax_amount") if isinstance(data, dict) else None
+        raw_total = data.get("line_total") if isinstance(data, dict) else None
+        ret = super().to_internal_value(data)  # type: ignore[misc]
+        if raw_tax not in (None, ""):
+            ret["_client_tax_amount"] = raw_tax
+        if raw_total not in (None, ""):
+            ret["_client_line_total"] = raw_total
+        return ret
+
+    def validate(self, attrs):
+        raw_tax = attrs.pop("_client_tax_amount", None)
+        raw_total = attrs.pop("_client_line_total", None)
+        return _validate_sales_line_amounts(
+            attrs,
+            {"tax_amount": raw_tax, "line_total": raw_total},
+            has_discount=self.has_discount,
+        )
+
+
+class QuotationLineSerializer(SalesLineValidationMixin, serializers.ModelSerializer):
     """Serializes quotation item lines."""
 
     item_code = serializers.CharField(source="item.code", read_only=True)
@@ -187,7 +277,7 @@ class QuotationSerializer(serializers.ModelSerializer):
             return instance
 
 
-class SalesOrderLineSerializer(serializers.ModelSerializer):
+class SalesOrderLineSerializer(SalesLineValidationMixin, serializers.ModelSerializer):
     """Serializes sales order item lines."""
 
     item_code = serializers.CharField(source="item.code", read_only=True)
@@ -345,7 +435,7 @@ class SalesOrderSerializer(serializers.ModelSerializer):
             return instance
 
 
-class SalesInvoiceLineSerializer(serializers.ModelSerializer):
+class SalesInvoiceLineSerializer(SalesLineValidationMixin, serializers.ModelSerializer):
     """Serializes sales invoice item lines."""
 
     item_code = serializers.CharField(source="item.code", read_only=True)
@@ -414,9 +504,12 @@ class SalesInvoiceSerializer(serializers.ModelSerializer):
     customer_gstin = serializers.CharField(source="customer.gstin", read_only=True)
     customer_city = serializers.CharField(source="customer.city", read_only=True)
     customer_address = serializers.CharField(
-        source="customer.billing_address", read_only=True
+        source="customer.address", read_only=True
     )
     code = serializers.CharField(required=False, allow_blank=True)
+    round_off = serializers.DecimalField(
+        max_digits=5, decimal_places=2, required=False, write_only=True
+    )
     lines = SalesInvoiceLineSerializer(many=True, required=False)
     payments = InvoicePaymentSerializer(many=True, read_only=True)
 
@@ -455,6 +548,7 @@ class SalesInvoiceSerializer(serializers.ModelSerializer):
             "last_reminder_sent_at",
             "reminder_count",
             "is_non_gst",
+            "round_off",
             "notes",
             "lines",
             "payments",
@@ -544,8 +638,40 @@ class SalesInvoiceSerializer(serializers.ModelSerializer):
             data["tax_rate"] = Decimal("0.00")
         return data
 
+    def validate_round_off(self, value):
+        if value is not None and abs(value) > ROUNDING_TOLERANCE:
+            raise serializers.ValidationError(
+                "Round-off adjustment must be within +/- 1.00 rupee."
+            )
+        return value
+
+    def _validate_received_within_rounding(self, invoice: SalesInvoice, round_off: Decimal | None) -> None:
+        nearest_rupee = invoice.total_amount.quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+        if round_off is not None:
+            max_collectible = max(Decimal("0.00"), invoice.total_amount + round_off)
+        elif (
+            invoice.total_amount != nearest_rupee
+            and invoice.received_amount == nearest_rupee
+            and abs(invoice.received_amount - invoice.total_amount) <= ROUNDING_TOLERANCE
+        ):
+            # Support Indian nearest-rupee billing totals from frontend calculator
+            max_collectible = nearest_rupee
+        else:
+            max_collectible = invoice.total_amount
+
+        if invoice.received_amount > max_collectible:
+            raise serializers.ValidationError(
+                {
+                    "received_amount": (
+                        f"Received amount ({invoice.received_amount}) cannot exceed "
+                        f"total invoice amount ({invoice.total_amount})."
+                    )
+                }
+            )
+
     def create(self, validated_data):
         lines_data = validated_data.pop("lines", [])
+        round_off = validated_data.pop("round_off", None)
         is_non_gst = bool(validated_data.get("is_non_gst", False))
         code = validated_data.get("code")
         if not code:
@@ -565,52 +691,66 @@ class SalesInvoiceSerializer(serializers.ModelSerializer):
                 line.save()
 
             invoice.recalculate_totals()
-            if invoice.received_amount > invoice.total_amount:
-                raise serializers.ValidationError(
-                    {
-                        "received_amount": f"Received amount ({invoice.received_amount}) cannot exceed total invoice amount ({invoice.total_amount})."
-                    }
-                )
+            self._validate_received_within_rounding(invoice, round_off)
             invoice.save()
             return invoice
 
     def update(self, instance, validated_data):
         lines_data = validated_data.pop("lines", None)
+        round_off = validated_data.pop("round_off", None)
         # Never flip GST ↔ Non-GST after creation.
         validated_data.pop("is_non_gst", None)
-        is_non_gst = bool(instance.is_non_gst)
-
-        for attr, value in validated_data.items():
-            setattr(instance, attr, value)
-
-        branch_state, customer_state = self._resolve_states(
-            instance.branch, instance.customer
-        )
 
         with transaction.atomic():
-            instance.save()
+            locked_instance = SalesInvoice.objects.select_for_update().get(pk=instance.pk)
+            is_non_gst = bool(locked_instance.is_non_gst)
+
             if lines_data is not None:
-                instance.lines.all().delete()
+                has_gl = JournalEntry.objects.filter(
+                    Q(source_document_type="SalesInvoice", source_document_id=locked_instance.id)
+                    | Q(idempotency_key=f"SALES-INV-{locked_instance.id}")
+                ).exists()
+                is_paid_or_posted = (
+                    has_gl
+                    or locked_instance.status in ["Paid", "Partial"]
+                    or (locked_instance.received_amount or Decimal("0.00")) > Decimal("0.00")
+                )
+                if is_paid_or_posted:
+                    raise serializers.ValidationError(
+                        {
+                            "lines": (
+                                "Cannot modify line items on a posted or paid sales invoice. "
+                                "Please issue a Credit Note or Sales Return instead."
+                            )
+                        }
+                    )
+
+            for attr, value in validated_data.items():
+                setattr(locked_instance, attr, value)
+
+            branch_state, customer_state = self._resolve_states(
+                locked_instance.branch, locked_instance.customer
+            )
+
+            locked_instance.save()
+            if lines_data is not None:
+                locked_instance.lines.all().delete()
                 for line_data in lines_data:
                     prepared = self._prepare_line_data(line_data, is_non_gst=is_non_gst)
-                    line = SalesInvoiceLine(invoice=instance, **prepared)
+                    line = SalesInvoiceLine(invoice=locked_instance, **prepared)
                     line.compute_amounts(branch_state, customer_state)
                     line.save()
 
-            instance.recalculate_totals()
-            if instance.received_amount > instance.total_amount:
-                raise serializers.ValidationError(
-                    {
-                        "received_amount": f"Received amount ({instance.received_amount}) cannot exceed total invoice amount ({instance.total_amount})."
-                    }
-                )
-            instance.save()
-            return instance
+            locked_instance.recalculate_totals()
+            self._validate_received_within_rounding(locked_instance, round_off)
+            locked_instance.save()
+            return locked_instance
 
 
-class SalesReturnLineSerializer(serializers.ModelSerializer):
+class SalesReturnLineSerializer(SalesLineValidationMixin, serializers.ModelSerializer):
     """Serializes sales return item lines."""
 
+    has_discount = False
     item_code = serializers.CharField(source="item.code", read_only=True)
     item_name = serializers.CharField(source="item.name", read_only=True)
 
@@ -819,17 +959,43 @@ class CustomerPaymentSerializer(serializers.ModelSerializer):
         read_only_fields = ["id", "created_at", "updated_at"]
 
     def validate(self, attrs):
-        amount = attrs.get("amount")
-        invoice = attrs.get("invoice")
+        amount = attrs.get("amount", getattr(self.instance, "amount", None))
+        invoice = attrs.get("invoice", getattr(self.instance, "invoice", None))
+        customer = attrs.get("customer", getattr(self.instance, "customer", None))
         if amount is not None and amount <= Decimal("0.00"):
             raise serializers.ValidationError({"amount": "Payment amount must be greater than zero."})
+        if invoice and customer and invoice.customer_id != customer.id:
+            raise serializers.ValidationError(
+                {"invoice": "Selected invoice does not belong to this customer."}
+            )
+        # Only check outstanding balance when allocating directly to an invoice (unallocated advances have invoice=None).
         if invoice and amount:
-            # Overpayment protection
-            if amount > invoice.balance_amount:
+            outstanding = max(
+                Decimal("0.00"),
+                (invoice.total_amount or Decimal("0.00")) - (invoice.received_amount or Decimal("0.00")),
+            )
+            if amount > outstanding:
                 raise serializers.ValidationError(
-                    {"amount": f"Payment amount ({amount}) cannot exceed remaining balance ({invoice.balance_amount})."}
+                    {"amount": f"Payment amount ({amount}) cannot exceed remaining balance ({outstanding})."}
                 )
         return attrs
+
+    def _apply_cleared_payment_to_invoice(self, inv: SalesInvoice, amount: Decimal) -> None:
+        outstanding = max(
+            Decimal("0.00"),
+            (inv.total_amount or Decimal("0.00")) - (inv.received_amount or Decimal("0.00")),
+        )
+        if amount > outstanding:
+            raise serializers.ValidationError(
+                {"amount": f"Payment amount ({amount}) cannot exceed remaining balance ({outstanding})."}
+            )
+        inv.received_amount = (inv.received_amount or Decimal("0.00")) + amount
+        inv.balance_amount = max(Decimal("0.00"), inv.total_amount - inv.received_amount)
+        if inv.balance_amount == Decimal("0.00"):
+            inv.status = "Paid"
+        elif inv.received_amount > Decimal("0.00"):
+            inv.status = "Partial"
+        inv.save(update_fields=["received_amount", "balance_amount", "status", "updated_at"])
 
     def create(self, validated_data):
         code = validated_data.get("code")
@@ -838,17 +1004,43 @@ class CustomerPaymentSerializer(serializers.ModelSerializer):
             validated_data["code"] = code
 
         with transaction.atomic():
+            target_invoice = validated_data.get("invoice")
+            locked_inv = (
+                SalesInvoice.objects.select_for_update().get(pk=target_invoice.pk)
+                if target_invoice
+                else None
+            )
             payment = super().create(validated_data)
-            if payment.invoice and payment.status == "Cleared":
-                inv = payment.invoice
-                inv.received_amount = (inv.received_amount or Decimal("0.00")) + payment.amount
-                inv.balance_amount = max(Decimal("0.00"), inv.total_amount - inv.received_amount)
-                if inv.balance_amount == Decimal("0.00"):
-                    inv.status = "Paid"
-                elif inv.received_amount > Decimal("0.00"):
-                    inv.status = "Partial"
-                inv.save(update_fields=["received_amount", "balance_amount", "status"])
+            if locked_inv and payment.status == "Cleared":
+                self._apply_cleared_payment_to_invoice(locked_inv, payment.amount)
             return payment
+
+    def update(self, instance, validated_data):
+        with transaction.atomic():
+            locked_payment = CustomerPayment.objects.select_for_update().get(pk=instance.pk)
+            prev_status = locked_payment.status
+            target_invoice = validated_data.get("invoice", locked_payment.invoice)
+            locked_inv = (
+                SalesInvoice.objects.select_for_update().get(pk=target_invoice.pk)
+                if target_invoice
+                else None
+            )
+
+            if prev_status == "Cleared":
+                if (
+                    "amount" in validated_data and validated_data["amount"] != locked_payment.amount
+                ) or (
+                    "invoice" in validated_data
+                    and validated_data["invoice"] != locked_payment.invoice
+                ):
+                    raise serializers.ValidationError(
+                        {"detail": "Cannot modify amount or invoice on an already cleared payment."}
+                    )
+
+            updated_payment = super().update(locked_payment, validated_data)
+            if locked_inv and prev_status != "Cleared" and updated_payment.status == "Cleared":
+                self._apply_cleared_payment_to_invoice(locked_inv, updated_payment.amount)
+            return updated_payment
 
 
 class CreditNoteSerializer(serializers.ModelSerializer):

@@ -12,6 +12,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
 from apps.common.permissions import HasERPModulePermission
+from apps.common.utils import safe_int_param
 from apps.finance.services import (
     post_customer_payment_to_gl,
     post_sales_invoice_to_gl,
@@ -74,7 +75,10 @@ class QuotationViewSet(viewsets.ModelViewSet):
         if status_filter:
             qs = qs.filter(status=status_filter)
         if customer_id:
-            qs = qs.filter(customer_id=customer_id)
+            parsed_cust = safe_int_param(customer_id)
+            if parsed_cust is None:
+                return qs.none()
+            qs = qs.filter(customer_id=parsed_cust)
         if q:
             qs = qs.filter(Q(code__icontains=q) | Q(customer__name__icontains=q))
         return qs
@@ -98,36 +102,43 @@ class QuotationViewSet(viewsets.ModelViewSet):
         Converts an accepted/active quotation into a sales invoice.
         Enforces that quotation cannot be converted twice or converted from invalid states.
         """
-        quotation = self.get_object()
-
-        if quotation.status == "Converted":
-            return Response(
-                {
-                    "success": False,
-                    "error": {
-                        "code": "ALREADY_CONVERTED",
-                        "message": f"Quotation {quotation.code} has already been converted to invoice {quotation.converted_to}.",
-                    },
-                },
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        if quotation.status in ["Rejected", "Expired"]:
-            return Response(
-                {
-                    "success": False,
-                    "error": {
-                        "code": "INVALID_STATE",
-                        "message": f"Cannot convert quotation in '{quotation.status}' state.",
-                    },
-                },
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        branch_state = quotation.branch.state_code if quotation.branch else None
-        customer_state = quotation.customer.state_code
+        target = self.get_object()
 
         with transaction.atomic():
+            quotation = (
+                Quotation.objects.select_for_update()
+                .select_related("customer", "branch", "assigned_owner")
+                .prefetch_related("lines__item")
+                .get(pk=target.pk)
+            )
+
+            if quotation.status == "Converted":
+                return Response(
+                    {
+                        "success": False,
+                        "error": {
+                            "code": "ALREADY_CONVERTED",
+                            "message": f"Quotation {quotation.code} has already been converted to invoice {quotation.converted_to}.",
+                        },
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            if quotation.status in ["Rejected", "Expired"]:
+                return Response(
+                    {
+                        "success": False,
+                        "error": {
+                            "code": "INVALID_STATE",
+                            "message": f"Cannot convert quotation in '{quotation.status}' state.",
+                        },
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            branch_state = quotation.branch.state_code if quotation.branch else None
+            customer_state = quotation.customer.state_code
+
             inv_code = SalesSequence.next_code("INV")
             invoice = SalesInvoice.objects.create(
                 code=inv_code,
@@ -188,7 +199,10 @@ class SalesOrderViewSet(viewsets.ModelViewSet):
         if status_filter:
             qs = qs.filter(status=status_filter)
         if customer_id:
-            qs = qs.filter(customer_id=customer_id)
+            parsed_cust = safe_int_param(customer_id)
+            if parsed_cust is None:
+                return qs.none()
+            qs = qs.filter(customer_id=parsed_cust)
         if q:
             qs = qs.filter(Q(code__icontains=q) | Q(customer__name__icontains=q))
         return qs
@@ -301,7 +315,10 @@ class SalesInvoiceViewSet(viewsets.ModelViewSet):
         if status_filter:
             qs = qs.filter(status=status_filter)
         if customer_id:
-            qs = qs.filter(customer_id=customer_id)
+            parsed_cust = safe_int_param(customer_id)
+            if parsed_cust is None:
+                return qs.none()
+            qs = qs.filter(customer_id=parsed_cust)
         if q:
             qs = qs.filter(
                 Q(code__icontains=q)
@@ -470,7 +487,10 @@ class SalesReturnViewSet(viewsets.ModelViewSet):
         if status_filter:
             qs = qs.filter(status=status_filter)
         if invoice_id:
-            qs = qs.filter(invoice_id=invoice_id)
+            parsed_inv = safe_int_param(invoice_id)
+            if parsed_inv is None:
+                return qs.none()
+            qs = qs.filter(invoice_id=parsed_inv)
         if q:
             qs = qs.filter(
                 Q(code__icontains=q)
@@ -517,9 +537,15 @@ class CustomerPaymentViewSet(viewsets.ModelViewSet):
         if status_filter:
             qs = qs.filter(status=status_filter)
         if customer_id:
-            qs = qs.filter(customer_id=customer_id)
+            parsed_cust = safe_int_param(customer_id)
+            if parsed_cust is None:
+                return qs.none()
+            qs = qs.filter(customer_id=parsed_cust)
         if invoice_id:
-            qs = qs.filter(invoice_id=invoice_id)
+            parsed_inv = safe_int_param(invoice_id)
+            if parsed_inv is None:
+                return qs.none()
+            qs = qs.filter(invoice_id=parsed_inv)
         if q:
             qs = qs.filter(
                 Q(code__icontains=q)
@@ -636,9 +662,15 @@ class CreditNoteViewSet(viewsets.ModelViewSet):
         if status_filter:
             qs = qs.filter(status=status_filter)
         if customer_id:
-            qs = qs.filter(customer_id=customer_id)
+            parsed_cust = safe_int_param(customer_id)
+            if parsed_cust is None:
+                return qs.none()
+            qs = qs.filter(customer_id=parsed_cust)
         if invoice_id:
-            qs = qs.filter(invoice_id=invoice_id)
+            parsed_inv = safe_int_param(invoice_id)
+            if parsed_inv is None:
+                return qs.none()
+            qs = qs.filter(invoice_id=parsed_inv)
         if q:
             qs = qs.filter(
                 Q(code__icontains=q)
@@ -673,9 +705,15 @@ class SalesAttachmentViewSet(viewsets.ModelViewSet):
         if category:
             qs = qs.filter(category=category)
         if customer_id:
-            qs = qs.filter(customer_id=customer_id)
+            parsed_cust = safe_int_param(customer_id)
+            if parsed_cust is None:
+                return qs.none()
+            qs = qs.filter(customer_id=parsed_cust)
         if invoice_id:
-            qs = qs.filter(invoice_id=invoice_id)
+            parsed_inv = safe_int_param(invoice_id)
+            if parsed_inv is None:
+                return qs.none()
+            qs = qs.filter(invoice_id=parsed_inv)
         if q:
             qs = qs.filter(
                 Q(code__icontains=q)
@@ -699,15 +737,17 @@ class LeadViewSet(viewsets.ModelViewSet):
     erp_modules = ["CRM", "Sales"]
 
     def get_object(self):
-        lookup = self.kwargs.get("pk")
-        if lookup and lookup.isdigit():
-            obj = Lead.objects.filter(pk=int(lookup)).first()
-            if obj:
-                return obj
-        obj = Lead.objects.filter(code=lookup).first()
-        if obj:
-            return obj
-        return super().get_object()
+        queryset = self.filter_queryset(self.get_queryset())
+        lookup = self.kwargs.get(self.lookup_url_kwarg or self.lookup_field)
+        if str(lookup).isdigit():
+            obj = queryset.filter(pk=int(lookup)).first()
+        else:
+            obj = queryset.filter(code__iexact=lookup).first()
+        if not obj:
+            from rest_framework.exceptions import NotFound
+            raise NotFound(f"Lead '{lookup}' not found.")
+        self.check_object_permissions(self.request, obj)
+        return obj
 
     def get_queryset(self):
         qs = super().get_queryset()
@@ -805,15 +845,17 @@ class SalesFollowUpViewSet(viewsets.ModelViewSet):
     erp_modules = ["CRM", "Sales"]
 
     def get_object(self):
-        lookup = self.kwargs.get("pk")
-        if lookup and lookup.isdigit():
-            obj = SalesFollowUp.objects.filter(pk=int(lookup)).first()
-            if obj:
-                return obj
-        obj = SalesFollowUp.objects.filter(code=lookup).first()
-        if obj:
-            return obj
-        return super().get_object()
+        queryset = self.filter_queryset(self.get_queryset())
+        lookup = self.kwargs.get(self.lookup_url_kwarg or self.lookup_field)
+        if str(lookup).isdigit():
+            obj = queryset.filter(pk=int(lookup)).first()
+        else:
+            obj = queryset.filter(code__iexact=lookup).first()
+        if not obj:
+            from rest_framework.exceptions import NotFound
+            raise NotFound(f"Follow-up '{lookup}' not found.")
+        self.check_object_permissions(self.request, obj)
+        return obj
 
     def get_queryset(self):
         qs = super().get_queryset()
