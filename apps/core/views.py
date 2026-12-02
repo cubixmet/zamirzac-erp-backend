@@ -22,6 +22,7 @@ from rest_framework_simplejwt.tokens import RefreshToken
 from rest_framework_simplejwt.views import TokenObtainPairView
 
 from apps.common.permissions import HasERPModulePermission
+from apps.common.utils import get_safe_test_email_recipient
 from apps.core.models import AuditLog, Branch, Company, Notification, Role, SystemSetting, User
 from apps.core.non_gst import (
     issue_tokens_for_user,
@@ -940,7 +941,7 @@ class SystemSettingViewSet(viewsets.ModelViewSet):
         password = comm_data.get("smtp_password") or getattr(settings, "EMAIL_HOST_PASSWORD", None)
         from_email = comm_data.get("from_address") or getattr(settings, "DEFAULT_FROM_EMAIL", "info@zamirzac.com")
 
-        recipient = request.data.get("recipient") or getattr(settings, "TEST_EMAIL_RECIPIENT", from_email)
+        recipient = request.data.get("recipient") or get_safe_test_email_recipient() or from_email
         try:
             validate_email(str(recipient or "").strip())
         except DjangoValidationError:

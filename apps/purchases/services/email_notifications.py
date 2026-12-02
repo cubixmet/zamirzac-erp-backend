@@ -5,13 +5,14 @@ Conforms strictly to AI_DEVELOPMENT_RULES.md:
 - Graceful exception handling so SMTP failures or missing email credentials
   never crash transaction processing or API endpoints.
 - Logs all operations and records audit trail entries.
-- Automatically includes settings.TEST_EMAIL_RECIPIENT (amnasali36@gmail.com) for safe verification.
+- Includes TEST_EMAIL_RECIPIENT only when ENVIRONMENT is explicitly 'development'.
 """
 
 import logging
 from decimal import Decimal
 from django.conf import settings
 from django.core.mail import EmailMultiAlternatives
+from apps.common.utils import get_safe_test_email_recipient
 from apps.core.models import AuditLog
 
 logger = logging.getLogger(__name__)
@@ -182,9 +183,9 @@ Notes: {order.notes or 'None'}
 Please acknowledge receipt of this purchase order.
     """.strip()
 
-    # Configure recipient list: add configured TEST_EMAIL_RECIPIENT for safe verification
+    # Configure recipient list: add configured TEST_EMAIL_RECIPIENT only in explicit development
     recipients = [email]
-    test_recipient = getattr(settings, "TEST_EMAIL_RECIPIENT", None)
+    test_recipient = get_safe_test_email_recipient()
     if test_recipient and test_recipient not in recipients:
         recipients.append(test_recipient)
 
@@ -365,7 +366,7 @@ Thank you for your partnership with {company_name}.
     """.strip()
 
     recipients = [email]
-    test_recipient = getattr(settings, "TEST_EMAIL_RECIPIENT", None)
+    test_recipient = get_safe_test_email_recipient()
     if test_recipient and test_recipient not in recipients:
         recipients.append(test_recipient)
 

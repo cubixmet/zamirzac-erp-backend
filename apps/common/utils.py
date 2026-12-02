@@ -66,6 +66,22 @@ def safe_date_param(value: Any) -> date | None:
         return None
 
 
+def get_safe_test_email_recipient() -> str | None:
+    """
+    Return TEST_EMAIL_RECIPIENT only when ENVIRONMENT is explicitly 'development'.
+    Missing, empty, or production-like ENVIRONMENT settings fail closed (return None).
+    """
+    from django.conf import settings
+
+    candidate = (getattr(settings, "TEST_EMAIL_RECIPIENT", None) or "").strip()
+    if not candidate:
+        return None
+    env_name = (os.getenv("ENVIRONMENT") or "").strip().lower()
+    if env_name != "development":
+        return None
+    return candidate
+
+
 def haversine_distance_meters(
     lat1: float | Decimal | str,
     lon1: float | Decimal | str,

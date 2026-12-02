@@ -346,6 +346,73 @@ def test_whitenoise_celery_and_testing_env_isolation():
     assert os.environ["CELERY_RESULT_BACKEND"] == "cache+memory://"
 
 
+@pytest.mark.django_db
+def test_test_email_recipient_fail_closed_and_no_blank_customer_fallback(settings, monkeypatch):
+    """Missing or non-development ENVIRONMENT disables TEST_EMAIL_RECIPIENT; blank customer email never falls back."""
+    import sys
+    from datetime import date
+    from decimal import Decimal
+    from django.core import mail
+    from config.settings.base import resolve_test_email_recipient
+    from apps.common.utils import get_safe_test_email_recipient
+    from apps.parties.models import Customer, Supplier
+    from apps.purchases.models import PurchaseOrder
+    from apps.purchases.services.email_notifications import send_purchase_order_email
+    from apps.sales.models import SalesInvoice
+    from apps.sales.services.email_notifications import send_payment_reminder_email
+
+    # 1. Settings resolver treats missing/blank/production ENVIRONMENT as production -> None
+    assert resolve_test_email_recipient("", "leak@example.com") is None
+    assert resolve_test_email_recipient("   ", "leak@example.com") is None
+    assert resolve_test_email_recipient("production", "leak@example.com") is None
+    assert resolve_test_email_recipient("staging", "leak@example.com") is None
+    assert resolve_test_email_recipient("development", "dev@example.com") == "dev@example.com"
+
+    # 2. Production settings explicitly force TEST_EMAIL_RECIPIENT = None even if set in env
+    sys.modules.pop("config.settings.production", None)
+    monkeypatch.setenv("DJANGO_SECRET_KEY", "a-very-strong-production-secret-key-32-chars-long!")
+    monkeypatch.setenv("DJANGO_ALLOWED_HOSTS", "erp.zamirzac.com")
+    monkeypatch.setenv("DB_NAME", "zamirzac_prod")
+    monkeypatch.setenv("DB_USER", "zamirzac_admin")
+    monkeypatch.setenv("DB_PASSWORD", "SuperSecurePassword987!")
+    monkeypatch.setenv("DB_HOST", "postgres.internal")
+    monkeypatch.setenv("CORS_ALLOWED_ORIGINS", "https://erp.zamirzac.com")
+    monkeypatch.setenv("CSRF_TRUSTED_ORIGINS", "https://erp.zamirzac.com")
+    monkeypatch.setenv("TEST_EMAIL_RECIPIENT", "should-never-cc@example.com")
+    import config.settings.production
+    assert config.settings.production.TEST_EMAIL_RECIPIENT is None
+
+    # 3. Missing ENVIRONMENT at runtime disables TEST_EMAIL_RECIPIENT CC leak
+    settings.TEST_EMAIL_RECIPIENT = "leak@example.com"
+    monkeypatch.delenv("ENVIRONMENT", raising=False)
+    assert get_safe_test_email_recipient() is None
+
+    sup = Supplier.objects.create(code="SUP-EML-G", name="Guard Supplier", email="sup@example.com")
+    po = PurchaseOrder.objects.create(code="PO-EML-G", supplier=sup, order_date=date(2026, 10, 14))
+    mail.outbox.clear()
+    res_po = send_purchase_order_email(po)
+    assert res_po["success"] is True
+    assert res_po["dispatched_to"] == ["sup@example.com"]
+    assert mail.outbox[0].to == ["sup@example.com"]
+
+    # 4. Even in development, blank customer email never falls back to TEST_EMAIL_RECIPIENT
+    monkeypatch.setenv("ENVIRONMENT", "development")
+    cust_blank = Customer.objects.create(code="CUS-BLK", name="Blank Email Customer", email="")
+    inv = SalesInvoice.objects.create(
+        code="INV-BLK-1",
+        customer=cust_blank,
+        invoice_date=date(2026, 10, 1),
+        total_amount=Decimal("500.00"),
+        balance_amount=Decimal("500.00"),
+        status="Pending",
+    )
+    mail.outbox.clear()
+    res_rem = send_payment_reminder_email(inv)
+    assert res_rem["success"] is False
+    assert res_rem["error"] == "CUSTOMER_NO_EMAIL"
+    assert len(mail.outbox) == 0
+
+
 
 
 

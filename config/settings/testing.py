@@ -10,6 +10,7 @@ os.environ["CELERY_TASK_ALWAYS_EAGER"] = "True"
 os.environ["REDIS_URL"] = ""
 os.environ["WHATSAPP_API_TOKEN"] = ""
 os.environ["WHATSAPP_PHONE_NUMBER_ID"] = ""
+os.environ.setdefault("ENVIRONMENT", "development")
 
 from .base import *  # noqa: E402
 

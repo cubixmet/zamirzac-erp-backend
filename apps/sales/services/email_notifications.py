@@ -11,6 +11,7 @@ import logging
 from decimal import Decimal
 from django.conf import settings
 from django.core.mail import EmailMultiAlternatives
+from apps.common.utils import get_safe_test_email_recipient
 from apps.core.models import AuditLog
 
 logger = logging.getLogger(__name__)
@@ -365,8 +366,8 @@ def send_payment_reminder_email(invoice, recipient_email=None, request_user=None
     Highlights remaining balance due, due date, days overdue (if any), and settlement payment instructions.
     """
     from django.utils import timezone
-    test_recipient = getattr(settings, "TEST_EMAIL_RECIPIENT", None)
-    email = recipient_email or getattr(invoice.customer, "email", None) or test_recipient
+    email = recipient_email or getattr(invoice.customer, "email", None)
+    test_recipient = get_safe_test_email_recipient()
 
     if not email:
         logger.info("Invoice %s: No recipient email found for payment reminder.", invoice.code)

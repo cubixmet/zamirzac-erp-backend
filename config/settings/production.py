@@ -13,6 +13,7 @@ DEBUG = False
 
 # 2. Secret Key Validation
 SECRET_KEY = env_str("DJANGO_SECRET_KEY", "SECRET_KEY")
+TEST_EMAIL_RECIPIENT = None
 
 # 3. Allowed Hosts Validation
 hosts = env_str("DJANGO_ALLOWED_HOSTS", "ALLOWED_HOSTS").split(",")
