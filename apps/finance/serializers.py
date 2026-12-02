@@ -20,6 +20,10 @@ from apps.finance.models import (
     PaymentBatch,
     PaymentBatchItem,
 )
+from apps.parties.serializers import (
+    MaskedAccountNumberField,
+    reject_masked_account_number,
+)
 
 
 class FiscalYearSerializer(serializers.ModelSerializer):
@@ -311,6 +315,16 @@ class BankAccountSerializer(serializers.ModelSerializer):
     gl_account_name = serializers.CharField(source="gl_account.name", read_only=True)
     branch_name = serializers.CharField(source="branch.name", read_only=True)
     balance = serializers.SerializerMethodField()
+    account_number = serializers.CharField(
+        max_length=50,
+        write_only=True,
+        required=False,
+        allow_blank=False,
+    )
+    account_number_masked = MaskedAccountNumberField(
+        source="account_number",
+        read_only=True,
+    )
 
     class Meta:
         model = BankAccount
@@ -321,6 +335,7 @@ class BankAccountSerializer(serializers.ModelSerializer):
             "bank_name",
             "branch_name",
             "account_number",
+            "account_number_masked",
             "ifsc_code",
             "account_type",
             "gl_account",
@@ -352,7 +367,8 @@ class BankAccountSerializer(serializers.ModelSerializer):
         return 0.0
 
     def validate_account_number(self, value):
-        acc = value.strip()
+        current = getattr(self.instance, "account_number", None)
+        acc = (reject_masked_account_number(value, current_value=current) or "").strip()
         qs = BankAccount.objects.filter(account_number=acc)
         if self.instance:
             qs = qs.exclude(pk=self.instance.pk)
@@ -364,6 +380,10 @@ class BankAccountSerializer(serializers.ModelSerializer):
 
     def validate(self, attrs):
         instance = getattr(self, "instance", None)
+        if instance is None and not attrs.get("account_number"):
+            raise serializers.ValidationError(
+                {"account_number": "This field is required."}
+            )
         gl = attrs.get("gl_account", instance.gl_account if instance else None)
 
         if gl:

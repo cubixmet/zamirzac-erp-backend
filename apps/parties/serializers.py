@@ -3,6 +3,8 @@ Serializers for Customer, Supplier, and Transporter models.
 Matches frontend DataTable and form field contracts.
 """
 
+import re
+
 from rest_framework import serializers
 from apps.parties.models import Customer, Supplier, Transporter, SupplierBankAccount
 
@@ -161,6 +163,33 @@ class MaskedAccountNumberField(serializers.CharField):
         if not value or len(value) < 4:
             return "•••• ••••"
         return f"•••• •••• {value[-4:]}"
+
+
+_MASKED_ACCOUNT_RE = re.compile(r"(?:[•·*]|^[xX]{3,})")
+
+
+def reject_masked_account_number(
+    value: str | None, current_value: str | None = None
+) -> str | None:
+    """
+    Reject masked or placeholder bank account strings on write so a client
+    never overwrites a real stored account number with a masked display string.
+    """
+    if value is None:
+        return value
+    cleaned = str(value).strip()
+    if not cleaned:
+        return cleaned
+    masked_current = (
+        MaskedAccountNumberField().to_representation(current_value)
+        if current_value is not None
+        else None
+    )
+    if _MASKED_ACCOUNT_RE.search(cleaned) or cleaned in ("•••• ••••", masked_current):
+        raise serializers.ValidationError(
+            "Masked account numbers cannot be submitted. Enter the full account number or omit the field to keep it unchanged."
+        )
+    return cleaned
 
 
 class SupplierBankAccountSerializer(serializers.ModelSerializer):

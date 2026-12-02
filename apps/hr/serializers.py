@@ -19,6 +19,10 @@ from apps.hr.models import (
     PayrollSlip,
     TravelClaim,
 )
+from apps.parties.serializers import (
+    MaskedAccountNumberField,
+    reject_masked_account_number,
+)
 
 MAX_SELFIE_BYTES = 5 * 1024 * 1024  # 5 MB
 
@@ -126,6 +130,16 @@ class EmployeeSerializer(serializers.ModelSerializer):
     department_name = serializers.CharField(source="department.name", read_only=True)
     designation_title = serializers.CharField(source="designation.title", read_only=True)
     initials = serializers.CharField(read_only=True)
+    account_number = serializers.CharField(
+        max_length=50,
+        write_only=True,
+        required=False,
+        allow_blank=True,
+    )
+    account_number_masked = MaskedAccountNumberField(
+        source="account_number",
+        read_only=True,
+    )
 
     class Meta:
         model = Employee
@@ -152,6 +166,7 @@ class EmployeeSerializer(serializers.ModelSerializer):
             "uan",
             "bank_name",
             "account_number",
+            "account_number_masked",
             "basic_salary",
             "hra",
             "conveyance",
@@ -167,6 +182,11 @@ class EmployeeSerializer(serializers.ModelSerializer):
             "updated_at",
         ]
         read_only_fields = ["id", "uuid", "initials", "created_at", "updated_at"]
+
+    def validate_account_number(self, value):
+        current = getattr(self.instance, "account_number", None)
+        cleaned = reject_masked_account_number(value, current_value=current)
+        return (cleaned or "").strip()
 
     def to_internal_value(self, data):
         data = data.copy() if hasattr(data, "copy") else dict(data)

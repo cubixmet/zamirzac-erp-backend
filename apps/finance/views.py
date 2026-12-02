@@ -266,12 +266,17 @@ class BankAccountViewSet(viewsets.ModelViewSet):
         if is_active is not None:
             qs = qs.filter(is_active=is_active.lower() in ["true", "1"])
         if q:
-            qs = qs.filter(
-                Q(name__icontains=q)
-                | Q(bank_name__icontains=q)
-                | Q(account_number__icontains=q)
-                | Q(branch_name__icontains=q)
+            q_clean = q.strip()
+            q_filter = (
+                Q(name__icontains=q_clean)
+                | Q(bank_name__icontains=q_clean)
+                | Q(branch_name__icontains=q_clean)
             )
+            # Restrict account_number matching strictly to exact last 4 digits so callers
+            # cannot enumerate full masked account numbers via substring probing.
+            if q_clean.isdigit() and len(q_clean) == 4:
+                q_filter |= Q(account_number__iendswith=q_clean)
+            qs = qs.filter(q_filter)
         return qs
 
 

@@ -465,5 +465,97 @@ class TestHRModelsAndAPIs:
         assert float(emp_slip["gross"]) == expected_gross
         assert float(emp_slip["net"]) > 0
 
+    def test_employee_bank_account_masking_lifecycle(self, hr_setup, monkeypatch):
+        """
+        Employee API keeps account_number write-only, exposes account_number_masked,
+        leaves stored number intact when omitted on PATCH/PUT, rejects masked values with 400,
+        and allows updating with a new full account number.
+        """
+        monkeypatch.setattr(
+            "apps.hr.views.send_employee_welcome_email",
+            lambda *args, **kwargs: {"success": True},
+        )
+        client = APIClient()
+        client.force_authenticate(user=hr_setup["admin_user"])
+
+        create_payload = {
+            "name": "Masked Bank Emp",
+            "department": hr_setup["dept"].id,
+            "designation": hr_setup["desig"].id,
+            "phone": "9998887774",
+            "email": "maskedbank@zamirzac.com",
+            "bank_name": "HDFC Bank",
+            "account_number": "112233445566",
+            "gross_salary": 40000,
+            "basic_salary": 20000,
+        }
+        create_res = client.post("/api/v1/hr/employees/", create_payload, format="json")
+        assert create_res.status_code == 201
+        emp_id = create_res.data["id"]
+        assert "account_number" not in create_res.data
+        assert create_res.data["account_number_masked"] == "•••• •••• 5566"
+
+        detail_res = client.get(f"/api/v1/hr/employees/{emp_id}/")
+        assert detail_res.status_code == 200
+        assert "account_number" not in detail_res.data
+        assert detail_res.data["account_number_masked"] == "•••• •••• 5566"
+
+        list_res = client.get("/api/v1/hr/employees/")
+        assert list_res.status_code == 200
+        emp_row = next(r for r in get_items(list_res.data) if r["id"] == emp_id)
+        assert "account_number" not in emp_row
+        assert emp_row["account_number_masked"] == "•••• •••• 5566"
+
+        # PATCH without account_number leaves DB untouched
+        patch_res = client.patch(
+            f"/api/v1/hr/employees/{emp_id}/",
+            {"bank_name": "ICICI Bank", "basic_salary": "22000.00"},
+            format="json",
+        )
+        assert patch_res.status_code == 200
+        assert Employee.objects.get(pk=emp_id).account_number == "112233445566"
+        assert patch_res.data["account_number_masked"] == "•••• •••• 5566"
+
+        # PUT without account_number leaves DB untouched
+        put_res = client.put(
+            f"/api/v1/hr/employees/{emp_id}/",
+            {
+                "name": "Masked Bank Emp Updated",
+                "department": hr_setup["dept"].id,
+                "designation": hr_setup["desig"].id,
+                "phone": "9998887774",
+                "email": "maskedbank@zamirzac.com",
+                "bank_name": "SBI",
+                "gross_salary": 42000,
+                "basic_salary": 22000,
+            },
+            format="json",
+        )
+        assert put_res.status_code == 200
+        assert Employee.objects.get(pk=emp_id).account_number == "112233445566"
+
+        # PATCH with masked string returns 400 and never overwrites
+        for bad_val in ["•••• •••• 5566", "···· 5566", "XXXX5566", "****5566"]:
+            bad_res = client.patch(
+                f"/api/v1/hr/employees/{emp_id}/",
+                {"account_number": bad_val},
+                format="json",
+            )
+            assert bad_res.status_code == 400
+            details = bad_res.data.get("error", {}).get("details", bad_res.data)
+            assert "account_number" in details
+            assert Employee.objects.get(pk=emp_id).account_number == "112233445566"
+
+        # PATCH with new full account number updates DB
+        new_res = client.patch(
+            f"/api/v1/hr/employees/{emp_id}/",
+            {"account_number": "998877661234"},
+            format="json",
+        )
+        assert new_res.status_code == 200
+        assert "account_number" not in new_res.data
+        assert new_res.data["account_number_masked"] == "•••• •••• 1234"
+        assert Employee.objects.get(pk=emp_id).account_number == "998877661234"
+
 
 

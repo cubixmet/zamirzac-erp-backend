@@ -326,7 +326,115 @@ class TestFinanceCoreInfrastructure:
         }
         res = self.client.post(self.bank_url, payload, format="json")
         assert res.status_code == status.HTTP_201_CREATED
-        assert res.data["account_number"] == "100200300400"
+        assert "account_number" not in res.data
+        assert res.data["account_number_masked"] == "•••• •••• 0400"
+
+    def test_bank_account_masking_lifecycle_and_search(self):
+        """
+        BankAccount API hides raw account_number on create/retrieve/list, preserves it when
+        omitted on PATCH/PUT, rejects masked placeholder strings with 400, updates cleanly on
+        full replacement, and restricts ?q= account search to exact last-4 digits only.
+        """
+        gl = Account.objects.create(
+            code="1102",
+            name="Federal Bank GL Masked",
+            account_type="Assets",
+            is_group=False,
+        )
+        self.client.force_authenticate(user=self.acct_user)
+        create_res = self.client.post(
+            self.bank_url,
+            {
+                "name": "Federal Mask Test",
+                "bank_name": "Federal Bank",
+                "branch_name": "Kochi",
+                "account_number": "100200300400",
+                "ifsc_code": "FDRL0001021",
+                "account_type": "Current",
+                "gl_account": gl.pk,
+                "branch": self.branch.pk,
+            },
+            format="json",
+        )
+        assert create_res.status_code == status.HTTP_201_CREATED
+        bank_id = create_res.data["id"]
+        assert "account_number" not in create_res.data
+        assert create_res.data["account_number_masked"] == "•••• •••• 0400"
+
+        # Retrieve & list omit raw account_number
+        detail_res = self.client.get(f"{self.bank_url}{bank_id}/")
+        assert detail_res.status_code == status.HTTP_200_OK
+        assert "account_number" not in detail_res.data
+        assert detail_res.data["account_number_masked"] == "•••• •••• 0400"
+
+        list_res = self.client.get(self.bank_url)
+        assert list_res.status_code == status.HTTP_200_OK
+        rows = list_res.data.get("results", list_res.data)
+        row = next(r for r in rows if r["id"] == bank_id)
+        assert "account_number" not in row
+        assert row["account_number_masked"] == "•••• •••• 0400"
+
+        # PATCH without account_number leaves stored value intact
+        patch_res = self.client.patch(
+            f"{self.bank_url}{bank_id}/",
+            {"branch_name": "Ernakulam"},
+            format="json",
+        )
+        assert patch_res.status_code == status.HTTP_200_OK
+        assert BankAccount.objects.get(pk=bank_id).account_number == "100200300400"
+        assert patch_res.data["account_number_masked"] == "•••• •••• 0400"
+
+        # PUT without account_number also leaves stored value intact
+        put_res = self.client.put(
+            f"{self.bank_url}{bank_id}/",
+            {
+                "name": "Federal Mask Test Updated",
+                "bank_name": "Federal Bank",
+                "branch_name": "Calicut",
+                "ifsc_code": "FDRL0001021",
+                "account_type": "Current",
+                "gl_account": gl.pk,
+                "branch": self.branch.pk,
+            },
+            format="json",
+        )
+        assert put_res.status_code == status.HTTP_200_OK
+        assert BankAccount.objects.get(pk=bank_id).account_number == "100200300400"
+
+        # PATCH with masked string is rejected with 400 and never overwrites stored value
+        for bad_val in ["•••• •••• 0400", "···· 0400", "XXXX0400", "****0400"]:
+            bad_res = self.client.patch(
+                f"{self.bank_url}{bank_id}/",
+                {"account_number": bad_val},
+                format="json",
+            )
+            assert bad_res.status_code == status.HTTP_400_BAD_REQUEST
+            details = bad_res.data.get("error", {}).get("details", bad_res.data)
+            assert "account_number" in details
+            assert BankAccount.objects.get(pk=bank_id).account_number == "100200300400"
+
+        # PATCH with a new full account number updates DB and masked output
+        new_res = self.client.patch(
+            f"{self.bank_url}{bank_id}/",
+            {"account_number": "999888777666"},
+            format="json",
+        )
+        assert new_res.status_code == status.HTTP_200_OK
+        assert "account_number" not in new_res.data
+        assert new_res.data["account_number_masked"] == "•••• •••• 7666"
+        assert BankAccount.objects.get(pk=bank_id).account_number == "999888777666"
+
+        # ?q= search matches exact last 4 digits only (blocks prefix/middle/full enumeration)
+        q_last4 = self.client.get(f"{self.bank_url}?q=7666")
+        assert q_last4.status_code == status.HTTP_200_OK
+        last4_ids = [r["id"] for r in q_last4.data.get("results", q_last4.data)]
+        assert bank_id in last4_ids
+
+        for probe in ["9998", "888777", "999888777666", "766", "9"]:
+            q_probe = self.client.get(f"{self.bank_url}?q={probe}")
+            assert q_probe.status_code == status.HTTP_200_OK
+            probe_ids = [r["id"] for r in q_probe.data.get("results", q_probe.data)]
+            assert bank_id not in probe_ids
 
     def test_bank_account_non_asset_or_group_gl_rejected(self):
         """BankAccount cannot link to a non-Asset or group account."""
