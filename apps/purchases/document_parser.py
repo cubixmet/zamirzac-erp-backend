@@ -10,12 +10,34 @@ import re
 import zlib
 import logging
 from datetime import datetime, timedelta
-from decimal import Decimal
 from django.utils import timezone
 from apps.parties.models import Supplier
 from apps.catalog.models import Item
 
 logger = logging.getLogger(__name__)
+
+MAX_PDF_STREAM_DECOMPRESSED_BYTES = 5 * 1024 * 1024  # 5 MB per stream
+MAX_PDF_TOTAL_DECOMPRESSED_BYTES = 20 * 1024 * 1024  # 20 MB total across PDF
+
+
+class PDFDecompressionLimitError(ValueError):
+    """Raised when a compressed PDF stream exceeds safe decompression limits."""
+
+
+def _safe_zlib_decompress(raw_stream: bytes, max_bytes: int) -> bytes:
+    """Decompress a zlib stream with a hard upper bound to block decompression bombs."""
+    decomp = zlib.decompressobj()
+    out = decomp.decompress(raw_stream, max_bytes)
+    if decomp.unconsumed_tail:
+        raise PDFDecompressionLimitError(
+            "PDF compressed stream exceeds maximum safe decompressed size limit."
+        )
+    tail = decomp.flush(max(0, max_bytes - len(out)))
+    if decomp.unconsumed_tail or len(out) + len(tail) > max_bytes:
+        raise PDFDecompressionLimitError(
+            "PDF compressed stream exceeds maximum safe decompressed size limit."
+        )
+    return out + tail
 
 
 def extract_text_from_pdf_stream(content_bytes: bytes) -> str:
@@ -24,15 +46,29 @@ def extract_text_from_pdf_stream(content_bytes: bytes) -> str:
     standard library (zlib & regex) without external binary dependencies.
     """
     extracted_fragments = []
+    total_decompressed = 0
     # Search for all PDF streams (stream ... endstream)
     stream_pattern = re.compile(rb"stream[\r\n]+(.*?)[\r\n]+endstream", re.DOTALL)
     for match in stream_pattern.finditer(content_bytes):
         raw_stream = match.group(1)
-        decompressed = None
+        remaining_budget = MAX_PDF_TOTAL_DECOMPRESSED_BYTES - total_decompressed
+        if remaining_budget <= 0:
+            raise PDFDecompressionLimitError(
+                "Total decompressed PDF content exceeds safe memory limit."
+            )
+        stream_cap = min(MAX_PDF_STREAM_DECOMPRESSED_BYTES, remaining_budget)
         try:
-            decompressed = zlib.decompress(raw_stream)
-        except Exception:
-            decompressed = raw_stream
+            decompressed = _safe_zlib_decompress(raw_stream, stream_cap)
+        except PDFDecompressionLimitError:
+            raise
+        except zlib.error:
+            decompressed = raw_stream[:stream_cap]
+
+        total_decompressed += len(decompressed)
+        if total_decompressed > MAX_PDF_TOTAL_DECOMPRESSED_BYTES:
+            raise PDFDecompressionLimitError(
+                "Total decompressed PDF content exceeds safe memory limit."
+            )
 
         # 1. Match standard Tj operators: (text) Tj
         for m in re.finditer(rb"\((.*?)\)\s*Tj", decompressed):

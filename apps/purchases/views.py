@@ -3,6 +3,9 @@ API Views for Purchase Orders, Purchase Bills, and Purchase Returns.
 Requires Purchase module permissions.
 """
 
+import logging
+import os
+
 from django.db.models import Q
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
@@ -10,6 +13,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
 from apps.common.permissions import HasERPModulePermission
+from apps.common.utils import safe_int_param
 from apps.purchases.models import PurchaseBill, PurchaseOrder, PurchaseReturn
 from apps.purchases.serializers import (
     PurchaseBillSerializer,
@@ -20,6 +24,48 @@ from apps.purchases.services.email_notifications import (
     send_purchase_order_email,
     send_bill_remittance_advice_email,
 )
+
+logger = logging.getLogger(__name__)
+
+MAX_BILL_EXTRACT_BYTES = 20 * 1024 * 1024  # 20 MB
+ALLOWED_BILL_EXTRACT_EXTENSIONS = {".pdf", ".png", ".jpg", ".jpeg"}
+
+
+def _validate_bill_extract_upload(uploaded_file) -> tuple[str, bytes]:
+    """Validate uploaded bill file size, extension, and genuine magic bytes."""
+    if not uploaded_file:
+        raise ValueError("A PDF, PNG, or JPG file is required.")
+
+    filename = os.path.basename(getattr(uploaded_file, "name", "") or "").strip()
+    _, ext = os.path.splitext(filename.lower())
+    if ext not in ALLOWED_BILL_EXTRACT_EXTENSIONS:
+        raise ValueError(
+            f"Unsupported file type '{ext or 'unknown'}'. Allowed formats: .pdf, .png, .jpg, .jpeg."
+        )
+
+    size = getattr(uploaded_file, "size", 0) or 0
+    if size > MAX_BILL_EXTRACT_BYTES:
+        raise ValueError("Uploaded file exceeds the maximum allowed size of 20 MB.")
+
+    uploaded_file.seek(0)
+    file_bytes = uploaded_file.read(MAX_BILL_EXTRACT_BYTES + 1)
+    uploaded_file.seek(0)
+    if not file_bytes:
+        raise ValueError("Uploaded file is empty.")
+    if len(file_bytes) > MAX_BILL_EXTRACT_BYTES:
+        raise ValueError("Uploaded file exceeds the maximum allowed size of 20 MB.")
+
+    if ext == ".pdf":
+        if b"%PDF-" not in file_bytes[:1024]:
+            raise ValueError("File content does not match PDF format.")
+    elif ext == ".png":
+        if not file_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise ValueError("File content does not match PNG format.")
+    elif ext in {".jpg", ".jpeg"}:
+        if not file_bytes.startswith(b"\xff\xd8\xff"):
+            raise ValueError("File content does not match JPEG format.")
+
+    return filename, file_bytes
 
 
 class PurchaseOrderViewSet(viewsets.ModelViewSet):
@@ -63,7 +109,10 @@ class PurchaseOrderViewSet(viewsets.ModelViewSet):
         if status_filter:
             qs = qs.filter(status=status_filter)
         if supplier_id:
-            qs = qs.filter(supplier_id=supplier_id)
+            parsed_sup = safe_int_param(supplier_id)
+            if parsed_sup is None:
+                return qs.none()
+            qs = qs.filter(supplier_id=parsed_sup)
         if q:
             qs = qs.filter(Q(code__icontains=q) | Q(supplier__name__icontains=q))
         return qs
@@ -122,7 +171,10 @@ class PurchaseBillViewSet(viewsets.ModelViewSet):
         if payment:
             qs = qs.filter(payment_status=payment)
         if supplier_id:
-            qs = qs.filter(supplier_id=supplier_id)
+            parsed_sup = safe_int_param(supplier_id)
+            if parsed_sup is None:
+                return qs.none()
+            qs = qs.filter(supplier_id=parsed_sup)
         if q:
             qs = qs.filter(
                 Q(code__icontains=q)
@@ -189,50 +241,47 @@ class PurchaseBillViewSet(viewsets.ModelViewSet):
         from django.utils import timezone
         from apps.core.models import CompanyDocument
         from apps.purchases.document_parser import (
+            PDFDecompressionLimitError,
             extract_text_from_pdf_stream,
             parse_extracted_invoice_data,
         )
 
         uploaded_file = request.FILES.get("file")
+        try:
+            filename, file_bytes = _validate_bill_extract_upload(uploaded_file)
+        except ValueError as exc:
+            return Response({"error": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+        # Extract text from document before saving so decompression bombs are rejected cleanly
+        raw_text = ""
+        if filename.lower().endswith(".pdf"):
+            try:
+                raw_text = extract_text_from_pdf_stream(file_bytes)
+            except PDFDecompressionLimitError as exc:
+                return Response({"error": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+            except Exception as e:
+                logger.warning("PDF stream text extraction failed: %s", e)
+
         doc_obj = None
         doc_url = None
         doc_id = None
-        filename = "supplier-invoice.pdf"
-        file_bytes = b""
-
-        if uploaded_file:
-            filename = uploaded_file.name
-            try:
-                file_bytes = uploaded_file.read()
-                uploaded_file.seek(0)
-            except Exception:
-                pass
-
-            try:
-                code = f"DOC-{timezone.now().strftime('%Y%m')}-{int(time.time() * 1000) % 10000:04d}"
-                doc_obj = CompanyDocument.objects.create(
-                    name=uploaded_file.name,
-                    code=code,
-                    category="Purchases",
-                    file=uploaded_file,
-                    file_type="PDF" if uploaded_file.name.lower().endswith(".pdf") else "Image",
-                    size_bytes=uploaded_file.size,
-                    uploaded_by=request.user if hasattr(request, "user") and request.user.is_authenticated else None,
-                    related_description="Uploaded via AI Bill Processing",
-                )
-                doc_id = doc_obj.id
-                if doc_obj.file:
-                    doc_url = doc_obj.file.url
-            except Exception:
-                pass
-
-        # Extract text from document
-        raw_text = ""
-        if file_bytes and filename.lower().endswith(".pdf"):
-            try:
-                raw_text = extract_text_from_pdf_stream(file_bytes)
-            except Exception as e:
-                logger.warning("PDF stream text extraction failed: %s", e)
+        try:
+            code = f"DOC-{timezone.now().strftime('%Y%m')}-{int(time.time() * 1000) % 10000:04d}"
+            doc_obj = CompanyDocument.objects.create(
+                name=filename,
+                code=code,
+                category="Purchases",
+                file=uploaded_file,
+                file_type="PDF" if filename.lower().endswith(".pdf") else "Image",
+                size_bytes=len(file_bytes),
+                uploaded_by=request.user if hasattr(request, "user") and request.user.is_authenticated else None,
+                related_description="Uploaded via AI Bill Processing",
+            )
+            doc_id = doc_obj.id
+            if doc_obj.file:
+                doc_url = doc_obj.file.url
+        except Exception:
+            logger.warning("Could not persist extracted CompanyDocument for %s", filename)
 
         # Parse extracted metadata and match with PostgreSQL master records
         parsed = parse_extracted_invoice_data(raw_text, filename, file_bytes)
@@ -269,7 +318,7 @@ class PurchaseBillViewSet(viewsets.ModelViewSet):
 
     def destroy(self, request, *args, **kwargs):
         instance = self.get_object()
-        if instance.stage == "Posted" or instance.payment_status in ["Paid", "Partially Paid"] or getattr(instance, "gl_entry_id", None) is not None:
+        if instance.stage == "Posted" or instance.payment_status in ["Paid", "Partial", "Partially Paid"] or getattr(instance, "gl_entry_id", None) is not None:
             return Response(
                 {
                     "error": {
@@ -319,7 +368,10 @@ class PurchaseReturnViewSet(viewsets.ModelViewSet):
         if status_filter:
             qs = qs.filter(status=status_filter)
         if bill_id:
-            qs = qs.filter(bill_id=bill_id)
+            parsed_bill = safe_int_param(bill_id)
+            if parsed_bill is None:
+                return qs.none()
+            qs = qs.filter(bill_id=parsed_bill)
         if q:
             qs = qs.filter(
                 Q(code__icontains=q)

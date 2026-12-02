@@ -3,8 +3,35 @@ Common utility functions for Zamirzac Solutions ERP.
 Includes geographic distance calculation (Haversine formula).
 """
 
+from datetime import date
 import math
 from decimal import Decimal
+from typing import Any
+
+from django.utils.dateparse import parse_date
+
+
+def safe_int_param(value: Any) -> int | None:
+    """Safely parse a query parameter as a base-10 integer; returns None on invalid input."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        return int(text, 10)
+    except (ValueError, TypeError):
+        return None
+
+
+def safe_date_param(value: Any) -> date | None:
+    """Safely parse an ISO YYYY-MM-DD query parameter; returns None on invalid input."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    return parse_date(text)
 
 
 def haversine_distance_meters(

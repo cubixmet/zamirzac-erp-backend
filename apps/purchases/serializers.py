@@ -4,6 +4,7 @@ Enforces strict server-side Decimal computations, GST splits, and return quantit
 """
 
 from decimal import Decimal
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction
 from django.db.models import Sum
 from rest_framework import serializers
@@ -19,6 +20,25 @@ from apps.purchases.models import (
     PurchaseSequence,
 )
 
+SAFE_POSTED_BILL_FIELDS = {"notes"}
+
+
+def _validate_purchase_line_amounts(attrs: dict) -> dict:
+    """Validate quantity, price, discount, and tax bounds on purchase line payloads."""
+    qty = attrs.get("quantity")
+    if qty is not None and qty <= Decimal("0.0000"):
+        raise serializers.ValidationError({"quantity": "Quantity must be greater than zero."})
+    unit_price = attrs.get("unit_price")
+    if unit_price is not None and unit_price < Decimal("0.00"):
+        raise serializers.ValidationError({"unit_price": "Unit price cannot be negative."})
+    discount_pct = attrs.get("discount_percentage")
+    if discount_pct is not None and (discount_pct < Decimal("0.00") or discount_pct > Decimal("100.00")):
+        raise serializers.ValidationError({"discount_percentage": "Discount percentage must be between 0 and 100."})
+    tax_rate = attrs.get("tax_rate")
+    if tax_rate is not None and (tax_rate < Decimal("0.00") or tax_rate > Decimal("100.00")):
+        raise serializers.ValidationError({"tax_rate": "Tax rate must be between 0 and 100."})
+    return attrs
+
 
 class PurchaseOrderLineSerializer(serializers.ModelSerializer):
     """
@@ -27,6 +47,9 @@ class PurchaseOrderLineSerializer(serializers.ModelSerializer):
 
     item_code = serializers.CharField(source="item.code", read_only=True)
     item_name = serializers.CharField(source="item.name", read_only=True)
+
+    def validate(self, attrs):
+        return _validate_purchase_line_amounts(attrs)
 
     class Meta:
         model = PurchaseOrderLine
@@ -191,6 +214,9 @@ class PurchaseBillLineSerializer(serializers.ModelSerializer):
     item_code = serializers.CharField(source="item.code", read_only=True)
     item_name = serializers.CharField(source="item.name", read_only=True)
 
+    def validate(self, attrs):
+        return _validate_purchase_line_amounts(attrs)
+
     class Meta:
         model = PurchaseBillLine
         fields = [
@@ -321,8 +347,24 @@ class PurchaseBillSerializer(serializers.ModelSerializer):
         supplier_state = supplier.state_code if supplier else None
         return branch_state, supplier_state
 
+    def _run_post_purchase_bill(self, bill: PurchaseBill):
+        from apps.purchases.services.posting import post_purchase_bill
+
+        user = getattr(self.context.get("request"), "user", None)
+        try:
+            posted_bill, _ = post_purchase_bill(bill, user=user)
+            return posted_bill
+        except DjangoValidationError as exc:
+            detail = "; ".join(exc.messages) if hasattr(exc, "messages") else str(exc)
+            raise serializers.ValidationError({"detail": detail}) from exc
+
     def create(self, validated_data):
         lines_data = validated_data.pop("lines", [])
+        requested_stage = validated_data.get("stage", "Draft")
+        if requested_stage == "Posted":
+            # Persist pre-post stage first so post_purchase_bill executes atomically before marking Posted.
+            validated_data["stage"] = "Draft"
+
         code = validated_data.get("code")
         if not code:
             code = PurchaseSequence.next_code("BILL")
@@ -347,52 +389,74 @@ class PurchaseBillSerializer(serializers.ModelSerializer):
                     }
                 )
             bill.save()
-            if bill.stage == "Posted":
-                from apps.purchases.services.posting import post_purchase_bill
-                user = getattr(self.context.get("request"), "user", None)
-                bill, _ = post_purchase_bill(bill, user=user)
+            if requested_stage == "Posted":
+                bill = self._run_post_purchase_bill(bill)
             return bill
 
     def update(self, instance, validated_data):
         lines_data = validated_data.pop("lines", None)
-        new_stage = validated_data.get("stage", instance.stage)
-
-        if instance.stage == "Posted" and lines_data is not None:
-            raise serializers.ValidationError(
-                "Cannot modify line items on an already posted purchase bill."
-            )
-
-        for attr, value in validated_data.items():
-            setattr(instance, attr, value)
-
-        branch_state, supplier_state = self._resolve_states(
-            instance.branch, instance.supplier
-        )
 
         with transaction.atomic():
-            instance.save()
+            locked_instance = PurchaseBill.objects.select_for_update().get(pk=instance.pk)
+            prev_stage = locked_instance.stage
+            requested_stage = validated_data.get("stage", prev_stage)
+
+            if prev_stage == "Posted":
+                if lines_data is not None:
+                    raise serializers.ValidationError(
+                        {
+                            "lines": (
+                                "Cannot modify line items on an already posted purchase bill. "
+                                "Create a Purchase Return or Debit Note instead."
+                            )
+                        }
+                    )
+                disallowed = [
+                    key
+                    for key in validated_data
+                    if key not in SAFE_POSTED_BILL_FIELDS
+                ]
+                if disallowed:
+                    raise serializers.ValidationError(
+                        {
+                            "detail": (
+                                "Posted purchase bills are immutable accounting records "
+                                f"(cannot modify: {', '.join(sorted(disallowed))}). "
+                                "Create a Purchase Return or Debit Note instead; only notes may be edited."
+                            )
+                        }
+                    )
+
+            for attr, value in validated_data.items():
+                if attr == "stage" and requested_stage == "Posted" and prev_stage != "Posted":
+                    continue
+                setattr(locked_instance, attr, value)
+
+            branch_state, supplier_state = self._resolve_states(
+                locked_instance.branch, locked_instance.supplier
+            )
+
+            locked_instance.save()
             if lines_data is not None:
-                instance.lines.all().delete()
+                locked_instance.lines.all().delete()
                 for line_data in lines_data:
-                    line = PurchaseBillLine(bill=instance, **line_data)
+                    line = PurchaseBillLine(bill=locked_instance, **line_data)
                     line.compute_amounts(branch_state, supplier_state)
                     line.save()
 
-            instance.recalculate_totals()
-            if instance.paid_amount > instance.total_amount:
+            locked_instance.recalculate_totals()
+            if locked_instance.paid_amount > locked_instance.total_amount:
                 raise serializers.ValidationError(
                     {
-                        "paid_amount": f"Paid amount ({instance.paid_amount}) cannot exceed total bill amount ({instance.total_amount})."
+                        "paid_amount": f"Paid amount ({locked_instance.paid_amount}) cannot exceed total bill amount ({locked_instance.total_amount})."
                     }
                 )
-            instance.save()
+            locked_instance.save()
 
-            if new_stage == "Posted" and instance.stage == "Posted":
-                from apps.purchases.services.posting import post_purchase_bill
-                user = getattr(self.context.get("request"), "user", None)
-                instance, _ = post_purchase_bill(instance, user=user)
+            if prev_stage != "Posted" and requested_stage == "Posted":
+                locked_instance = self._run_post_purchase_bill(locked_instance)
 
-            return instance
+            return locked_instance
 
 
 class PurchaseReturnLineSerializer(serializers.ModelSerializer):
