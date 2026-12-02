@@ -214,3 +214,17 @@ class TestJournalEntrySearchOptimization:
         assert "accounts_receivable" in data
         assert "accounts_payable" in data
         assert data["general_ledger"]["balanced"] is True
+
+    def test_finance_bad_query_params_return_empty_not_500(self, finance_env):
+        client = finance_env["client"]
+        for url in (
+            "/api/v1/finance/periods/?fiscal_year=bad",
+            "/api/v1/finance/accounts/?parent=bad",
+            "/api/v1/finance/bank-accounts/?branch=bad",
+            "/api/v1/finance/cash-accounts/?branch=bad",
+            "/api/v1/finance/journal-entries/?fiscal_year=abc&accounting_period=xyz",
+            "/api/v1/finance/journal-entries/?date_from=not-a-date",
+            "/api/v1/finance/journal-entries/?date_to=2026-99-99",
+        ):
+            res = client.get(url)
+            assert res.status_code == status.HTTP_200_OK, (url, res.status_code)

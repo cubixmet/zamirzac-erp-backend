@@ -17,7 +17,12 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from apps.common.permissions import HasERPModulePermission
-from apps.common.utils import sanitize_csv_cell, sanitize_csv_filename
+from apps.common.utils import (
+    safe_date_param,
+    safe_int_param,
+    sanitize_csv_cell,
+    sanitize_csv_filename,
+)
 from apps.core.models import AuditLog
 from apps.finance.crypto import mask_account_number
 from apps.finance.models import (
@@ -135,7 +140,10 @@ class AccountingPeriodViewSet(viewsets.ModelViewSet):
         q = self.request.query_params.get("q")
 
         if fiscal_year_id:
-            qs = qs.filter(fiscal_year_id=fiscal_year_id)
+            parsed_fy = safe_int_param(fiscal_year_id)
+            if parsed_fy is None:
+                return qs.none()
+            qs = qs.filter(fiscal_year_id=parsed_fy)
         if is_locked is not None:
             qs = qs.filter(is_locked=is_locked.lower() in ["true", "1"])
         if q:
@@ -220,7 +228,10 @@ class AccountViewSet(viewsets.ModelViewSet):
         if is_active is not None:
             qs = qs.filter(is_active=is_active.lower() in ["true", "1"])
         if parent_id:
-            qs = qs.filter(parent_id=parent_id)
+            parsed_parent = safe_int_param(parent_id)
+            if parsed_parent is None:
+                return qs.none()
+            qs = qs.filter(parent_id=parsed_parent)
         if q:
             qs = qs.filter(
                 Q(code__icontains=q)
@@ -248,7 +259,10 @@ class BankAccountViewSet(viewsets.ModelViewSet):
         q = self.request.query_params.get("q")
 
         if branch_id:
-            qs = qs.filter(branch_id=branch_id)
+            parsed_branch = safe_int_param(branch_id)
+            if parsed_branch is None:
+                return qs.none()
+            qs = qs.filter(branch_id=parsed_branch)
         if is_active is not None:
             qs = qs.filter(is_active=is_active.lower() in ["true", "1"])
         if q:
@@ -279,7 +293,10 @@ class CashAccountViewSet(viewsets.ModelViewSet):
         q = self.request.query_params.get("q")
 
         if branch_id:
-            qs = qs.filter(branch_id=branch_id)
+            parsed_branch = safe_int_param(branch_id)
+            if parsed_branch is None:
+                return qs.none()
+            qs = qs.filter(branch_id=parsed_branch)
         if is_active is not None:
             qs = qs.filter(is_active=is_active.lower() in ["true", "1"])
         if q:
@@ -325,13 +342,25 @@ class JournalEntryViewSet(viewsets.ModelViewSet):
         if entry_type:
             qs = qs.filter(entry_type=entry_type)
         if fy:
-            qs = qs.filter(fiscal_year_id=fy)
+            parsed_fy = safe_int_param(fy)
+            if parsed_fy is None:
+                return qs.none()
+            qs = qs.filter(fiscal_year_id=parsed_fy)
         if period:
-            qs = qs.filter(accounting_period_id=period)
+            parsed_period = safe_int_param(period)
+            if parsed_period is None:
+                return qs.none()
+            qs = qs.filter(accounting_period_id=parsed_period)
         if date_from:
-            qs = qs.filter(date__gte=date_from)
+            parsed_from = safe_date_param(date_from)
+            if parsed_from is None:
+                return qs.none()
+            qs = qs.filter(date__gte=parsed_from)
         if date_to:
-            qs = qs.filter(date__lte=date_to)
+            parsed_to = safe_date_param(date_to)
+            if parsed_to is None:
+                return qs.none()
+            qs = qs.filter(date__lte=parsed_to)
         if q:
             line_matches = JournalEntryLine.objects.filter(
                 journal_entry=OuterRef("pk"),

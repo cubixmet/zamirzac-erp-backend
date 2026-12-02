@@ -60,7 +60,10 @@ def safe_date_param(value: Any) -> date | None:
     text = str(value).strip()
     if not text:
         return None
-    return parse_date(text)
+    try:
+        return parse_date(text)
+    except (ValueError, TypeError):
+        return None
 
 
 def haversine_distance_meters(
