@@ -10,6 +10,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
 from apps.common.permissions import CanViewFullBankDetails, HasERPModulePermission
+from apps.common.utils import safe_int_param
 from apps.core.models import AuditLog
 from apps.parties.models import (
     Customer,
@@ -218,7 +219,10 @@ class SupplierBankAccountViewSet(viewsets.ModelViewSet):
         q = self.request.query_params.get("q")
 
         if supplier_id:
-            qs = qs.filter(supplier_id=supplier_id)
+            parsed_sup = safe_int_param(supplier_id)
+            if parsed_sup is None:
+                return qs.none()
+            qs = qs.filter(supplier_id=parsed_sup)
         if is_primary is not None:
             if is_primary.lower() in ["true", "1"]:
                 qs = qs.filter(is_primary=True)
