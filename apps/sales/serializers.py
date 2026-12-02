@@ -510,6 +510,7 @@ class SalesInvoiceSerializer(serializers.ModelSerializer):
     round_off = serializers.DecimalField(
         max_digits=5, decimal_places=2, required=False, write_only=True
     )
+    round_off_amount = serializers.SerializerMethodField()
     lines = SalesInvoiceLineSerializer(many=True, required=False)
     payments = InvoicePaymentSerializer(many=True, read_only=True)
 
@@ -549,6 +550,7 @@ class SalesInvoiceSerializer(serializers.ModelSerializer):
             "reminder_count",
             "is_non_gst",
             "round_off",
+            "round_off_amount",
             "notes",
             "lines",
             "payments",
@@ -638,6 +640,11 @@ class SalesInvoiceSerializer(serializers.ModelSerializer):
             data["tax_rate"] = Decimal("0.00")
         return data
 
+    def get_round_off_amount(self, obj: SalesInvoice) -> str:
+        exact_total = (obj.taxable_amount or Decimal("0.00")) + (obj.tax_amount or Decimal("0.00"))
+        diff = (obj.total_amount or Decimal("0.00")) - exact_total
+        return f"{diff:.2f}"
+
     def validate_round_off(self, value):
         if value is not None and abs(value) >= ROUNDING_TOLERANCE:
             raise serializers.ValidationError(
@@ -645,25 +652,45 @@ class SalesInvoiceSerializer(serializers.ModelSerializer):
             )
         return value
 
-    def _validate_received_within_rounding(self, invoice: SalesInvoice, round_off: Decimal | None) -> None:
-        nearest_rupee = invoice.total_amount.quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+    def _apply_round_off_and_validate(
+        self,
+        invoice: SalesInvoice,
+        round_off: Decimal | None,
+        *,
+        prev_round_off: Decimal = Decimal("0.00"),
+    ) -> None:
+        exact_total = invoice.total_amount or Decimal("0.00")
+        nearest_rupee = exact_total.quantize(Decimal("1"), rounding=ROUND_HALF_UP)
         if round_off is not None:
-            max_collectible = max(Decimal("0.00"), invoice.total_amount + round_off)
+            adj = round_off
         elif (
-            invoice.total_amount != nearest_rupee
+            exact_total != nearest_rupee
             and invoice.received_amount == nearest_rupee
-            and abs(invoice.received_amount - invoice.total_amount) < ROUNDING_TOLERANCE
+            and abs(invoice.received_amount - exact_total) < ROUNDING_TOLERANCE
         ):
-            # Support Indian nearest-rupee billing totals from frontend calculator
-            max_collectible = nearest_rupee
+            # Auto-derive nearest-rupee round-off when frontend sends collected rounded total
+            adj = nearest_rupee - exact_total
         else:
-            max_collectible = invoice.total_amount
+            adj = prev_round_off
 
-        if invoice.received_amount > max_collectible:
+        if adj != Decimal("0.00") and abs(adj) >= ROUNDING_TOLERANCE:
+            raise serializers.ValidationError(
+                {"round_off": "Round-off adjustment must be strictly less than 1.00 rupee."}
+            )
+
+        invoice.total_amount = max(Decimal("0.00"), exact_total + adj)
+        received = invoice.received_amount or Decimal("0.00")
+        invoice.balance_amount = max(Decimal("0.00"), invoice.total_amount - received)
+        if received >= invoice.total_amount and invoice.total_amount > Decimal("0.00"):
+            invoice.status = "Paid"
+        elif received > Decimal("0.00"):
+            invoice.status = "Partial"
+
+        if received > invoice.total_amount:
             raise serializers.ValidationError(
                 {
                     "received_amount": (
-                        f"Received amount ({invoice.received_amount}) cannot exceed "
+                        f"Received amount ({received}) cannot exceed "
                         f"total invoice amount ({invoice.total_amount})."
                     )
                 }
@@ -691,7 +718,7 @@ class SalesInvoiceSerializer(serializers.ModelSerializer):
                 line.save()
 
             invoice.recalculate_totals()
-            self._validate_received_within_rounding(invoice, round_off)
+            self._apply_round_off_and_validate(invoice, round_off)
             invoice.save()
             return invoice
 
@@ -704,6 +731,14 @@ class SalesInvoiceSerializer(serializers.ModelSerializer):
         with transaction.atomic():
             locked_instance = SalesInvoice.objects.select_for_update().get(pk=instance.pk)
             is_non_gst = bool(locked_instance.is_non_gst)
+            prev_exact = (locked_instance.taxable_amount or Decimal("0.00")) + (
+                locked_instance.tax_amount or Decimal("0.00")
+            )
+            prev_round_off = (
+                (locked_instance.total_amount or Decimal("0.00")) - prev_exact
+                if lines_data is None
+                else Decimal("0.00")
+            )
 
             if lines_data is not None:
                 has_gl = JournalEntry.objects.filter(
@@ -712,14 +747,14 @@ class SalesInvoiceSerializer(serializers.ModelSerializer):
                 ).exists()
                 is_paid_or_posted = (
                     has_gl
-                    or locked_instance.status in ["Paid", "Partial"]
+                    or locked_instance.status in ["Paid", "Partial", "Cancelled"]
                     or (locked_instance.received_amount or Decimal("0.00")) > Decimal("0.00")
                 )
                 if is_paid_or_posted:
                     raise serializers.ValidationError(
                         {
                             "lines": (
-                                "Cannot modify line items on a posted or paid sales invoice. "
+                                "Cannot modify line items on a posted, paid, or cancelled sales invoice. "
                                 "Please issue a Credit Note or Sales Return instead."
                             )
                         }
@@ -742,7 +777,9 @@ class SalesInvoiceSerializer(serializers.ModelSerializer):
                     line.save()
 
             locked_instance.recalculate_totals()
-            self._validate_received_within_rounding(locked_instance, round_off)
+            self._apply_round_off_and_validate(
+                locked_instance, round_off, prev_round_off=prev_round_off
+            )
             locked_instance.save()
             return locked_instance
 

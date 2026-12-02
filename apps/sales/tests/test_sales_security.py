@@ -169,12 +169,14 @@ class TestSalesHardening:
             format="json",
         )
         assert res_round_auto.status_code == status.HTTP_201_CREATED
-        assert Decimal(res_round_auto.json()["total_amount"]) == Decimal("107.52")
+        assert Decimal(res_round_auto.json()["total_amount"]) == Decimal("108.00")
         assert Decimal(res_round_auto.json()["received_amount"]) == Decimal("108.00")
         assert Decimal(res_round_auto.json()["balance_amount"]) == Decimal("0.00")
         assert res_round_auto.json()["status"] == "Paid"
+        assert res_round_auto.json()["total_amount"] == "108.00"
+        assert res_round_auto.json()["round_off_amount"] == "0.48"
 
-        # GL posting reflects line totals (107.52 DR Debtors, 96.00 CR Sales, 11.52 CR GST), balanced
+        # GL posting reflects rounded total: 108.00 DR Debtors, 96.00 CR Sales, 11.52 CR GST, 0.48 CR Round Off
         je = JournalEntry.objects.get(
             source_document_type="SalesInvoice",
             source_document_id=res_round_auto.json()["id"],
@@ -182,17 +184,19 @@ class TestSalesHardening:
         je_lines = list(je.lines.select_related("account").all())
         total_debit = sum((line.debit_amount for line in je_lines), Decimal("0.00"))
         total_credit = sum((line.credit_amount for line in je_lines), Decimal("0.00"))
-        assert total_debit == total_credit == Decimal("107.52")
+        assert total_debit == total_credit == Decimal("108.00")
+        assert je.lines.get(account__code="5290").credit_amount == Decimal("0.48")
 
         # 4. Explicit round_off strictly < 1.00 passes; >= 1.00 (including exact 1.00) or > 1.00 fails 400
-        res_round_field = self.client.post(
+        # Also verify CustomerPayment of 108.00 zeroes Debtors (1130) & negative round-off debits Round Off (5290)
+        res_round_pending = self.client.post(
             "/api/v1/sales/invoices/",
             {
                 "customer": self.customer.id,
                 "branch": self.branch.id,
                 "invoice_date": "2026-10-12",
-                "status": "Paid",
-                "received_amount": 108,
+                "status": "Pending",
+                "received_amount": 0,
                 "round_off": "0.48",
                 "is_non_gst": False,
                 "lines": [
@@ -208,7 +212,58 @@ class TestSalesHardening:
             },
             format="json",
         )
-        assert res_round_field.status_code == status.HTTP_201_CREATED
+        assert res_round_pending.status_code == status.HTTP_201_CREATED
+        assert res_round_pending.json()["total_amount"] == "108.00"
+        inv_pending_id = res_round_pending.json()["id"]
+        res_pay_round = self.client.post(
+            "/api/v1/sales/payments/",
+            {
+                "customer": self.customer.id,
+                "invoice": inv_pending_id,
+                "payment_date": "2026-10-12",
+                "amount": "108.00",
+                "payment_mode": "UPI",
+                "status": "Cleared",
+            },
+            format="json",
+        )
+        assert res_pay_round.status_code == status.HTTP_201_CREATED
+        inv_je = JournalEntry.objects.get(source_document_type="SalesInvoice", source_document_id=inv_pending_id)
+        pay_je = JournalEntry.objects.get(source_document_type="CustomerPayment", source_document_id=res_pay_round.json()["id"])
+        inv_dr_debtors = inv_je.lines.get(account__code="1130").debit_amount
+        pay_cr_debtors = pay_je.lines.get(account__code="1130").credit_amount
+        assert inv_dr_debtors - pay_cr_debtors == Decimal("0.00")
+
+        res_neg_round = self.client.post(
+            "/api/v1/sales/invoices/",
+            {
+                "customer": self.customer.id,
+                "branch": self.branch.id,
+                "invoice_date": "2026-10-12",
+                "status": "Pending",
+                "received_amount": 0,
+                "round_off": "-0.52",
+                "is_non_gst": False,
+                "lines": [
+                    {
+                        "item": self.item_b.id,
+                        "description": "Negative round off",
+                        "quantity": 1,
+                        "unit_price": 96,
+                        "discount_percentage": 0,
+                        "tax_rate": 12,
+                    }
+                ],
+            },
+            format="json",
+        )
+        assert res_neg_round.status_code == status.HTTP_201_CREATED
+        assert res_neg_round.json()["total_amount"] == "107.00"
+        neg_je = JournalEntry.objects.get(source_document_type="SalesInvoice", source_document_id=res_neg_round.json()["id"])
+        assert neg_je.lines.get(account__code="5290").debit_amount == Decimal("0.52")
+        assert sum((line.debit_amount for line in neg_je.lines.all()), Decimal("0.00")) == sum(
+            (line.credit_amount for line in neg_je.lines.all()), Decimal("0.00")
+        )
 
         res_bad_round = self.client.post(
             "/api/v1/sales/invoices/",

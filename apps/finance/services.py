@@ -1013,8 +1013,33 @@ def post_sales_invoice_to_gl(invoice, user=None) -> JournalEntry | None:
                 credit_amount=tax_total,
                 description=f"Output GST on {invoice.code}",
             )
+            line_num += 1
 
-        # Balance rounding adjustment
+        # Dedicated Round Off GL line when invoice total is rounded from line totals (< 1.00 INR)
+        round_off = (invoice.total_amount or Decimal("0.00")) - (taxable + tax_total)
+        if round_off != Decimal("0.00"):
+            round_off_acct = get_or_create_gl_account("5290", "Round Off", "Expenses")
+            if round_off > Decimal("0.00"):
+                JournalEntryLine.objects.create(
+                    journal_entry=entry,
+                    line_number=line_num,
+                    account=round_off_acct,
+                    debit_amount=Decimal("0.00"),
+                    credit_amount=round_off,
+                    description=f"Round off adjustment on {invoice.code}",
+                )
+            else:
+                JournalEntryLine.objects.create(
+                    journal_entry=entry,
+                    line_number=line_num,
+                    account=round_off_acct,
+                    debit_amount=abs(round_off),
+                    credit_amount=Decimal("0.00"),
+                    description=f"Round off adjustment on {invoice.code}",
+                )
+            line_num += 1
+
+        # Small sub-paise multi-line tax rounding tolerance fallback
         diff = entry.total_debit - entry.total_credit
         if diff != Decimal("0.00") and abs(diff) <= Decimal("0.05"):
             sales_line = entry.lines.filter(account=sales_acct).first()
