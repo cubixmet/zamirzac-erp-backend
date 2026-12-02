@@ -8,11 +8,12 @@ Adheres strictly to AI_DEVELOPMENT_RULES.md.
 import io
 import csv
 import logging
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from datetime import date, timedelta
 from django.conf import settings
 from django.utils import timezone
 from django.core.mail import EmailMultiAlternatives
+from apps.common.utils import sanitize_csv_cell
 from apps.sales.models import SalesInvoice
 from apps.purchases.models import PurchaseBill
 from apps.core.models import AuditLog, SystemSetting
@@ -167,6 +168,10 @@ def compile_monthly_gst_data(year=None, month=None):
     }
 
 
+def _csv_decimal(val) -> Decimal:
+    return Decimal(str(val or 0)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
 def generate_gstr1_csv(sales_rows):
     output = io.StringIO()
     writer = csv.writer(output)
@@ -183,18 +188,19 @@ def generate_gstr1_csv(sales_rows):
         "Total Amount (INR)",
     ])
     for r in sales_rows:
-        writer.writerow([
+        row = [
             r["code"],
             r["party"],
             r["gstin"],
             r["date"],
-            f"{r['taxable']:.2f}",
-            f"{r['cgst']:.2f}",
-            f"{r['sgst']:.2f}",
-            f"{r['igst']:.2f}",
-            f"{r['total_tax']:.2f}",
-            f"{r['total_amount']:.2f}",
-        ])
+            _csv_decimal(r["taxable"]),
+            _csv_decimal(r["cgst"]),
+            _csv_decimal(r["sgst"]),
+            _csv_decimal(r["igst"]),
+            _csv_decimal(r["total_tax"]),
+            _csv_decimal(r["total_amount"]),
+        ]
+        writer.writerow([sanitize_csv_cell(col) for col in row])
     return output.getvalue()
 
 
@@ -206,33 +212,37 @@ def generate_gstr3b_csv(summary_data):
     out = summary_data["outward"]
     inp = summary_data["inward"]
 
-    writer.writerow([
-        "3.1(a)",
-        "Outward Taxable Supplies (Sales)",
-        f"{out['taxable']:.2f}",
-        f"{out['cgst']:.2f}",
-        f"{out['sgst']:.2f}",
-        f"{out['igst']:.2f}",
-        f"{out['tax']:.2f}",
-    ])
-    writer.writerow([
-        "4(A)(5)",
-        "All Other Input Tax Credit (ITC Available)",
-        f"{inp['taxable']:.2f}",
-        f"{inp['cgst']:.2f}",
-        f"{inp['sgst']:.2f}",
-        f"{inp['igst']:.2f}",
-        f"{inp['tax']:.2f}",
-    ])
-    writer.writerow([
-        "5.1",
-        "Net Tax Payable / (Excess Credit)",
-        "0.00",
-        "0.00",
-        "0.00",
-        "0.00",
-        f"{summary_data['net_tax_payable']:.2f}",
-    ])
+    rows = [
+        [
+            "3.1(a)",
+            "Outward Taxable Supplies (Sales)",
+            _csv_decimal(out["taxable"]),
+            _csv_decimal(out["cgst"]),
+            _csv_decimal(out["sgst"]),
+            _csv_decimal(out["igst"]),
+            _csv_decimal(out["tax"]),
+        ],
+        [
+            "4(A)(5)",
+            "All Other Input Tax Credit (ITC Available)",
+            _csv_decimal(inp["taxable"]),
+            _csv_decimal(inp["cgst"]),
+            _csv_decimal(inp["sgst"]),
+            _csv_decimal(inp["igst"]),
+            _csv_decimal(inp["tax"]),
+        ],
+        [
+            "5.1",
+            "Net Tax Payable / (Excess Credit)",
+            Decimal("0.00"),
+            Decimal("0.00"),
+            Decimal("0.00"),
+            Decimal("0.00"),
+            _csv_decimal(summary_data["net_tax_payable"]),
+        ],
+    ]
+    for row in rows:
+        writer.writerow([sanitize_csv_cell(col) for col in row])
     return output.getvalue()
 
 

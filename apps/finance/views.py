@@ -17,6 +17,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from apps.common.permissions import HasERPModulePermission
+from apps.common.utils import sanitize_csv_cell, sanitize_csv_filename
 from apps.core.models import AuditLog
 from apps.finance.crypto import mask_account_number
 from apps.finance.models import (
@@ -662,7 +663,7 @@ class PaymentBatchViewSet(viewsets.ModelViewSet):
             "Bill Reference",
         ])
         for item in export_items:
-            writer.writerow([
+            row = [
                 item.get("instruction_reference", ""),
                 item.get("beneficiary_name", ""),
                 item.get("account_number", ""),  # Unmasked for banking portal execution
@@ -670,7 +671,8 @@ class PaymentBatchViewSet(viewsets.ModelViewSet):
                 item.get("amount", ""),
                 item.get("payment_method", ""),
                 item.get("purchase_bill_code", ""),
-            ])
+            ]
+            writer.writerow([sanitize_csv_cell(cell) for cell in row])
 
         AuditLog.objects.create(
             user=user,
@@ -682,7 +684,7 @@ class PaymentBatchViewSet(viewsets.ModelViewSet):
         )
 
         response = HttpResponse(output.getvalue(), content_type="text/csv; charset=utf-8")
-        filename = f"bank_payment_batch_{batch_obj.batch_number}.csv"
+        filename = sanitize_csv_filename(f"bank_payment_batch_{batch_obj.batch_number}.csv")
         response["Content-Disposition"] = f'attachment; filename="{filename}"'
         response["Cache-Control"] = "no-store, private"
         response["Pragma"] = "no-cache"

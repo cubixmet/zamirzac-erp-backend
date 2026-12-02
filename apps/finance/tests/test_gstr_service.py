@@ -177,3 +177,28 @@ def test_dispatch_monthly_gstr_task_switch(gst_test_setup):
     res_force = dispatch_monthly_gstr_return_task(force=True)
     assert res_force.get("success") is True
     assert len(mail.outbox) >= 1
+
+
+def test_gstr1_csv_sanitizes_formulas_and_preserves_negative_numbers():
+    from apps.common.utils import sanitize_csv_filename
+
+    csv_text = generate_gstr1_csv([
+        {
+            "code": "CN-001",
+            "party": "=CMD|' /C calc'!A0",
+            "gstin": "@SUM(1,2)",
+            "date": "2026-10-12",
+            "taxable": Decimal("-500.00"),
+            "cgst": Decimal("-45.00"),
+            "sgst": Decimal("-45.00"),
+            "igst": Decimal("0.00"),
+            "total_tax": Decimal("-90.00"),
+            "total_amount": Decimal("-590.00"),
+        }
+    ])
+    assert "'=CMD|' /C calc'!A0" in csv_text
+    assert "'@SUM(1,2)" in csv_text
+    # Numeric negative values remain unprefixed
+    assert ",-500.00,-45.00,-45.00,0.00,-90.00,-590.00" in csv_text
+    assert "'-500.00" not in csv_text
+    assert sanitize_csv_filename('pb_../"bad\r\n.csv') == "bad_.csv"
