@@ -43,6 +43,7 @@ Running checklist of manual configuration, database, and server actions required
      - `1130` — `Sundry Debtors` (`Assets`)
      - `2120` — `GST Output Payable` (`Liabilities`)
      - `4100` / `4110` — `Sales — Kerala` / `Sales — Interstate` (`Income`), `1110` (`Cash in Hand`), `1120` (`Bank Accounts`)
+     - `5290` — `Round Off` (`Expenses`)
    - Action required: Compare your real Chart of Accounts against these exact `code` values before posting bills or invoices so duplicate accounts under different codes are not created automatically.
 
 7. **Frontend Follow-Ups Required (Purchases)**
@@ -58,12 +59,17 @@ Running checklist of manual configuration, database, and server actions required
    - On SQLite, `apps/parties/tests/test_party_code_concurrency.py` (`test_concurrent_customer_creation` / `test_concurrent_supplier_creation`) is flaky under multi-threaded write contention (`database table is locked`) because SQLite uses database-wide write locks and ignores `SELECT ... FOR UPDATE`.
    - Action required: Verify both concurrency tests pass reliably under PostgreSQL 16 in the CI run (`SELECT ... FOR UPDATE` row locking on `PartySequence` + unique constraints on `Customer.code` / `Supplier.code`).
 
-10. **Known Accounting Gap — Void / Reversing-Entry Endpoints**
-    - Only `JournalEntryViewSet` exposes `POST /api/v1/finance/journal-entries/{id}/reverse/`. There is no void or reversing-entry endpoint for `CustomerPayment`, supplier payments (`PaymentBatch` has `cancel`/`recall`, not a GL-reversing void), `SalesInvoice`, or `PurchaseBill`.
-    - Posted GL entries, GL-posted `CustomerPayment`s, `Posted`/`Paid` `PurchaseBill`s, and `Pending`/`Partial`/`Paid` `SalesInvoice`s cannot be deleted or edited directly.
+10. **Void / Reversing-Entry Endpoints**
+    - `JournalEntryViewSet` exposes `POST /api/v1/finance/journal-entries/{id}/reverse/`.
+    - Reversing `void` actions (never hard-deleting GL history) are also exposed on:
+      - `POST /api/v1/sales/payments/{id}/void/`
+      - `POST /api/v1/sales/invoices/{id}/void/`
+      - `POST /api/v1/purchases/bills/{id}/void-payment/`
+      - `POST /api/v1/purchases/bills/{id}/void/`
+    - Posted GL entries, GL-posted payments, `Posted`/`Paid` `PurchaseBill`s, and `Pending`/`Partial`/`Paid`/`Cancelled` `SalesInvoice`s cannot be deleted directly.
 
-11. **Supplier Payment Flow Gap (Reported Only — Pending Approval)**
-    - Neither the old `PATCH /api/v1/purchases/bills/{id}/` (`paid_amount`) flow nor `reconcile_payment_batch_responses` posts a GL `JournalEntry` (Debit Sundry Creditors `2110` / Credit Bank `1120` or Cash `1110`). Dedicated supplier payment recording/posting is not built yet.
+11. **Supplier Payment Flow (`record-payment`)**
+    - `POST /api/v1/purchases/bills/{id}/record-payment/` atomically settles a `Posted` bill, updates `paid_amount`/`balance_amount`/`payment_status`, and posts a balanced `JournalEntry` (Debit `2110` Sundry Creditors / Credit `1120` Bank, selected bank GL, or `1110` Cash).
 
 12. **Manufacturing `complete` Permission Change**
     - `ProductionOrderViewSet.complete` now requires `Manufacturing.Edit` (`action_permissions_map = {"complete": "Edit"}`) instead of defaulting to `Create`. Review any custom roles that hold `Manufacturing.Create` without `Manufacturing.Edit`.

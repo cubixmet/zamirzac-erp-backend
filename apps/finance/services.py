@@ -1246,6 +1246,80 @@ def post_purchase_bill_to_gl(bill, user=None) -> JournalEntry | None:
         return entry
 
 
+def post_supplier_bill_payment_to_gl(
+    bill,
+    amount: Decimal,
+    *,
+    payment_date=None,
+    payment_mode: str = "Bank Transfer",
+    reference_number: str = "",
+    bank_account=None,
+    notes: str = "",
+    user=None,
+) -> JournalEntry:
+    """
+    Posts a General Ledger JournalEntry when settling a Posted PurchaseBill:
+    Debit: Sundry Creditors (2110) [amount]
+    Credit: Cash in Hand (1110) / selected BankAccount GL / Bank Accounts (1120) [amount]
+    """
+    pay_amt = Decimal(str(amount)).quantize(Decimal("0.01"))
+    if pay_amt <= Decimal("0.00"):
+        raise ValueError("Supplier payment amount must be positive.")
+
+    with transaction.atomic():
+        t_date = payment_date or timezone.localdate()
+        branch = bill.branch
+        fy, period = get_or_create_financial_period(t_date, branch)
+
+        creditors_acct = get_or_create_gl_account("2110", "Sundry Creditors", "Liabilities")
+        if payment_mode == "Cash":
+            asset_acct = get_or_create_gl_account("1110", "Cash in Hand", "Assets")
+        elif bank_account is not None and getattr(bank_account, "gl_account", None) is not None:
+            asset_acct = bank_account.gl_account
+        else:
+            asset_acct = get_or_create_gl_account("1120", "Bank Accounts", "Assets")
+
+        entry_number = FinanceSequence.next_code("PAY")
+        ref_label = f" ref:{reference_number}" if reference_number else ""
+        entry = JournalEntry.objects.create(
+            entry_number=entry_number,
+            entry_type="Payment",
+            date=t_date,
+            fiscal_year=fy,
+            accounting_period=period,
+            status="Draft",
+            narration=(
+                f"Supplier payment ({payment_mode}{ref_label}) to {bill.supplier.name} "
+                f"against bill {bill.code}"
+            ),
+            source_document_type="PurchaseBillPayment",
+            source_document_id=bill.id,
+            idempotency_key=f"PURCHASE-PAY-{bill.id}-{entry_number}",
+            branch=branch,
+            created_by=user if getattr(user, "is_authenticated", False) else None,
+        )
+
+        JournalEntryLine.objects.create(
+            journal_entry=entry,
+            line_number=1,
+            account=creditors_acct,
+            debit_amount=pay_amt,
+            credit_amount=Decimal("0.00"),
+            description=f"Vendor payable settlement for bill {bill.code}{ref_label}",
+        )
+        JournalEntryLine.objects.create(
+            journal_entry=entry,
+            line_number=2,
+            account=asset_acct,
+            debit_amount=Decimal("0.00"),
+            credit_amount=pay_amt,
+            description=f"Paid via {payment_mode}{ref_label} ({notes})" if notes else f"Paid via {payment_mode}{ref_label}",
+        )
+
+        entry.post(user=user)
+        return entry
+
+
 def get_system_financial_reconciliation():
     """
     Executes a comprehensive, read-only system financial and sub-ledger reconciliation:

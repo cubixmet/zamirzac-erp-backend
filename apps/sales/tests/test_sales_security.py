@@ -580,3 +580,74 @@ class TestSalesHardening:
             "/api/v1/sales/attachments/?customer=abc&invoice=xyz",
         ):
             assert self.client.get(url).status_code == status.HTTP_200_OK
+
+    def test_customer_payment_void_and_sales_invoice_void(self):
+        inv_res = self.client.post(
+            "/api/v1/sales/invoices/",
+            {
+                "customer": self.customer.id,
+                "branch": self.branch.id,
+                "invoice_date": "2026-10-12",
+                "status": "Pending",
+                "received_amount": 0,
+                "is_non_gst": False,
+                "lines": [
+                    {"item": self.item_a.id, "quantity": 1, "unit_price": 1000, "tax_rate": 0}
+                ],
+            },
+            format="json",
+        )
+        assert inv_res.status_code == status.HTTP_201_CREATED
+        inv_id = inv_res.json()["id"]
+
+        pay_res = self.client.post(
+            "/api/v1/sales/payments/",
+            {
+                "customer": self.customer.id,
+                "invoice": inv_id,
+                "payment_date": "2026-10-12",
+                "amount": "1000.00",
+                "payment_mode": "NEFT",
+                "status": "Cleared",
+            },
+            format="json",
+        )
+        assert pay_res.status_code == status.HTTP_201_CREATED
+        pay_id = pay_res.json()["id"]
+
+        # Cannot void invoice while receipt is still Cleared
+        r_inv_void_early = self.client.post(f"/api/v1/sales/invoices/{inv_id}/void/", {}, format="json")
+        assert r_inv_void_early.status_code == status.HTTP_400_BAD_REQUEST
+
+        # Void customer payment -> reverses GL, reverts invoice to Pending with full balance
+        r_pay_void = self.client.post(
+            f"/api/v1/sales/payments/{pay_id}/void/",
+            {"reason": "NEFT reversed"},
+            format="json",
+        )
+        assert r_pay_void.status_code == status.HTTP_200_OK
+        pay_je = JournalEntry.objects.get(source_document_type="CustomerPayment", source_document_id=pay_id)
+        assert pay_je.is_reversed is True
+        inv = SalesInvoice.objects.get(pk=inv_id)
+        assert inv.received_amount == Decimal("0.00")
+        assert inv.balance_amount == Decimal("1000.00")
+        assert inv.status == "Pending"
+
+        # Double void on payment rejected
+        assert self.client.post(f"/api/v1/sales/payments/{pay_id}/void/").status_code == status.HTTP_400_BAD_REQUEST
+
+        # Now void the invoice -> reverses Sales GL & marks Cancelled
+        r_inv_void = self.client.post(
+            f"/api/v1/sales/invoices/{inv_id}/void/",
+            {"reason": "Cancelled order"},
+            format="json",
+        )
+        assert r_inv_void.status_code == status.HTTP_200_OK
+        inv_je = JournalEntry.objects.get(source_document_type="SalesInvoice", source_document_id=inv_id)
+        assert inv_je.is_reversed is True
+        inv.refresh_from_db()
+        assert inv.status == "Cancelled"
+        assert inv.balance_amount == Decimal("0.00")
+
+        # Double void on invoice rejected
+        assert self.client.post(f"/api/v1/sales/invoices/{inv_id}/void/").status_code == status.HTTP_400_BAD_REQUEST

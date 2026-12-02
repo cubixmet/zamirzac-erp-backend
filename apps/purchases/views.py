@@ -5,8 +5,12 @@ Requires Purchase module permissions.
 
 import logging
 import os
+from decimal import Decimal, InvalidOperation
 
+from django.db import transaction
 from django.db.models import Q
+from django.utils import timezone
+from django.utils.dateparse import parse_date
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
 from rest_framework.permissions import IsAuthenticated
@@ -14,6 +18,7 @@ from rest_framework.response import Response
 
 from apps.common.permissions import HasERPModulePermission
 from apps.common.utils import safe_int_param
+from apps.core.models import AuditLog
 from apps.purchases.models import PurchaseBill, PurchaseOrder, PurchaseReturn
 from apps.purchases.serializers import (
     PurchaseBillSerializer,
@@ -225,9 +230,350 @@ class PurchaseBillViewSet(viewsets.ModelViewSet):
 
     action_permissions_map = {
         "post_bill": "Edit",
+        "record_payment": "Edit",
+        "void_payment": "Edit",
+        "void": "Edit",
         "extract_bill": "Create",
         "send_remittance_email": "Create",
     }
+
+    @action(detail=True, methods=["post"], url_path="record-payment")
+    def record_payment(self, request, pk=None):
+        """
+        Atomically record a supplier payment against a Posted PurchaseBill and post its GL entry
+        (Debit Sundry Creditors 2110 / Credit Bank 1120 or Cash 1110).
+        """
+        bill = self.get_object()
+        raw_amount = request.data.get("amount")
+        try:
+            amount = Decimal(str(raw_amount))
+        except (InvalidOperation, TypeError, ValueError):
+            return Response(
+                {"error": {"message": "A valid positive payment amount is required."}},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if amount <= Decimal("0.00"):
+            return Response(
+                {"error": {"message": "Payment amount must be greater than zero."}},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        raw_date = request.data.get("payment_date")
+        payment_date = None
+        if raw_date:
+            payment_date = parse_date(str(raw_date).strip())
+            if not payment_date:
+                return Response(
+                    {"error": {"message": "Invalid payment_date format (expected YYYY-MM-DD)."}},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+        payment_mode = str(request.data.get("payment_mode") or "Bank Transfer").strip()
+        reference_number = str(request.data.get("reference_number") or "").strip()
+        notes = str(request.data.get("notes") or "").strip()
+
+        bank_account = None
+        bank_id = request.data.get("bank_account")
+        if bank_id not in (None, ""):
+            parsed_bank_id = safe_int_param(bank_id)
+            if parsed_bank_id is None:
+                return Response(
+                    {"error": {"message": "Invalid bank_account ID."}},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            from apps.finance.models import BankAccount
+            bank_account = BankAccount.objects.select_related("gl_account").filter(pk=parsed_bank_id).first()
+            if not bank_account:
+                return Response(
+                    {"error": {"message": "Selected bank account was not found."}},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+        from apps.finance.services import post_supplier_bill_payment_to_gl
+
+        with transaction.atomic():
+            locked_bill = (
+                PurchaseBill.objects.select_for_update()
+                .select_related("supplier", "branch")
+                .prefetch_related("lines")
+                .get(pk=bill.pk)
+            )
+            if locked_bill.stage != "Posted":
+                return Response(
+                    {"error": {"message": "Payments can only be recorded against Posted purchase bills."}},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            current_balance = locked_bill.balance_amount or Decimal("0.00")
+            if current_balance <= Decimal("0.00") or amount > current_balance:
+                return Response(
+                    {
+                        "error": {
+                            "message": f"Payment amount ({amount}) exceeds remaining bill balance ({current_balance})."
+                        }
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            locked_bill.paid_amount = (locked_bill.paid_amount or Decimal("0.00")) + amount
+            locked_bill.recalculate_totals()
+            locked_bill.save(update_fields=["paid_amount", "balance_amount", "payment_status", "updated_at"])
+
+            try:
+                gl_entry = post_supplier_bill_payment_to_gl(
+                    locked_bill,
+                    amount,
+                    payment_date=payment_date,
+                    payment_mode=payment_mode,
+                    reference_number=reference_number,
+                    bank_account=bank_account,
+                    notes=notes,
+                    user=request.user,
+                )
+            except Exception as exc:
+                transaction.set_rollback(True)
+                return Response(
+                    {"error": {"message": str(exc)}},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            actor = request.user if getattr(request.user, "is_authenticated", False) else None
+            AuditLog.objects.create(
+                user=actor,
+                user_name=getattr(actor, "name", "System") if actor else "System",
+                action="RecordSupplierPayment",
+                module="Purchase",
+                record=locked_bill.code,
+                description=(
+                    f"Recorded supplier payment of {amount:.2f} INR against {locked_bill.code} "
+                    f"via {payment_mode} (GL: {gl_entry.entry_number})."
+                ),
+            )
+
+        return Response(
+            {
+                "success": True,
+                "bill": self.get_serializer(locked_bill).data,
+                "gl_entry": gl_entry.entry_number,
+                "journal_entry_id": gl_entry.id,
+                "paid_now": f"{amount:.2f}",
+            },
+            status=status.HTTP_200_OK,
+        )
+
+    @action(detail=True, methods=["post"], url_path="void-payment")
+    def void_payment(self, request, pk=None):
+        """
+        Reverse a previously recorded supplier payment GL entry on a PurchaseBill and
+        restore the bill's paid_amount, balance_amount, and payment_status atomically.
+        """
+        from apps.finance.models import JournalEntry
+
+        bill = self.get_object()
+        entry_id = request.data.get("journal_entry_id")
+        entry_number = request.data.get("entry_number")
+        reason = str(request.data.get("reason") or "Supplier payment voided").strip()
+
+        with transaction.atomic():
+            locked_bill = (
+                PurchaseBill.objects.select_for_update()
+                .select_related("supplier", "branch")
+                .prefetch_related("lines")
+                .get(pk=bill.pk)
+            )
+            je_qs = JournalEntry.objects.filter(
+                source_document_type="PurchaseBillPayment",
+                source_document_id=locked_bill.id,
+                status="Posted",
+                is_reversed=False,
+            ).order_by("-id")
+            if entry_id not in (None, ""):
+                parsed_je = safe_int_param(entry_id)
+                if parsed_je is None:
+                    return Response(
+                        {"error": {"message": "Invalid journal_entry_id."}},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                je_qs = je_qs.filter(pk=parsed_je)
+            elif entry_number:
+                je_qs = je_qs.filter(entry_number=str(entry_number).strip())
+
+            payment_je = je_qs.first()
+            if not payment_je:
+                return Response(
+                    {"error": {"message": "No unreversed supplier payment journal entry found for this bill."}},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            try:
+                reversed_amount = payment_je.total_debit
+                rev_entry = payment_je.reverse(
+                    user=request.user,
+                    narration=f"Void supplier payment {payment_je.entry_number} on {locked_bill.code}: {reason}",
+                )
+            except Exception as exc:
+                transaction.set_rollback(True)
+                return Response(
+                    {"error": {"message": str(exc)}},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            locked_bill.paid_amount = max(
+                Decimal("0.00"),
+                (locked_bill.paid_amount or Decimal("0.00")) - reversed_amount,
+            )
+            locked_bill.recalculate_totals()
+            locked_bill.save(update_fields=["paid_amount", "balance_amount", "payment_status", "updated_at"])
+
+            actor = request.user if getattr(request.user, "is_authenticated", False) else None
+            AuditLog.objects.create(
+                user=actor,
+                user_name=getattr(actor, "name", "System") if actor else "System",
+                action="VoidSupplierPayment",
+                module="Purchase",
+                record=locked_bill.code,
+                description=(
+                    f"Voided supplier payment {payment_je.entry_number} ({reversed_amount:.2f} INR) "
+                    f"on bill {locked_bill.code} via reversal {rev_entry.entry_number}."
+                ),
+            )
+
+        return Response(
+            {
+                "success": True,
+                "bill": self.get_serializer(locked_bill).data,
+                "reversal_entry": rev_entry.entry_number,
+                "reversed_amount": f"{reversed_amount:.2f}",
+            },
+            status=status.HTTP_200_OK,
+        )
+
+    @action(detail=True, methods=["post"], url_path="void")
+    def void(self, request, pk=None):
+        """
+        Void a PurchaseBill with full GL and inventory reversal (never hard-deleting).
+        Requires any recorded supplier payments or returns to be cleared/voided first.
+        """
+        from apps.catalog.models import StockMovement, WarehouseStock
+        from apps.finance.models import JournalEntry
+
+        bill = self.get_object()
+        reason = str(request.data.get("reason") or "Bill voided").strip()
+
+        with transaction.atomic():
+            locked_bill = (
+                PurchaseBill.objects.select_for_update()
+                .select_related("supplier", "branch")
+                .prefetch_related("lines__item")
+                .get(pk=bill.pk)
+            )
+            if locked_bill.stage == "Cancelled":
+                return Response(
+                    {"error": {"message": f"Purchase bill '{locked_bill.code}' is already voided/cancelled."}},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if (locked_bill.paid_amount or Decimal("0.00")) > Decimal("0.00"):
+                return Response(
+                    {
+                        "error": {
+                            "message": "Void recorded supplier payments on this bill before voiding the bill itself."
+                        }
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if locked_bill.returns.exists():
+                return Response(
+                    {"error": {"message": "Cannot void a purchase bill that has purchase returns."}},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            rev_entry = None
+            if locked_bill.stage == "Posted":
+                bill_je = JournalEntry.objects.filter(
+                    Q(source_document_type="PurchaseBill", source_document_id=locked_bill.id)
+                    | Q(idempotency_key=f"PURCHASE-BILL-{locked_bill.id}")
+                ).first()
+                if bill_je and bill_je.status == "Posted" and not bill_je.is_reversed:
+                    try:
+                        rev_entry = bill_je.reverse(
+                            user=request.user,
+                            narration=f"Void purchase bill {locked_bill.code}: {reason}",
+                        )
+                    except Exception as exc:
+                        transaction.set_rollback(True)
+                        return Response(
+                            {"error": {"message": str(exc)}},
+                            status=status.HTTP_400_BAD_REQUEST,
+                        )
+
+                in_movements = list(
+                    StockMovement.objects.filter(
+                        reference_document=locked_bill.code,
+                        movement_type="Purchase Receipt",
+                        direction="IN",
+                    )
+                )
+                for mv in in_movements:
+                    wh_stock = (
+                        WarehouseStock.objects.select_for_update()
+                        .filter(item=mv.item, branch=mv.branch)
+                        .first()
+                    )
+                    available = wh_stock.quantity if wh_stock else Decimal("0.0000")
+                    if available < mv.quantity:
+                        transaction.set_rollback(True)
+                        return Response(
+                            {
+                                "error": {
+                                    "message": (
+                                        f"Cannot void purchase bill {locked_bill.code}: "
+                                        f"insufficient stock for '{mv.item.name}' (need {mv.quantity}, available {available})."
+                                    )
+                                }
+                            },
+                            status=status.HTTP_400_BAD_REQUEST,
+                        )
+                    wh_stock.quantity -= mv.quantity
+                    wh_stock.last_movement_at = timezone.now()
+                    wh_stock.save(update_fields=["quantity", "last_movement_at", "updated_at"])
+                    StockMovement.objects.create(
+                        item=mv.item,
+                        branch=mv.branch,
+                        movement_type="Adjustment",
+                        direction="OUT",
+                        quantity=mv.quantity,
+                        unit_cost=mv.unit_cost,
+                        reference_document=f"{locked_bill.code}-VOID",
+                        notes=f"Stock reversal for voided Purchase Bill {locked_bill.code}: {reason}",
+                        created_by=request.user if getattr(request.user, "is_authenticated", False) else None,
+                    )
+
+            locked_bill.stage = "Cancelled"
+            locked_bill.balance_amount = Decimal("0.00")
+            prefix_note = f"[VOID] {reason}"
+            locked_bill.notes = f"{prefix_note}\n{locked_bill.notes}".strip() if locked_bill.notes else prefix_note
+            locked_bill.save(update_fields=["stage", "balance_amount", "notes", "updated_at"])
+
+            actor = request.user if getattr(request.user, "is_authenticated", False) else None
+            AuditLog.objects.create(
+                user=actor,
+                user_name=getattr(actor, "name", "System") if actor else "System",
+                action="VoidPurchaseBill",
+                module="Purchase",
+                record=locked_bill.code,
+                description=(
+                    f"Voided purchase bill {locked_bill.code} ({reason})"
+                    + (f" with GL reversal {rev_entry.entry_number}" if rev_entry else "")
+                ),
+            )
+
+        return Response(
+            {
+                "success": True,
+                "bill": self.get_serializer(locked_bill).data,
+                "reversal_entry": rev_entry.entry_number if rev_entry else None,
+            },
+            status=status.HTTP_200_OK,
+        )
 
     @action(detail=False, methods=["post"], url_path="extract-bill")
     def extract_bill(self, request):
@@ -318,11 +664,15 @@ class PurchaseBillViewSet(viewsets.ModelViewSet):
 
     def destroy(self, request, *args, **kwargs):
         instance = self.get_object()
-        if instance.stage == "Posted" or instance.payment_status in ["Paid", "Partial", "Partially Paid"] or getattr(instance, "gl_entry_id", None) is not None:
+        if (
+            instance.stage in ("Posted", "Cancelled")
+            or instance.payment_status in ["Paid", "Partial", "Partially Paid"]
+            or getattr(instance, "gl_entry_id", None) is not None
+        ):
             return Response(
                 {
                     "error": {
-                        "message": "Posted or paid purchase bills are immutable financial records and cannot be deleted. Use a purchase return or debit note instead."
+                        "message": "Posted, voided, or paid purchase bills are immutable financial records and cannot be deleted. Use void or a purchase return instead."
                     }
                 },
                 status=status.HTTP_400_BAD_REQUEST,

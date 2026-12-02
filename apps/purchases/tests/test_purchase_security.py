@@ -310,3 +310,91 @@ class TestPurchasesHardening:
         )
         assert r4.status_code == status.HTTP_201_CREATED
         assert r4.json()["branch"] == self.branch.id
+
+    def test_supplier_record_payment_void_payment_and_bill_void(self):
+        from apps.catalog.models import StockMovement, WarehouseStock
+        from apps.finance.models import JournalEntry
+
+        draft_res = self.client.post(
+            "/api/v1/purchases/bills/",
+            {
+                "supplier": self.supplier.id,
+                "branch": self.branch.id,
+                "bill_date": "2026-10-15",
+                "stage": "Draft",
+                "lines": [{"item": self.item.id, "quantity": "5.0000", "unit_price": "100.00", "tax_rate": "18.00"}],
+            },
+            format="json",
+        )
+        assert draft_res.status_code == status.HTTP_201_CREATED
+        bill_id = draft_res.json()["id"]
+
+        # Record payment blocked on Draft bill
+        r_draft_pay = self.client.post(
+            f"/api/v1/purchases/bills/{bill_id}/record-payment/",
+            {"amount": "100.00", "payment_mode": "NEFT"},
+            format="json",
+        )
+        assert r_draft_pay.status_code == status.HTTP_400_BAD_REQUEST
+
+        # Post the bill (590.00 total = 500 + 90 GST)
+        r_post = self.client.post(f"/api/v1/purchases/bills/{bill_id}/post-bill/")
+        assert r_post.status_code == status.HTTP_200_OK
+        assert WarehouseStock.objects.get(item=self.item, branch=self.branch).quantity == Decimal("5.0000")
+
+        # Invalid amounts rejected
+        for bad_amt in ["0", "-50.00", "600.00"]:
+            r_bad = self.client.post(
+                f"/api/v1/purchases/bills/{bill_id}/record-payment/",
+                {"amount": bad_amt},
+                format="json",
+            )
+            assert r_bad.status_code == status.HTTP_400_BAD_REQUEST
+
+        # Partial payment of 200.00 succeeds and posts balanced PAY GL entry (Dr 2110 / Cr 1120)
+        r_pay1 = self.client.post(
+            f"/api/v1/purchases/bills/{bill_id}/record-payment/",
+            {"amount": "200.00", "payment_mode": "NEFT", "reference_number": "UTR-200"},
+            format="json",
+        )
+        assert r_pay1.status_code == status.HTTP_200_OK
+        d_pay1 = r_pay1.json()
+        assert Decimal(d_pay1["bill"]["paid_amount"]) == Decimal("200.00")
+        assert Decimal(d_pay1["bill"]["balance_amount"]) == Decimal("390.00")
+        assert d_pay1["bill"]["payment_status"] == "Partial"
+        pay_je = JournalEntry.objects.get(pk=d_pay1["journal_entry_id"])
+        assert pay_je.lines.get(account__code="2110").debit_amount == Decimal("200.00")
+        assert pay_je.lines.get(account__code="1120").credit_amount == Decimal("200.00")
+
+        # Cannot void bill while paid_amount > 0
+        r_void_paid = self.client.post(f"/api/v1/purchases/bills/{bill_id}/void/", {}, format="json")
+        assert r_void_paid.status_code == status.HTTP_400_BAD_REQUEST
+
+        # Void payment reverses GL entry & restores balance
+        r_void_pay = self.client.post(
+            f"/api/v1/purchases/bills/{bill_id}/void-payment/",
+            {"reason": "Cheque bounce"},
+            format="json",
+        )
+        assert r_void_pay.status_code == status.HTTP_200_OK
+        pay_je.refresh_from_db()
+        assert pay_je.is_reversed is True
+        assert Decimal(r_void_pay.json()["bill"]["paid_amount"]) == Decimal("0.00")
+        assert Decimal(r_void_pay.json()["bill"]["balance_amount"]) == Decimal("590.00")
+        assert r_void_pay.json()["bill"]["payment_status"] == "Pending"
+
+        # Now void the Posted bill itself -> reverses bill GL and reverses warehouse stock
+        r_void_bill = self.client.post(
+            f"/api/v1/purchases/bills/{bill_id}/void/",
+            {"reason": "Duplicate entry"},
+            format="json",
+        )
+        assert r_void_bill.status_code == status.HTTP_200_OK
+        assert r_void_bill.json()["bill"]["stage"] == "Cancelled"
+        assert WarehouseStock.objects.get(item=self.item, branch=self.branch).quantity == Decimal("0.0000")
+        bill_je = JournalEntry.objects.get(source_document_type="PurchaseBill", source_document_id=bill_id)
+        assert bill_je.is_reversed is True
+        assert StockMovement.objects.filter(reference_document__endswith="-VOID", direction="OUT").exists()
+
+        # Double void rejected cleanly
+        assert self.client.post(f"/api/v1/purchases/bills/{bill_id}/void/").status_code == status.HTTP_400_BAD_REQUEST

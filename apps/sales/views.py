@@ -15,6 +15,7 @@ from rest_framework.response import Response
 
 from apps.common.permissions import HasERPModulePermission
 from apps.common.utils import safe_int_param
+from apps.core.models import AuditLog
 from apps.finance.models import JournalEntry
 from apps.finance.services import (
     post_customer_payment_to_gl,
@@ -364,16 +365,99 @@ class SalesInvoiceViewSet(viewsets.ModelViewSet):
         has_gl = JournalEntry.objects.filter(
             source_document_type="SalesInvoice", source_document_id=instance.id
         ).exists()
-        if instance.status in ["Paid", "Partial", "Pending"] or has_gl:
+        if instance.status in ["Paid", "Partial", "Pending", "Cancelled"] or has_gl:
             return Response(
                 {
                     "error": {
-                        "message": "Posted or confirmed sales invoices are immutable financial records and cannot be deleted. Use a credit note or sales return instead."
+                        "message": "Posted, voided, or confirmed sales invoices are immutable financial records and cannot be deleted. Use void, a credit note, or sales return instead."
                     }
                 },
                 status=status.HTTP_400_BAD_REQUEST,
             )
         return super().destroy(request, *args, **kwargs)
+
+    action_permissions_map = {
+        "post_to_gl": "Edit",
+        "void": "Edit",
+        "send_email": "Create",
+        "send_reminder": "Create",
+        "send_batch_reminders": "Create",
+    }
+
+    @action(detail=True, methods=["post"], url_path="void")
+    def void(self, request, pk=None):
+        """
+        Void a SalesInvoice by generating a reversing GL JournalEntry and marking status Cancelled.
+        Requires any cleared receipts or sales returns to be voided/handled first.
+        """
+        invoice = self.get_object()
+        reason = str(request.data.get("reason") or "Invoice voided").strip()
+
+        with transaction.atomic():
+            locked_inv = SalesInvoice.objects.select_for_update().get(pk=invoice.pk)
+            if locked_inv.status == "Cancelled":
+                return Response(
+                    {"error": {"message": f"Sales invoice '{locked_inv.code}' is already voided."}},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if (locked_inv.received_amount or Decimal("0.00")) > Decimal("0.00") or locked_inv.payments.filter(
+                status="Cleared"
+            ).exists():
+                return Response(
+                    {"error": {"message": "Void collected customer receipts on this invoice before voiding the invoice."}},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if locked_inv.returns.exists():
+                return Response(
+                    {"error": {"message": "Cannot void a sales invoice that has sales returns."}},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            inv_je = JournalEntry.objects.filter(
+                Q(source_document_type="SalesInvoice", source_document_id=locked_inv.id)
+                | Q(idempotency_key=f"SALES-INV-{locked_inv.id}")
+            ).first()
+            rev_entry = None
+            if inv_je and inv_je.status == "Posted" and not inv_je.is_reversed:
+                try:
+                    rev_entry = inv_je.reverse(
+                        user=request.user,
+                        narration=f"Void sales invoice {locked_inv.code}: {reason}",
+                    )
+                except Exception as exc:
+                    transaction.set_rollback(True)
+                    return Response(
+                        {"error": {"message": str(exc)}},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+
+            locked_inv.status = "Cancelled"
+            locked_inv.balance_amount = Decimal("0.00")
+            prefix_note = f"[VOID] {reason}"
+            locked_inv.notes = f"{prefix_note}\n{locked_inv.notes}".strip() if locked_inv.notes else prefix_note
+            locked_inv.save(update_fields=["status", "balance_amount", "notes", "updated_at"])
+
+            actor = request.user if getattr(request.user, "is_authenticated", False) else None
+            AuditLog.objects.create(
+                user=actor,
+                user_name=getattr(actor, "name", "System") if actor else "System",
+                action="VoidSalesInvoice",
+                module="Sales",
+                record=locked_inv.code,
+                description=(
+                    f"Voided sales invoice {locked_inv.code} ({reason})"
+                    + (f" with GL reversal {rev_entry.entry_number}" if rev_entry else "")
+                ),
+            )
+
+        return Response(
+            {
+                "success": True,
+                "invoice": self.get_serializer(locked_inv).data,
+                "reversal_entry": rev_entry.entry_number if rev_entry else None,
+            },
+            status=status.HTTP_200_OK,
+        )
 
     @action(detail=True, methods=["post"], url_path="post-to-gl")
     def post_to_gl(self, request, pk=None):
@@ -516,6 +600,87 @@ class CustomerPaymentViewSet(viewsets.ModelViewSet):
     serializer_class = CustomerPaymentSerializer
     permission_classes = [IsAuthenticated, HasERPModulePermission]
     erp_module = "Sales"
+    action_permissions_map = {"void": "Edit"}
+
+    @action(detail=True, methods=["post"], url_path="void")
+    def void(self, request, pk=None):
+        """
+        Void a CustomerPayment by reversing its GL entry (if posted) and resyncing the
+        linked SalesInvoice's received_amount, balance_amount, and status atomically.
+        """
+        target = self.get_object()
+        reason = str(request.data.get("reason") or "Receipt voided").strip()
+
+        with transaction.atomic():
+            locked_payment = CustomerPayment.objects.select_for_update().get(pk=target.pk)
+            pay_je = JournalEntry.objects.filter(
+                Q(source_document_type="CustomerPayment", source_document_id=locked_payment.id)
+                | Q(idempotency_key=f"CUST-PAY-{locked_payment.id}")
+            ).first()
+            already_voided = (
+                (pay_je and pay_je.is_reversed)
+                or (
+                    locked_payment.status == "Bounced"
+                    and "[VOID]" in (locked_payment.notes or "")
+                )
+            )
+            if already_voided:
+                return Response(
+                    {"error": {"message": f"Customer payment '{locked_payment.code}' has already been voided."}},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            rev_entry = None
+            if pay_je and pay_je.status == "Posted" and not pay_je.is_reversed:
+                try:
+                    rev_entry = pay_je.reverse(
+                        user=request.user,
+                        narration=f"Void customer payment {locked_payment.code}: {reason}",
+                    )
+                except Exception as exc:
+                    transaction.set_rollback(True)
+                    return Response(
+                        {"error": {"message": str(exc)}},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+
+            if locked_payment.invoice_id and locked_payment.status == "Cleared":
+                locked_inv = SalesInvoice.objects.select_for_update().get(pk=locked_payment.invoice_id)
+                new_received = max(
+                    Decimal("0.00"),
+                    (locked_inv.received_amount or Decimal("0.00"))
+                    - (locked_payment.amount or Decimal("0.00")),
+                )
+                CustomerPaymentSerializer.sync_invoice_receipt_totals(locked_inv, new_received)
+
+            locked_payment.status = "Bounced"
+            prefix_note = f"[VOID] {reason}"
+            locked_payment.notes = (
+                f"{prefix_note}\n{locked_payment.notes}".strip() if locked_payment.notes else prefix_note
+            )
+            locked_payment.save(update_fields=["status", "notes", "updated_at"])
+
+            actor = request.user if getattr(request.user, "is_authenticated", False) else None
+            AuditLog.objects.create(
+                user=actor,
+                user_name=getattr(actor, "name", "System") if actor else "System",
+                action="VoidCustomerPayment",
+                module="Sales",
+                record=locked_payment.code,
+                description=(
+                    f"Voided customer payment {locked_payment.code} ({locked_payment.amount:.2f} INR: {reason})"
+                    + (f" with GL reversal {rev_entry.entry_number}" if rev_entry else "")
+                ),
+            )
+
+        return Response(
+            {
+                "success": True,
+                "payment": self.get_serializer(locked_payment).data,
+                "reversal_entry": rev_entry.entry_number if rev_entry else None,
+            },
+            status=status.HTTP_200_OK,
+        )
 
     def get_object(self):
         queryset = self.filter_queryset(self.get_queryset())

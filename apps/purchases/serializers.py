@@ -401,6 +401,15 @@ class PurchaseBillSerializer(serializers.ModelSerializer):
             prev_stage = locked_instance.stage
             requested_stage = validated_data.get("stage", prev_stage)
 
+            if prev_stage == "Cancelled":
+                raise serializers.ValidationError(
+                    {
+                        "detail": (
+                            "Cancelled/voided purchase bills are immutable and cannot be modified."
+                        )
+                    }
+                )
+
             if prev_stage == "Posted":
                 if lines_data is not None:
                     raise serializers.ValidationError(

@@ -45,6 +45,12 @@ def post_purchase_bill(
             .get(id=bill_id)
         )
 
+        # Block posting voided/cancelled bills
+        if locked_bill.stage == "Cancelled":
+            raise ValidationError(
+                f"Cannot post cancelled purchase bill {locked_bill.code}."
+            )
+
         # Idempotency check: if already posted, return existing record and GL entry
         if locked_bill.stage == "Posted":
             gl_entry = JournalEntry.objects.filter(
