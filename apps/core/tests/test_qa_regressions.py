@@ -13,7 +13,7 @@ from rest_framework.test import APIClient
 from apps.catalog.models import Category, Item, UnitOfMeasure, WarehouseStock
 from apps.catalog.services import record_stock_movement
 from apps.core.models import AuditLog, Branch, Notification, Role, User
-from apps.finance.gstr_service import generate_gstr1_csv
+from apps.finance.gstr_service import generate_gstr1_csv, generate_gstr3b_csv
 from apps.finance.models import Account, BankAccount, JournalEntry, PaymentBatch
 from apps.finance.services import allocate_bills_to_batch, approve_payment_batch, submit_batch_for_approval
 from apps.hr.models import AttendanceRecord, Department, Designation, Employee, TravelClaim
@@ -351,25 +351,47 @@ class TestQARegressions:
         assert r_pay2.status_code == status.HTTP_200_OK
 
     def test_csv_formula_injection_sanitized(self):
-        # 1. GSTR-1 CSV sanitization
+        # 1. GSTR-1 CSV sanitization (credit note negative taxable + formula text)
         csv_text = generate_gstr1_csv([
             {
-                "code": "INV-1",
-                "party": "=CMD|' /C calc'!A0",
+                "code": "CN-1",
+                "party": '=HYPERLINK("x")',
                 "gstin": "32AABCU9603R1ZM",
                 "date": "2026-10-12",
-                "taxable": Decimal("100.00"),
-                "cgst": Decimal("9.00"),
-                "sgst": Decimal("9.00"),
+                "taxable": Decimal("-100.00"),
+                "cgst": Decimal("-9.00"),
+                "sgst": Decimal("-9.00"),
                 "igst": Decimal("0.00"),
-                "total_tax": Decimal("18.00"),
-                "total_amount": Decimal("118.00"),
+                "total_tax": Decimal("-18.00"),
+                "total_amount": Decimal("-118.00"),
             }
         ])
-        assert "'=CMD" in csv_text
-        assert "\nINV-1,=CMD" not in csv_text
+        assert "'=HYPERLINK" in csv_text
+        assert ",-100.00,-9.00,-9.00,0.00,-18.00,-118.00" in csv_text
+        assert "'-100.00" not in csv_text
 
-        # 2. PaymentBatch bank export CSV sanitization
+        # 1b. GSTR-3B CSV keeps negative numeric values unprefixed
+        gstr3b_csv = generate_gstr3b_csv({
+            "outward": {
+                "taxable": Decimal("-100.00"),
+                "cgst": Decimal("-9.00"),
+                "sgst": Decimal("-9.00"),
+                "igst": Decimal("0.00"),
+                "tax": Decimal("-18.00"),
+            },
+            "inward": {
+                "taxable": Decimal("0.00"),
+                "cgst": Decimal("0.00"),
+                "sgst": Decimal("0.00"),
+                "igst": Decimal("0.00"),
+                "tax": Decimal("0.00"),
+            },
+            "net_tax_payable": Decimal("0.00"),
+        })
+        assert ",-100.00,-9.00,-9.00,0.00,-18.00" in gstr3b_csv
+        assert "'-100.00" not in gstr3b_csv
+
+        # 2. PaymentBatch bank export CSV sanitization + numeric amount preservation
         self.client.force_authenticate(user=self.admin_user)
         gl_bank = Account.objects.create(code="1010-QA", name="QA Bank GL", account_type="Assets")
         bank = BankAccount.objects.create(
@@ -404,6 +426,29 @@ class TestQARegressions:
         assert resp.status_code == status.HTTP_200_OK
         body = resp.content.decode("utf-8")
         assert "'=HYPERLINK" in body
+
+        # Direct real writer check for negative amount string passed via export payload
+        from apps.finance.views import PaymentBatchViewSet
+
+        csv_resp = PaymentBatchViewSet()._build_bank_csv_response(
+            batch,
+            [
+                {
+                    "instruction_reference": "REF-NEG-1",
+                    "beneficiary_name": '=HYPERLINK("x")',
+                    "account_number": "9988776655",
+                    "ifsc_code": "HDFC0000123",
+                    "amount": "-250.00",
+                    "payment_method": "NEFT",
+                    "purchase_bill_code": "BILL-CSV-1",
+                }
+            ],
+            self.admin_user,
+        )
+        neg_body = csv_resp.content.decode("utf-8")
+        assert "'=HYPERLINK" in neg_body
+        assert ",-250.00,NEFT," in neg_body
+        assert "'-250.00" not in neg_body
 
     def test_auth_login_throttled_returns_400_and_401_and_cache_fallback_works(self):
         from config.settings.base import build_cache_config

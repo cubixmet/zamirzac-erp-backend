@@ -8,6 +8,7 @@ Requires Accounting module permissions via HasERPModulePermission.
 
 import csv
 import io
+from decimal import Decimal, InvalidOperation
 from django.db.models import Exists, OuterRef, Q
 from django.http import HttpResponse
 from rest_framework import serializers, status, viewsets
@@ -697,12 +698,19 @@ class PaymentBatchViewSet(viewsets.ModelViewSet):
             "Bill Reference",
         ])
         for item in export_items:
+            raw_amount = item.get("amount", "")
+            amount_cell = ""
+            if raw_amount not in (None, ""):
+                try:
+                    amount_cell = Decimal(str(raw_amount))
+                except (InvalidOperation, ValueError):
+                    amount_cell = str(raw_amount)
             row = [
                 item.get("instruction_reference", ""),
                 item.get("beneficiary_name", ""),
                 item.get("account_number", ""),  # Unmasked for banking portal execution
                 item.get("ifsc_code", ""),
-                item.get("amount", ""),
+                amount_cell,
                 item.get("payment_method", ""),
                 item.get("purchase_bill_code", ""),
             ]
