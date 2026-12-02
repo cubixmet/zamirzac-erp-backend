@@ -106,6 +106,18 @@ class TestCoreFollowUps:
         own_notif.refresh_from_db()
         assert own_notif.is_read is False
 
+    def test_notification_serializer_exposes_is_broadcast_flag(self):
+        own_notif = Notification.objects.create(user=self.user_a, title="Personal", body="Only A")
+        global_notif = Notification.objects.create(user=None, title="System", body="Everyone")
+
+        self.client.force_authenticate(user=self.user_a)
+        res = self.client.get("/api/v1/notifications/")
+        assert res.status_code == status.HTTP_200_OK
+        items = res.data["results"] if isinstance(res.data, dict) else res.data
+        by_id = {item["id"]: item for item in items}
+        assert by_id[own_notif.id]["is_broadcast"] is False
+        assert by_id[global_notif.id]["is_broadcast"] is True
+
     def test_audit_log_requires_settings_only_not_reports(self):
         AuditLog.objects.create(user=self.user_a, user_name="User A", action="Login", module="Auth")
 

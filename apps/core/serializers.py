@@ -356,6 +356,7 @@ class NotificationSerializer(serializers.ModelSerializer):
     cat = serializers.CharField(source="category")
     read = serializers.BooleanField(source="is_read")
     when = serializers.SerializerMethodField()
+    is_broadcast = serializers.SerializerMethodField()
 
     class Meta:
         model = Notification
@@ -368,10 +369,14 @@ class NotificationSerializer(serializers.ModelSerializer):
             "link",
             "read",
             "is_read",
+            "is_broadcast",
             "when",
             "created_at",
         ]
-        read_only_fields = ["id", "created_at", "when"]
+        read_only_fields = ["id", "created_at", "when", "is_broadcast"]
+
+    def get_is_broadcast(self, obj):
+        return obj.user_id is None
 
     def get_when(self, obj):
         from django.utils import timezone
