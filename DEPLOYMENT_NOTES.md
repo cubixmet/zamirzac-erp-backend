@@ -32,4 +32,5 @@ Running checklist of manual configuration, database, and server actions required
 
 5. **PostgreSQL Advisory Lock Behavior (`generate_monthly`)**
    - `PayrollRunViewSet.generate_monthly` uses `pg_advisory_xact_lock` inside `transaction.atomic()` when running on PostgreSQL (no-op on SQLite) so concurrent requests for an uncreated month wait cleanly instead of racing on `PayrollRun.objects.create`.
-   - Note: Automated tests on SQLite cannot exercise multi-connection PostgreSQL advisory-lock contention; verify under PostgreSQL if load-testing concurrent payroll generation.
+   - The lock key is derived from the normalized `(year, month)` (`PR-{year}-{month:02d}`) as a signed 64-bit integer (`bigint`), so `"Oct 2026"` and `"October 2026"` acquire the identical lock key.
+   - Note: Neither Docker nor local PostgreSQL was available on the test workstation, so payroll tests have been run on SQLite only. Run `pytest apps/hr/tests/test_hr.py apps/hr/tests/test_hr_security.py` against a real PostgreSQL instance in staging/CI before release.

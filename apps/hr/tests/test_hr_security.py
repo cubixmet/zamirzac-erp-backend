@@ -342,10 +342,13 @@ class TestHRSecurityHardening(APITestCase):
 
         self.client.force_authenticate(user=self.hr_officer)
         with patch("apps.hr.views._acquire_payroll_month_lock") as mock_lock:
-            res = self.client.post("/api/v1/hr/payroll-runs/generate_monthly/", {"month": "Nov 2026"}, format="json")
+            res_short = self.client.post("/api/v1/hr/payroll-runs/generate_monthly/", {"month": "Nov 2026"}, format="json")
+            res_long = self.client.post("/api/v1/hr/payroll-runs/generate_monthly/", {"month": "November 2026"}, format="json")
 
-        assert res.status_code == status.HTTP_200_OK
-        mock_lock.assert_called_once_with("PR-2026-11")
+        assert res_short.status_code == status.HTTP_200_OK
+        assert res_long.status_code == status.HTTP_200_OK
+        assert mock_lock.call_args_list[0].args == ("PR-2026-11",)
+        assert mock_lock.call_args_list[1].args == ("PR-2026-11",)
 
         fake_cursor = MagicMock()
         fake_cm = MagicMock()
@@ -360,4 +363,6 @@ class TestHRSecurityHardening(APITestCase):
         fake_cursor.execute.assert_called_once()
         sql_arg, params_arg = fake_cursor.execute.call_args[0]
         assert "pg_advisory_xact_lock" in sql_arg
-        assert isinstance(params_arg[0], int)
+        lock_key = params_arg[0]
+        assert isinstance(lock_key, int)
+        assert -(2**63) <= lock_key < 2**63
