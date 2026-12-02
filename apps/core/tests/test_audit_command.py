@@ -11,8 +11,9 @@ from apps.catalog.models import Category, Item, StockMovement, UnitOfMeasure
 from apps.core.models import Branch, CompanyDocument, User
 from apps.finance.models import AccountingPeriod, FiscalYear, JournalEntry
 from apps.hr.models import Department, Designation, Employee, PayrollRun, PayrollSlip
-from apps.parties.models import Supplier
+from apps.parties.models import Customer, Supplier
 from apps.purchases.models import PurchaseBill
+from apps.sales.models import CustomerPayment, Quotation, SalesInvoice
 
 
 @pytest.mark.django_db
@@ -108,6 +109,55 @@ def test_audit_data_integrity_reports_anomalies_without_mutating_db():
     PayrollSlip.objects.create(code="PS-DUP-1", payroll_run=run_oct_short, employee=emp_linked, month="Oct 2026")
     PayrollSlip.objects.create(code="PS-DUP-2", payroll_run=run_oct_short, employee=emp_linked, month="Oct 2026")
 
+    # Sales & Purchase payment consistency fixtures
+    cust = Customer.objects.create(code="CUST-AUD", name="Audit Customer")
+    qt_dup = Quotation.objects.create(
+        code="QT-AUD-DUP", customer=cust, branch=branch_ok, quotation_date=date(2026, 10, 15), status="Converted"
+    )
+    inv_overpaid = SalesInvoice.objects.create(
+        code="INV-AUD-OVER",
+        customer=cust,
+        branch=branch_ok,
+        quotation=qt_dup,
+        invoice_date=date(2026, 10, 15),
+        status="Paid",
+        total_amount=Decimal("100.00"),
+        received_amount=Decimal("105.00"),
+        balance_amount=Decimal("0.00"),
+        is_non_gst=False,
+    )
+    SalesInvoice.objects.create(
+        code="INV-AUD-DUP2",
+        customer=cust,
+        branch=branch_ok,
+        quotation=qt_dup,
+        invoice_date=date(2026, 10, 15),
+        status="Pending",
+        total_amount=Decimal("200.00"),
+        received_amount=Decimal("0.00"),
+        balance_amount=Decimal("200.00"),
+        is_non_gst=True,
+    )
+    CustomerPayment.objects.create(
+        code="RCPT-AUD-1",
+        customer=cust,
+        invoice=inv_overpaid,
+        payment_date=date(2026, 10, 15),
+        amount=Decimal("50.00"),
+        status="Cleared",
+    )
+    PurchaseBill.objects.create(
+        code="BILL-PAY-MISMATCH",
+        supplier=sup,
+        branch=branch_ok,
+        bill_date=date(2026, 10, 16),
+        stage="Draft",
+        payment_status="Pending",
+        total_amount=Decimal("500.00"),
+        paid_amount=Decimal("200.00"),
+        balance_amount=Decimal("400.00"),
+    )
+
     out = StringIO()
     call_command("audit_data_integrity", stdout=out)
     text = out.getvalue()
@@ -134,6 +184,15 @@ def test_audit_data_integrity_reports_anomalies_without_mutating_db():
     assert "Active Users with no linked Employee: 1" in text
     assert f"id={orphan_user.id} email=unlinked@zamirzac.com" in text
     assert "staff_ok@zamirzac.com" not in text
+
+    assert "Overpaid SalesInvoices: 1" in text
+    assert "code=INV-AUD-OVER" in text
+    assert "Invoices where received_amount != cleared CustomerPayment sum: 1" in text
+    assert "Quotations converted more than once: 1" in text
+    assert "code=QT-AUD-DUP" in text
+    assert "GL-eligible SalesInvoices missing JournalEntry: 1" in text
+    assert "PurchaseBills with paid/balance/payment_status mismatch: 1" in text
+    assert "code=BILL-PAY-MISMATCH" in text
 
     # Strictly read-only: no GL or stock rows created for bill_missing
     assert JournalEntry.objects.count() == 1

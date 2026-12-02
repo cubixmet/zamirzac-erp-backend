@@ -74,7 +74,7 @@ def _validate_sales_line_amounts(attrs: dict, initial_data: Any = None, *, has_d
                 client_tax = Decimal(str(initial_data["tax_amount"]))
             except Exception as exc:
                 raise serializers.ValidationError({"tax_amount": "Invalid decimal tax_amount."}) from exc
-            if abs(client_tax - expected_tax) > ROUNDING_TOLERANCE:
+            if abs(client_tax - expected_tax) >= ROUNDING_TOLERANCE:
                 raise serializers.ValidationError(
                     {"tax_amount": f"Submitted tax_amount ({client_tax}) diverges from calculated tax ({expected_tax})."}
                 )
@@ -84,7 +84,7 @@ def _validate_sales_line_amounts(attrs: dict, initial_data: Any = None, *, has_d
                 client_total = Decimal(str(initial_data["line_total"]))
             except Exception as exc:
                 raise serializers.ValidationError({"line_total": "Invalid decimal line_total."}) from exc
-            if abs(client_total - expected_total) > ROUNDING_TOLERANCE:
+            if abs(client_total - expected_total) >= ROUNDING_TOLERANCE:
                 raise serializers.ValidationError(
                     {"line_total": f"Submitted line_total ({client_total}) diverges from calculated total ({expected_total})."}
                 )
@@ -639,9 +639,9 @@ class SalesInvoiceSerializer(serializers.ModelSerializer):
         return data
 
     def validate_round_off(self, value):
-        if value is not None and abs(value) > ROUNDING_TOLERANCE:
+        if value is not None and abs(value) >= ROUNDING_TOLERANCE:
             raise serializers.ValidationError(
-                "Round-off adjustment must be within +/- 1.00 rupee."
+                "Round-off adjustment must be strictly less than 1.00 rupee."
             )
         return value
 
@@ -652,7 +652,7 @@ class SalesInvoiceSerializer(serializers.ModelSerializer):
         elif (
             invoice.total_amount != nearest_rupee
             and invoice.received_amount == nearest_rupee
-            and abs(invoice.received_amount - invoice.total_amount) <= ROUNDING_TOLERANCE
+            and abs(invoice.received_amount - invoice.total_amount) < ROUNDING_TOLERANCE
         ):
             # Support Indian nearest-rupee billing totals from frontend calculator
             max_collectible = nearest_rupee
@@ -969,16 +969,37 @@ class CustomerPaymentSerializer(serializers.ModelSerializer):
                 {"invoice": "Selected invoice does not belong to this customer."}
             )
         # Only check outstanding balance when allocating directly to an invoice (unallocated advances have invoice=None).
-        if invoice and amount:
-            outstanding = max(
-                Decimal("0.00"),
-                (invoice.total_amount or Decimal("0.00")) - (invoice.received_amount or Decimal("0.00")),
-            )
+        if invoice and amount is not None:
+            inv_total = invoice.total_amount or Decimal("0.00")
+            inv_received = invoice.received_amount or Decimal("0.00")
+            if (
+                self.instance
+                and self.instance.status == "Cleared"
+                and self.instance.invoice_id == invoice.id
+            ):
+                inv_received = max(
+                    Decimal("0.00"), inv_received - (self.instance.amount or Decimal("0.00"))
+                )
+            outstanding = max(Decimal("0.00"), inv_total - inv_received)
             if amount > outstanding:
                 raise serializers.ValidationError(
                     {"amount": f"Payment amount ({amount}) cannot exceed remaining balance ({outstanding})."}
                 )
         return attrs
+
+    @staticmethod
+    def sync_invoice_receipt_totals(inv: SalesInvoice, new_received: Decimal) -> None:
+        inv.received_amount = max(Decimal("0.00"), new_received)
+        inv.balance_amount = max(
+            Decimal("0.00"), (inv.total_amount or Decimal("0.00")) - inv.received_amount
+        )
+        if inv.balance_amount == Decimal("0.00") and (inv.total_amount or Decimal("0.00")) > Decimal("0.00"):
+            inv.status = "Paid"
+        elif inv.received_amount > Decimal("0.00"):
+            inv.status = "Partial"
+        elif inv.status in ("Paid", "Partial"):
+            inv.status = "Pending"
+        inv.save(update_fields=["received_amount", "balance_amount", "status", "updated_at"])
 
     def _apply_cleared_payment_to_invoice(self, inv: SalesInvoice, amount: Decimal) -> None:
         outstanding = max(
@@ -989,13 +1010,9 @@ class CustomerPaymentSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError(
                 {"amount": f"Payment amount ({amount}) cannot exceed remaining balance ({outstanding})."}
             )
-        inv.received_amount = (inv.received_amount or Decimal("0.00")) + amount
-        inv.balance_amount = max(Decimal("0.00"), inv.total_amount - inv.received_amount)
-        if inv.balance_amount == Decimal("0.00"):
-            inv.status = "Paid"
-        elif inv.received_amount > Decimal("0.00"):
-            inv.status = "Partial"
-        inv.save(update_fields=["received_amount", "balance_amount", "status", "updated_at"])
+        self.sync_invoice_receipt_totals(
+            inv, (inv.received_amount or Decimal("0.00")) + amount
+        )
 
     def create(self, validated_data):
         code = validated_data.get("code")
@@ -1019,27 +1036,52 @@ class CustomerPaymentSerializer(serializers.ModelSerializer):
         with transaction.atomic():
             locked_payment = CustomerPayment.objects.select_for_update().get(pk=instance.pk)
             prev_status = locked_payment.status
-            target_invoice = validated_data.get("invoice", locked_payment.invoice)
-            locked_inv = (
-                SalesInvoice.objects.select_for_update().get(pk=target_invoice.pk)
-                if target_invoice
-                else None
-            )
+            prev_amount = locked_payment.amount or Decimal("0.00")
+            prev_invoice_id = locked_payment.invoice_id
 
-            if prev_status == "Cleared":
-                if (
-                    "amount" in validated_data and validated_data["amount"] != locked_payment.amount
-                ) or (
-                    "invoice" in validated_data
-                    and validated_data["invoice"] != locked_payment.invoice
-                ):
-                    raise serializers.ValidationError(
-                        {"detail": "Cannot modify amount or invoice on an already cleared payment."}
-                    )
+            target_invoice = validated_data.get("invoice", locked_payment.invoice)
+            target_invoice_id = target_invoice.pk if target_invoice else None
+
+            inv_ids = sorted({iid for iid in (prev_invoice_id, target_invoice_id) if iid})
+            locked_invoices = {
+                inv.id: inv
+                for inv in SalesInvoice.objects.select_for_update().filter(pk__in=inv_ids).order_by("pk")
+            }
+
+            has_gl = JournalEntry.objects.filter(
+                Q(source_document_type="CustomerPayment", source_document_id=locked_payment.id)
+                | Q(idempotency_key=f"CUST-PAY-{locked_payment.id}")
+            ).exists()
+            new_amount = validated_data.get("amount", prev_amount)
+            new_status = validated_data.get("status", prev_status)
+            new_customer = validated_data.get("customer", locked_payment.customer)
+            is_financial_change = (
+                new_amount != prev_amount
+                or target_invoice_id != prev_invoice_id
+                or new_status != prev_status
+                or (new_customer.id if new_customer else None) != locked_payment.customer_id
+            )
+            if has_gl and is_financial_change:
+                raise serializers.ValidationError(
+                    {
+                        "detail": (
+                            "Cannot modify financial fields on a customer payment already posted to the General Ledger."
+                        )
+                    }
+                )
+
+            if prev_invoice_id and prev_status == "Cleared":
+                prev_inv = locked_invoices[prev_invoice_id]
+                self.sync_invoice_receipt_totals(
+                    prev_inv,
+                    max(Decimal("0.00"), (prev_inv.received_amount or Decimal("0.00")) - prev_amount),
+                )
 
             updated_payment = super().update(locked_payment, validated_data)
-            if locked_inv and prev_status != "Cleared" and updated_payment.status == "Cleared":
-                self._apply_cleared_payment_to_invoice(locked_inv, updated_payment.amount)
+            if target_invoice_id and updated_payment.status == "Cleared":
+                self._apply_cleared_payment_to_invoice(
+                    locked_invoices[target_invoice_id], updated_payment.amount
+                )
             return updated_payment
 
 

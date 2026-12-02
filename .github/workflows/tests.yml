@@ -26,10 +26,10 @@ jobs:
           --health-retries 5
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4.2.2
 
       - name: Set up Python 3.13
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v5.4.0
         with:
           python-version: "3.13"
 
@@ -38,11 +38,11 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Run full pytest suite against PostgreSQL 16
+      - name: Verify PostgreSQL backend (no SQLite fallback) and run pytest
         env:
-          ENVIRONMENT: development
-          DJANGO_DEBUG: "True"
-          DJANGO_SECRET_KEY: ci-synthetic-secret-key-at-least-64-characters-long-for-ci-testing
+          ENVIRONMENT: ci
+          DJANGO_DEBUG: "False"
+          DJANGO_SECRET_KEY: synthetic-ci-secret-key-at-least-64-characters-long-for-ci-testing-only
           DB_ENGINE: django.db.backends.postgresql
           DB_NAME: zamirzac_test
           DB_USER: postgres
@@ -55,4 +55,5 @@ jobs:
           CELERY_RESULT_BACKEND: cache+memory://
           CELERY_TASK_ALWAYS_EAGER: "True"
         run: |
+          python manage.py shell --settings=config.settings.local -c "from django.db import connection; print('DB vendor:', connection.vendor); assert connection.vendor == 'postgresql'"
           pytest --ds=config.settings.local -q

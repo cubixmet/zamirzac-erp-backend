@@ -10,11 +10,12 @@ Reports:
 """
 
 from collections import defaultdict
+from decimal import Decimal
 import os
 import re
 
 from django.core.management.base import BaseCommand
-from django.db.models import Count, Q
+from django.db.models import Count, F, Q, Sum
 
 from apps.catalog.models import StockMovement
 from apps.core.models import Branch, CompanyDocument, User
@@ -22,6 +23,7 @@ from apps.core.serializers import ALLOWED_DOCUMENT_EXTENSIONS
 from apps.finance.models import JournalEntry
 from apps.hr.models import Employee, PayrollRun, PayrollSlip
 from apps.purchases.models import PurchaseBill
+from apps.sales.models import CustomerPayment, Quotation, SalesInvoice
 
 
 _MONTH_NAMES = {
@@ -174,4 +176,131 @@ class Command(BaseCommand):
         for u in unlinked_users:
             self.stdout.write(
                 f"  - id={u.id} email={u.email} name={u.name!r} is_superuser={u.is_superuser}"
+            )
+
+        # 7. Invoices overpaid beyond rounding (< 1.00 rupee allowance)
+        overpaid_invoices = list(
+            SalesInvoice.objects.filter(
+                received_amount__gt=F("total_amount") + Decimal("1.00")
+            ).order_by("id")
+        )
+        self.stdout.write("=== SalesInvoice Overpayment (> total + 1.00) Check (Read-Only) ===")
+        self.stdout.write(f"Overpaid SalesInvoices: {len(overpaid_invoices)}")
+        for inv in overpaid_invoices:
+            self.stdout.write(
+                f"  - id={inv.id} code={inv.code} total={inv.total_amount} received={inv.received_amount}"
+            )
+
+        # 8. Invoices whose sum of Cleared CustomerPayments differs from received_amount
+        cleared_sums = {
+            row["invoice_id"]: row["cleared_total"] or Decimal("0.00")
+            for row in CustomerPayment.objects.filter(
+                invoice__isnull=False, status="Cleared"
+            )
+            .values("invoice_id")
+            .annotate(cleared_total=Sum("amount"))
+        }
+        all_invoices = list(SalesInvoice.objects.order_by("id"))
+        mismatched_inv_payments = []
+        for inv in all_invoices:
+            cleared_sum = cleared_sums.get(inv.id, Decimal("0.00"))
+            rec = inv.received_amount or Decimal("0.00")
+            if cleared_sum != rec:
+                mismatched_inv_payments.append((inv, rec, cleared_sum))
+        self.stdout.write("=== SalesInvoice Received vs Cleared CustomerPayments Check (Read-Only) ===")
+        self.stdout.write(f"Total SalesInvoices: {len(all_invoices)}")
+        self.stdout.write(
+            f"Invoices where received_amount != cleared CustomerPayment sum: {len(mismatched_inv_payments)}"
+        )
+        for inv, rec, cleared_sum in mismatched_inv_payments:
+            self.stdout.write(
+                f"  - id={inv.id} code={inv.code} received_amount={rec} cleared_payment_sum={cleared_sum}"
+            )
+
+        # 9. Quotations converted to multiple invoices
+        dup_quote_groups = list(
+            SalesInvoice.objects.filter(quotation__isnull=False)
+            .values("quotation_id")
+            .annotate(inv_count=Count("id"))
+            .filter(inv_count__gt=1)
+            .order_by("quotation_id")
+        )
+        self.stdout.write("=== Quotation Multiple Conversions Check (Read-Only) ===")
+        self.stdout.write(f"Quotations converted more than once: {len(dup_quote_groups)}")
+        for grp in dup_quote_groups:
+            qt = Quotation.objects.filter(pk=grp["quotation_id"]).first()
+            inv_codes = list(
+                SalesInvoice.objects.filter(quotation_id=grp["quotation_id"]).values_list(
+                    "code", flat=True
+                )
+            )
+            self.stdout.write(
+                f"  - quotation_id={grp['quotation_id']} code={qt.code if qt else 'unknown'} "
+                f"count={grp['inv_count']} invoices={inv_codes}"
+            )
+
+        # 10. GL-eligible SalesInvoices missing a JournalEntry
+        gl_eligible_invoices = list(
+            SalesInvoice.objects.filter(
+                is_non_gst=False,
+                status__in=["Pending", "Partial", "Paid"],
+                total_amount__gt=Decimal("0.00"),
+            ).order_by("id")
+        )
+        gl_inv_ids = [inv.id for inv in gl_eligible_invoices]
+        inv_gl_by_doc = set(
+            JournalEntry.objects.filter(
+                source_document_type="SalesInvoice",
+                source_document_id__in=gl_inv_ids,
+            ).values_list("source_document_id", flat=True)
+        )
+        inv_gl_by_key = set(
+            JournalEntry.objects.filter(
+                idempotency_key__in=[f"SALES-INV-{iid}" for iid in gl_inv_ids]
+            ).values_list("idempotency_key", flat=True)
+        )
+        missing_gl_invoices = [
+            inv
+            for inv in gl_eligible_invoices
+            if (inv.id not in inv_gl_by_doc) and (f"SALES-INV-{inv.id}" not in inv_gl_by_key)
+        ]
+        self.stdout.write("=== GL-Eligible SalesInvoices Missing JournalEntry Check (Read-Only) ===")
+        self.stdout.write(f"Total GL-eligible SalesInvoices: {len(gl_eligible_invoices)}")
+        self.stdout.write(f"GL-eligible SalesInvoices missing JournalEntry: {len(missing_gl_invoices)}")
+        for inv in missing_gl_invoices:
+            self.stdout.write(
+                f"  - id={inv.id} code={inv.code} status={inv.status} total={inv.total_amount}"
+            )
+
+        # 11. PurchaseBills where paid_amount / balance_amount disagree with payment_status
+        all_bills = list(PurchaseBill.objects.order_by("id"))
+        bill_payment_mismatches = []
+        for bill in all_bills:
+            total = bill.total_amount or Decimal("0.00")
+            paid = bill.paid_amount or Decimal("0.00")
+            balance = bill.balance_amount or Decimal("0.00")
+            expected_balance = max(Decimal("0.00"), total - paid)
+            if paid >= total and total > Decimal("0.00"):
+                allowed_statuses = {"Paid"}
+            elif paid > Decimal("0.00"):
+                allowed_statuses = {"Partial"}
+            else:
+                allowed_statuses = {"Pending", "Overdue"}
+            if (
+                balance != expected_balance
+                or paid < Decimal("0.00")
+                or paid > total
+                or bill.payment_status not in allowed_statuses
+            ):
+                bill_payment_mismatches.append((bill, total, paid, balance, expected_balance))
+        self.stdout.write("=== PurchaseBill Payment Status vs Amounts Check (Read-Only) ===")
+        self.stdout.write(f"Total PurchaseBills: {len(all_bills)}")
+        self.stdout.write(
+            f"PurchaseBills with paid/balance/payment_status mismatch: {len(bill_payment_mismatches)}"
+        )
+        for bill, total, paid, balance, expected_balance in bill_payment_mismatches:
+            self.stdout.write(
+                f"  - id={bill.id} code={bill.code} stage={bill.stage} "
+                f"payment_status={bill.payment_status} total={total} paid={paid} "
+                f"balance={balance} expected_balance={expected_balance}"
             )

@@ -223,6 +223,30 @@ class TestCoreFollowUps:
         assert resp_dict.data["error"]["code"] == "VALIDATION_ERROR"
         assert "branch" in resp_dict.data["error"]["details"]
 
+    def test_custom_exception_handler_logs_runtime_error_and_hides_internals(self, caplog):
+        import logging
+        from rest_framework.test import APIRequestFactory
+        from rest_framework.views import APIView
+        from apps.common.exceptions import custom_exception_handler
+
+        req = APIRequestFactory().get("/dummy/")
+        view = APIView()
+
+        with caplog.at_level(logging.ERROR, logger="apps.common.exceptions"):
+            resp = custom_exception_handler(
+                RuntimeError("secret database password leaked in exception"),
+                {"view": view, "request": req},
+            )
+
+        assert resp is not None
+        assert resp.status_code == status.HTTP_500_INTERNAL_SERVER_ERROR
+        assert resp.data["success"] is False
+        assert resp.data["error"]["code"] == "SERVER_ERROR"
+        assert resp.data["error"]["details"] is None
+        assert "secret database password" not in str(resp.data)
+        assert "Traceback" not in str(resp.data)
+        assert any("Unhandled server exception" in rec.message for rec in caplog.records)
+
     def test_financial_reconciliation_includes_partial_purchase_bills(self):
         from datetime import date
         from decimal import Decimal

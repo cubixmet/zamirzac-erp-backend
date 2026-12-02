@@ -170,9 +170,21 @@ class TestSalesHardening:
         )
         assert res_round_auto.status_code == status.HTTP_201_CREATED
         assert Decimal(res_round_auto.json()["total_amount"]) == Decimal("107.52")
+        assert Decimal(res_round_auto.json()["received_amount"]) == Decimal("108.00")
+        assert Decimal(res_round_auto.json()["balance_amount"]) == Decimal("0.00")
         assert res_round_auto.json()["status"] == "Paid"
 
-        # 4. Explicit round_off field within +/- 1.00 passes; > 1.00 or unrounded overpayment fails 400
+        # GL posting reflects line totals (107.52 DR Debtors, 96.00 CR Sales, 11.52 CR GST), balanced
+        je = JournalEntry.objects.get(
+            source_document_type="SalesInvoice",
+            source_document_id=res_round_auto.json()["id"],
+        )
+        je_lines = list(je.lines.select_related("account").all())
+        total_debit = sum((line.debit_amount for line in je_lines), Decimal("0.00"))
+        total_credit = sum((line.credit_amount for line in je_lines), Decimal("0.00"))
+        assert total_debit == total_credit == Decimal("107.52")
+
+        # 4. Explicit round_off strictly < 1.00 passes; >= 1.00 (including exact 1.00) or > 1.00 fails 400
         res_round_field = self.client.post(
             "/api/v1/sales/invoices/",
             {
@@ -209,6 +221,19 @@ class TestSalesHardening:
             format="json",
         )
         assert res_bad_round.status_code == status.HTTP_400_BAD_REQUEST
+
+        res_exact_one = self.client.post(
+            "/api/v1/sales/invoices/",
+            {
+                "customer": self.customer.id,
+                "branch": self.branch.id,
+                "invoice_date": "2026-10-12",
+                "round_off": "1.00",
+                "lines": [{"item": self.item_b.id, "quantity": 1, "unit_price": 96, "tax_rate": 12}],
+            },
+            format="json",
+        )
+        assert res_exact_one.status_code == status.HTTP_400_BAD_REQUEST
 
         # 5. Non-GST frontend payload shape (is_non_gst=True, tax_rate=0) succeeds when Non-GST token active
         tokens = issue_tokens_for_user(self.superuser, non_gst_mode=True)
@@ -372,6 +397,105 @@ class TestSalesHardening:
             format="json",
         )
         assert r_mismatch.status_code == status.HTTP_400_BAD_REQUEST
+
+        # 4. Zero and negative amounts are rejected
+        for bad_amt in ("0.00", "-50.00"):
+            r_bad = self.client.post(
+                "/api/v1/sales/payments/",
+                {"customer": self.customer.id, "invoice": inv.id, "payment_date": "2026-10-12", "amount": bad_amt, "status": "Cleared"},
+                format="json",
+            )
+            assert r_bad.status_code == status.HTTP_400_BAD_REQUEST
+
+    def test_customer_payment_edit_excludes_own_previous_and_delete_resyncs_or_blocks_gl(self):
+        from unittest.mock import patch
+
+        inv = SalesInvoice.objects.create(
+            code="INV-PAY-EDIT",
+            customer=self.customer,
+            branch=self.branch,
+            invoice_date=date(2026, 10, 12),
+            status="Pending",
+            total_amount=Decimal("1000.00"),
+            received_amount=Decimal("0.00"),
+            balance_amount=Decimal("1000.00"),
+        )
+
+        # Create unposted payments (simulate GL deferral so we can verify edit & delete sync behavior)
+        with patch("apps.sales.views.post_customer_payment_to_gl", side_effect=RuntimeError("deferred")):
+            r1 = self.client.post(
+                "/api/v1/sales/payments/",
+                {"customer": self.customer.id, "invoice": inv.id, "payment_date": "2026-10-12", "amount": "300.00", "status": "Cleared"},
+                format="json",
+            )
+            r2 = self.client.post(
+                "/api/v1/sales/payments/",
+                {"customer": self.customer.id, "invoice": inv.id, "payment_date": "2026-10-12", "amount": "400.00", "status": "Cleared"},
+                format="json",
+            )
+        assert r1.status_code == status.HTTP_201_CREATED
+        assert r2.status_code == status.HTTP_201_CREATED
+        inv.refresh_from_db()
+        assert inv.received_amount == Decimal("700.00")
+        assert inv.balance_amount == Decimal("300.00")
+        assert inv.status == "Partial"
+
+        p2_id = r2.json()["id"]
+
+        # Editing p2 from 400 -> 700 must exclude p2's own 400 (remaining excluding p2 is 700), so 700 succeeds & marks Paid!
+        with patch("apps.sales.views.post_customer_payment_to_gl", side_effect=RuntimeError("deferred")):
+            r_edit_ok = self.client.patch(
+                f"/api/v1/sales/payments/{p2_id}/",
+                {"amount": "700.00"},
+                format="json",
+            )
+            assert r_edit_ok.status_code == status.HTTP_200_OK
+            inv.refresh_from_db()
+            assert inv.received_amount == Decimal("1000.00")
+            assert inv.balance_amount == Decimal("0.00")
+            assert inv.status == "Paid"
+
+            # Editing p2 above remaining capacity (800 > 700) is rejected with 400
+            r_edit_over = self.client.patch(
+                f"/api/v1/sales/payments/{p2_id}/",
+                {"amount": "800.00"},
+                format="json",
+            )
+            assert r_edit_over.status_code == status.HTTP_400_BAD_REQUEST
+
+            # Editing p2 to zero or negative is rejected
+            for bad_amt in ("0.00", "-10.00"):
+                r_edit_bad = self.client.patch(
+                    f"/api/v1/sales/payments/{p2_id}/",
+                    {"amount": bad_amt},
+                    format="json",
+                )
+                assert r_edit_bad.status_code == status.HTTP_400_BAD_REQUEST
+
+        # Deleting unposted p2 reverses its 700.00 contribution and reverts invoice status back to Partial
+        r_del = self.client.delete(f"/api/v1/sales/payments/{p2_id}/")
+        assert r_del.status_code == status.HTTP_204_NO_CONTENT
+        inv.refresh_from_db()
+        assert inv.received_amount == Decimal("300.00")
+        assert inv.balance_amount == Decimal("700.00")
+        assert inv.status == "Partial"
+
+        # Once a payment is posted to GL, financial edits and delete are both blocked with 400
+        p1_id = r1.json()["id"]
+        from apps.finance.services import get_or_create_financial_period
+        fy, period = get_or_create_financial_period(date(2026, 10, 12), self.branch)
+        JournalEntry.objects.create(
+            entry_number="JE-PAY-LOCK",
+            date=date(2026, 10, 12),
+            fiscal_year=fy,
+            accounting_period=period,
+            source_document_type="CustomerPayment",
+            source_document_id=p1_id,
+            idempotency_key=f"CUST-PAY-{p1_id}",
+            status="Posted",
+        )
+        assert self.client.patch(f"/api/v1/sales/payments/{p1_id}/", {"amount": "200.00"}, format="json").status_code == status.HTTP_400_BAD_REQUEST
+        assert self.client.delete(f"/api/v1/sales/payments/{p1_id}/").status_code == status.HTTP_400_BAD_REQUEST
 
     def test_quotation_convert_locking_and_lead_followup_404_and_safe_params(self):
         from unittest.mock import patch

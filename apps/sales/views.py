@@ -3,6 +3,8 @@ API views for Quotations, Sales Orders, Sales Invoices, and Sales Returns.
 Requires appropriate Quotations or Sales module permissions.
 """
 
+from decimal import Decimal
+
 from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
@@ -13,6 +15,7 @@ from rest_framework.response import Response
 
 from apps.common.permissions import HasERPModulePermission
 from apps.common.utils import safe_int_param
+from apps.finance.models import JournalEntry
 from apps.finance.services import (
     post_customer_payment_to_gl,
     post_sales_invoice_to_gl,
@@ -586,6 +589,34 @@ class CustomerPaymentViewSet(viewsets.ModelViewSet):
         payment = serializer.save()
         if payment.status == "Cleared":
             self._handle_cleared_payment(payment)
+
+    def destroy(self, request, *args, **kwargs):
+        target = self.get_object()
+        with transaction.atomic():
+            locked_payment = CustomerPayment.objects.select_for_update().get(pk=target.pk)
+            has_gl = JournalEntry.objects.filter(
+                Q(source_document_type="CustomerPayment", source_document_id=locked_payment.id)
+                | Q(idempotency_key=f"CUST-PAY-{locked_payment.id}")
+            ).exists()
+            if has_gl:
+                return Response(
+                    {
+                        "detail": (
+                            "Cannot delete a customer payment already posted to the General Ledger."
+                        )
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if locked_payment.invoice_id and locked_payment.status == "Cleared":
+                locked_inv = SalesInvoice.objects.select_for_update().get(pk=locked_payment.invoice_id)
+                new_received = max(
+                    Decimal("0.00"),
+                    (locked_inv.received_amount or Decimal("0.00"))
+                    - (locked_payment.amount or Decimal("0.00")),
+                )
+                CustomerPaymentSerializer.sync_invoice_receipt_totals(locked_inv, new_received)
+            locked_payment.delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
     @action(detail=True, methods=["post"], url_path="post-to-gl")
     def post_to_gl(self, request, pk=None):
