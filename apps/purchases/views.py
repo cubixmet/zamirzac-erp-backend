@@ -16,6 +16,7 @@ from rest_framework.decorators import action
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
+from apps.common.exports import TabularExportMixin, fmt_inr_pdf, render_gst_voucher_pdf
 from apps.common.permissions import HasERPModulePermission
 from apps.common.utils import safe_int_param
 from apps.core.models import AuditLog
@@ -73,7 +74,7 @@ def _validate_bill_extract_upload(uploaded_file) -> tuple[str, bytes]:
     return filename, file_bytes
 
 
-class PurchaseOrderViewSet(viewsets.ModelViewSet):
+class PurchaseOrderViewSet(TabularExportMixin, viewsets.ModelViewSet):
     """
     CRUD ViewSet for Purchase Orders.
     Requires Purchase module permissions.
@@ -87,6 +88,41 @@ class PurchaseOrderViewSet(viewsets.ModelViewSet):
     serializer_class = PurchaseOrderSerializer
     permission_classes = [IsAuthenticated, HasERPModulePermission]
     erp_module = "Purchase"
+    action_permissions_map = {"send_po_email": "Create", "pdf": "View"}
+    export_title = "Purchase Orders"
+    export_filename = "purchase_orders"
+    export_headers = ["Code", "Order Date", "Expected Date", "Supplier", "Status", "Total Amount"]
+
+    def get_export_rows(self, queryset):
+        return [
+            [
+                po.code,
+                po.order_date,
+                po.expected_delivery_date or "",
+                po.supplier.name if po.supplier else "",
+                po.status,
+                po.total_amount or Decimal("0.00"),
+            ]
+            for po in queryset
+        ]
+
+    @action(detail=True, methods=["get"], url_path="pdf")
+    def pdf(self, request, pk=None):
+        po = self.get_object()
+        return render_gst_voucher_pdf(
+            po,
+            doc_title="Purchase Order",
+            doc_date=po.order_date,
+            status_label=po.status,
+            party=po.supplier,
+            party_heading="Supplier",
+            meta_pairs=[
+                ("Expected Delivery", str(po.expected_delivery_date or "-")),
+                ("Branch", po.branch.name if po.branch else "-"),
+                ("Prepared By", po.created_by.name if po.created_by else "-"),
+            ],
+            filename=f"{po.code}.pdf",
+        )
 
     def perform_create(self, serializer):
         user = self.request.user if getattr(self.request.user, "is_authenticated", False) else None
@@ -136,7 +172,7 @@ class PurchaseOrderViewSet(viewsets.ModelViewSet):
         return Response(res, status=status.HTTP_200_OK)
 
 
-class PurchaseBillViewSet(viewsets.ModelViewSet):
+class PurchaseBillViewSet(TabularExportMixin, viewsets.ModelViewSet):
     """
     CRUD ViewSet for Purchase Bills / Vendor Invoices.
     Requires Purchase module permissions.
@@ -150,6 +186,65 @@ class PurchaseBillViewSet(viewsets.ModelViewSet):
     serializer_class = PurchaseBillSerializer
     permission_classes = [IsAuthenticated, HasERPModulePermission]
     erp_module = "Purchase"
+    export_title = "Purchase Bills"
+    export_filename = "purchase_bills"
+    export_headers = [
+        "Bill No",
+        "Supplier Inv No",
+        "Date",
+        "Due Date",
+        "Supplier",
+        "Stage",
+        "Payment Status",
+        "Taxable",
+        "Tax",
+        "Total Amount",
+        "Paid",
+        "Balance",
+    ]
+    export_landscape = True
+
+    def get_export_rows(self, queryset):
+        return [
+            [
+                b.code,
+                b.supplier_bill_no or "",
+                b.bill_date,
+                b.due_date or "",
+                b.supplier.name if b.supplier else "",
+                b.stage,
+                b.payment_status,
+                b.taxable_amount or Decimal("0.00"),
+                b.tax_amount or Decimal("0.00"),
+                b.total_amount or Decimal("0.00"),
+                b.paid_amount or Decimal("0.00"),
+                b.balance_amount or Decimal("0.00"),
+            ]
+            for b in queryset
+        ]
+
+    @action(detail=True, methods=["get"], url_path="pdf")
+    def pdf(self, request, pk=None):
+        b = self.get_object()
+        return render_gst_voucher_pdf(
+            b,
+            doc_title="Purchase Bill",
+            doc_date=b.bill_date,
+            status_label=f"{b.stage} / {b.payment_status}",
+            party=b.supplier,
+            party_heading="Supplier",
+            meta_pairs=[
+                ("Supplier Bill No", b.supplier_bill_no or "-"),
+                ("Due Date", str(b.due_date or "-")),
+                ("PO Ref", b.purchase_order.code if b.purchase_order else "-"),
+                ("Branch", b.branch.name if b.branch else "-"),
+            ],
+            filename=f"{b.code}.pdf",
+            extra_totals=[
+                ("Paid", fmt_inr_pdf(b.paid_amount or Decimal("0.00")), False),
+                ("Balance Due", fmt_inr_pdf(b.balance_amount or Decimal("0.00")), False),
+            ],
+        )
 
     def get_object(self):
         queryset = self.filter_queryset(self.get_queryset())
@@ -233,6 +328,7 @@ class PurchaseBillViewSet(viewsets.ModelViewSet):
         "record_payment": "Edit",
         "void_payment": "Edit",
         "void": "Edit",
+        "pdf": "View",
         "extract_bill": "Create",
         "send_remittance_email": "Create",
     }
@@ -681,7 +777,7 @@ class PurchaseBillViewSet(viewsets.ModelViewSet):
 
 
 
-class PurchaseReturnViewSet(viewsets.ModelViewSet):
+class PurchaseReturnViewSet(TabularExportMixin, viewsets.ModelViewSet):
     """
     CRUD ViewSet for Purchase Returns (Debit Note Requests).
     Requires Purchase module permissions.
@@ -695,6 +791,23 @@ class PurchaseReturnViewSet(viewsets.ModelViewSet):
     serializer_class = PurchaseReturnSerializer
     permission_classes = [IsAuthenticated, HasERPModulePermission]
     erp_module = "Purchase"
+    export_title = "Purchase Returns"
+    export_filename = "purchase_returns"
+    export_headers = ["Code", "Return Date", "Purchase Bill", "Supplier", "Reason", "Status", "Total Amount"]
+
+    def get_export_rows(self, queryset):
+        return [
+            [
+                pr.code,
+                pr.return_date,
+                pr.bill.code if pr.bill else "",
+                pr.bill.supplier.name if pr.bill and pr.bill.supplier else "",
+                pr.reason or "",
+                pr.status,
+                pr.total_amount or Decimal("0.00"),
+            ]
+            for pr in queryset
+        ]
 
     def get_object(self):
         queryset = self.filter_queryset(self.get_queryset())

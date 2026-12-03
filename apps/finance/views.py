@@ -17,6 +17,12 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from apps.common.exports import (
+    TabularExportMixin,
+    build_document_pdf_response,
+    export_tabular_response,
+    fmt_inr_pdf,
+)
 from apps.common.permissions import HasERPModulePermission
 from apps.common.utils import (
     safe_date_param,
@@ -203,7 +209,7 @@ class AccountingPeriodViewSet(viewsets.ModelViewSet):
         return Response(self.get_serializer(period).data)
 
 
-class AccountViewSet(viewsets.ModelViewSet):
+class AccountViewSet(TabularExportMixin, viewsets.ModelViewSet):
     """
     CRUD ViewSet for Chart of Accounts (COA) entities.
     Requires Accounting module permissions.
@@ -213,6 +219,23 @@ class AccountViewSet(viewsets.ModelViewSet):
     serializer_class = AccountSerializer
     permission_classes = [IsAuthenticated, HasERPModulePermission]
     erp_module = "Accounting"
+    export_title = "Chart of Accounts"
+    export_filename = "chart_of_accounts"
+    export_headers = ["Code", "Account Name", "Type", "Parent", "Is Group", "Current Balance", "Active"]
+
+    def get_export_rows(self, queryset):
+        return [
+            [
+                a.code,
+                a.name,
+                a.account_type,
+                a.parent.name if a.parent else "",
+                "Yes" if a.is_group else "No",
+                getattr(a, "current_balance", None) if getattr(a, "current_balance", None) is not None else (a.opening_balance or Decimal("0.00")),
+                "Active" if a.is_active else "Inactive",
+            ]
+            for a in queryset
+        ]
 
     def get_queryset(self):
         qs = super().get_queryset()
@@ -310,7 +333,7 @@ class CashAccountViewSet(viewsets.ModelViewSet):
         return qs
 
 
-class JournalEntryViewSet(viewsets.ModelViewSet):
+class JournalEntryViewSet(TabularExportMixin, viewsets.ModelViewSet):
     """
     CRUD and operational ViewSet for General Ledger Journal Entries.
     Allows editing and deletion of Draft entries.
@@ -332,6 +355,63 @@ class JournalEntryViewSet(viewsets.ModelViewSet):
     serializer_class = JournalEntrySerializer
     permission_classes = [IsAuthenticated, HasERPModulePermission]
     erp_module = "Accounting"
+    action_permissions_map = {"pdf": "View"}
+    export_title = "Journal Entries"
+    export_filename = "journal_entries"
+    export_headers = ["Entry No", "Date", "Type", "Narration", "Status", "Total Debit", "Total Credit"]
+    export_landscape = True
+
+    def get_export_rows(self, queryset):
+        return [
+            [
+                je.entry_number,
+                je.date,
+                je.entry_type,
+                je.narration or "",
+                je.status,
+                je.total_debit or Decimal("0.00"),
+                je.total_credit or Decimal("0.00"),
+            ]
+            for je in queryset
+        ]
+
+    @action(detail=True, methods=["get"], url_path="pdf")
+    def pdf(self, request, pk=None):
+        je = self.get_object()
+        lines = [
+            [
+                f"{ln.account.code} — {ln.account.name}" if ln.account else "-",
+                ln.description or je.narration or "-",
+                fmt_inr_pdf(ln.debit_amount) if (ln.debit_amount or 0) > 0 else "-",
+                fmt_inr_pdf(ln.credit_amount) if (ln.credit_amount or 0) > 0 else "-",
+            ]
+            for ln in je.lines.all()
+        ]
+        return build_document_pdf_response(
+            doc_title="Journal Voucher",
+            doc_number=je.entry_number,
+            doc_date=str(je.date),
+            status_label=je.status,
+            party_heading="Posting Context",
+            party_lines=[
+                f"Entry Type: {je.entry_type}",
+                f"Branch: {je.branch.name if je.branch else 'All / HQ'}",
+                f"Source: {je.source_document_type or 'Manual'}",
+            ],
+            meta_pairs=[
+                ("Fiscal Year", je.fiscal_year.code if je.fiscal_year else "-"),
+                ("Period", je.accounting_period.name if je.accounting_period else "-"),
+                ("Posted By", je.posted_by.name if je.posted_by else "-"),
+            ],
+            columns=[("Account", 3.0, "left"), ("Line Narration", 3.5, "left"), ("Debit", 1.25, "right"), ("Credit", 1.25, "right")],
+            line_rows=lines or [["-", "No lines", "-", "-"]],
+            totals_rows=[
+                ("Total Debit", fmt_inr_pdf(je.total_debit), False),
+                ("Total Credit", fmt_inr_pdf(je.total_credit), True),
+            ],
+            filename=f"{je.entry_number}.pdf",
+            notes=je.narration or "",
+        )
 
     def get_queryset(self):
         qs = super().get_queryset()
@@ -779,5 +859,133 @@ class SystemReconciliationView(APIView):
         from apps.finance.services import get_system_financial_reconciliation
         data = get_system_financial_reconciliation()
         return Response(data, status=status.HTTP_200_OK)
+
+
+class GstrExportView(APIView):
+    """
+    Direct server-side download endpoint for GSTR-1, GSTR-2B (Inward ITC), GSTR-3B, and HSN summary
+    in CSV, Excel (.xlsx), or PDF format. Enforces GST Export RBAC and excludes Non-GST invoices.
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def perform_content_negotiation(self, request, force=False):
+        renderers = self.get_renderers()
+        if renderers:
+            return (renderers[0], renderers[0].media_type)
+        return super().perform_content_negotiation(request, force=force)
+
+    def get(self, request):
+        from apps.finance.gstr_service import compile_monthly_gst_data
+        from apps.sales.models import SalesInvoiceLine
+
+        user = request.user
+        if not getattr(user, "is_superuser", False):
+            role = getattr(user, "role", None)
+            matrix = getattr(role, "matrix", {}) if role else {}
+            gst_perms = matrix.get("GST", {}) if isinstance(matrix, dict) else {}
+            if not isinstance(gst_perms, dict) or not gst_perms.get("Export", False):
+                return Response(
+                    {"error": {"code": "PERMISSION_DENIED", "message": "Export permission required for GST."}},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+
+        report_type = (request.query_params.get("type") or "gstr1").strip().lower()
+        fmt = (request.query_params.get("format") or "csv").strip().lower()
+        year_param = safe_int_param(request.query_params.get("year"))
+        month_param = safe_int_param(request.query_params.get("month"))
+        if month_param is not None and not (1 <= month_param <= 12):
+            return Response({"error": {"message": "month must be between 1 and 12."}}, status=status.HTTP_400_BAD_REQUEST)
+
+        gst_data = compile_monthly_gst_data(year=year_param, month=month_param)
+        period_slug = f"{gst_data['year']}_{gst_data['month']:02d}"
+        period_label = gst_data["period_label"]
+
+        if report_type == "gstr1":
+            title = f"GSTR-1 Outward Supplies ({period_label})"
+            headers = ["Invoice Number", "Customer Name", "Customer GSTIN", "Date", "Taxable", "CGST", "SGST", "IGST", "Total Tax", "Total Amount"]
+            rows = [
+                [r["code"], r["party"], r["gstin"], r["date"], r["taxable"], r["cgst"], r["sgst"], r["igst"], r["total_tax"], r["total_amount"]]
+                for r in gst_data["outward"]["rows"]
+            ]
+            out = gst_data["outward"]
+            totals = ["Total", f"{out['count']} invoices", "", "", out["taxable"], out["cgst"], out["sgst"], out["igst"], out["tax"], ""]
+        elif report_type in ("gstr2", "gstr2b"):
+            title = f"GSTR-2B Inward Supplies ITC ({period_label})"
+            headers = ["Bill Number", "Supplier Inv No", "Supplier Name", "Supplier GSTIN", "Date", "Taxable", "CGST", "SGST", "IGST", "Total Tax", "Total Amount"]
+            rows = [
+                [r["code"], r["supplier_bill_no"] or "", r["party"], r["gstin"], r["date"], r["taxable"], r["cgst"], r["sgst"], r["igst"], r["total_tax"], r["total_amount"]]
+                for r in gst_data["inward"]["rows"]
+            ]
+            inp = gst_data["inward"]
+            totals = ["Total", "", f"{inp['count']} bills", "", "", inp["taxable"], inp["cgst"], inp["sgst"], inp["igst"], inp["tax"], ""]
+        elif report_type in ("gstr3b", "summary"):
+            title = f"GSTR-3B Tax Summary ({period_label})"
+            headers = ["Section", "Description", "Taxable Value", "CGST", "SGST", "IGST", "Total Tax"]
+            out = gst_data["outward"]
+            inp = gst_data["inward"]
+            rows = [
+                ["3.1(a)", "Outward Taxable Supplies (Sales)", out["taxable"], out["cgst"], out["sgst"], out["igst"], out["tax"]],
+                ["4(A)(5)", "Eligible Input Tax Credit (Purchases)", inp["taxable"], inp["cgst"], inp["sgst"], inp["igst"], inp["tax"]],
+                ["5.1", "Net Tax Payable / (Excess ITC)", Decimal("0.00"), Decimal("0.00"), Decimal("0.00"), Decimal("0.00"), gst_data["net_tax_payable"]],
+            ]
+            totals = None
+        elif report_type == "hsn":
+            title = f"HSN / SAC Outward Summary ({period_label})"
+            headers = ["HSN / SAC Code", "Description", "Tax Rate %", "Quantity", "Taxable Value", "CGST", "SGST", "IGST", "Total Amount"]
+            lines = SalesInvoiceLine.objects.filter(
+                invoice__invoice_date__gte=gst_data["start_date"],
+                invoice__invoice_date__lte=gst_data["end_date"],
+                invoice__is_non_gst=False,
+            ).exclude(invoice__status="Draft").select_related("item")
+            grouped: dict[tuple[str, str], dict] = {}
+            for ln in lines:
+                hsn = (getattr(ln.item, "hsn_code", "") if ln.item else "") or "9989"
+                rate_str = f"{ln.tax_rate or Decimal('0.00'):.2f}"
+                key = (hsn, rate_str)
+                bucket = grouped.setdefault(
+                    key,
+                    {
+                        "desc": getattr(ln.item, "name", "") if ln.item else (ln.description or "Goods/Services"),
+                        "qty": Decimal("0.00"),
+                        "taxable": Decimal("0.00"),
+                        "cgst": Decimal("0.00"),
+                        "sgst": Decimal("0.00"),
+                        "igst": Decimal("0.00"),
+                        "total": Decimal("0.00"),
+                    },
+                )
+                bucket["qty"] += ln.quantity or Decimal("0.00")
+                bucket["taxable"] += ln.taxable_amount or Decimal("0.00")
+                bucket["cgst"] += ln.cgst_amount or Decimal("0.00")
+                bucket["sgst"] += ln.sgst_amount or Decimal("0.00")
+                bucket["igst"] += ln.igst_amount or Decimal("0.00")
+                bucket["total"] += ln.line_total or Decimal("0.00")
+            rows = [
+                [hsn, d["desc"], rate_str, d["qty"], d["taxable"], d["cgst"], d["sgst"], d["igst"], d["total"]]
+                for (hsn, rate_str), d in sorted(grouped.items())
+            ]
+            totals = None
+        else:
+            return Response(
+                {"error": {"message": "type must be one of gstr1, gstr2, gstr3b, summary, or hsn."}},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            return export_tabular_response(
+                fmt,
+                title=title,
+                subtitle=f"Period: {gst_data['start_date']} to {gst_data['end_date']}",
+                sheet_name=report_type.upper(),
+                headers=headers,
+                rows=rows,
+                filename_stem=f"{report_type.upper()}_{period_slug}",
+                totals=totals,
+                landscape_mode=len(headers) > 6,
+            )
+        except ValueError as exc:
+            return Response({"error": {"message": str(exc)}}, status=status.HTTP_400_BAD_REQUEST)
+
 
 

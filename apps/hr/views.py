@@ -19,6 +19,7 @@ from rest_framework.response import Response
 import hashlib
 import secrets
 import string
+from apps.common.exports import TabularExportMixin, build_document_pdf_response, fmt_inr_pdf
 from apps.common.permissions import HasERPModulePermission
 from apps.common.utils import haversine_distance_meters
 from apps.core.models import Branch, Role, User, UserManager
@@ -141,13 +142,33 @@ class DesignationViewSet(HRModelViewSet):
     erp_module = "Employees"
 
 
-class EmployeeViewSet(HRModelViewSet):
+class EmployeeViewSet(TabularExportMixin, HRModelViewSet):
     """CRUD ViewSet for employee records with dual PK/code lookup."""
 
     queryset = Employee.objects.select_related("department", "designation").all()
     serializer_class = EmployeeSerializer
     permission_classes = [IsAuthenticated, HasERPModulePermission]
     erp_module = "Employees"
+    export_title = "Employees"
+    export_filename = "employees"
+    export_headers = ["Code", "Name", "Department", "Designation", "Email", "Phone", "Joined Date", "Gross Salary", "Status"]
+    export_landscape = True
+
+    def get_export_rows(self, queryset):
+        return [
+            [
+                e.code,
+                e.name,
+                e.department.name if e.department else "",
+                e.designation.title if e.designation else "",
+                e.email or "",
+                e.phone or "",
+                e.joined_date,
+                e.gross_salary or Decimal("0.00"),
+                e.status,
+            ]
+            for e in queryset
+        ]
 
     def get_object(self):
         queryset = self.filter_queryset(self.get_queryset())
@@ -285,7 +306,7 @@ class EmployeeViewSet(HRModelViewSet):
         )
 
 
-class AttendanceRecordViewSet(HRModelViewSet):
+class AttendanceRecordViewSet(TabularExportMixin, HRModelViewSet):
     """CRUD ViewSet for daily attendance check-ins."""
 
     queryset = AttendanceRecord.objects.select_related("employee").all()
@@ -296,6 +317,25 @@ class AttendanceRecordViewSet(HRModelViewSet):
         "punch": "Create",
         "today": "View",
     }
+    export_title = "Attendance Records"
+    export_filename = "attendance_records"
+    export_headers = ["Date", "Employee Code", "Employee Name", "Status", "Check In", "Check Out", "Hours", "Location"]
+    export_landscape = True
+
+    def get_export_rows(self, queryset):
+        return [
+            [
+                a.date,
+                a.employee.code if a.employee else "",
+                a.employee.name if a.employee else "",
+                a.status,
+                a.check_in or "",
+                a.check_out or "",
+                a.hours_worked or Decimal("0.00"),
+                a.location or "",
+            ]
+            for a in queryset
+        ]
 
     def get_queryset(self):
         qs = super().get_queryset()
@@ -985,13 +1025,95 @@ class PayrollRunViewSet(HRModelViewSet):
             return Response(serializer.data, status=status.HTTP_200_OK)
 
 
-class PayrollSlipViewSet(HRModelViewSet):
+class PayrollSlipViewSet(TabularExportMixin, HRModelViewSet):
     """CRUD ViewSet for employee payslips."""
 
-    queryset = PayrollSlip.objects.select_related("employee", "payroll_run").all()
+    queryset = PayrollSlip.objects.select_related("employee", "employee__department", "employee__designation", "payroll_run").all()
     serializer_class = PayrollSlipSerializer
     permission_classes = [IsAuthenticated, HasERPModulePermission]
     erp_module = "Payroll"
+    action_permissions_map = {"pdf": "View"}
+    export_title = "Payroll Register & Statutory Breakdown"
+    export_filename = "payroll_slips"
+    export_headers = [
+        "Slip Code",
+        "Month",
+        "Emp Code",
+        "Employee Name",
+        "Department",
+        "Basic",
+        "Gross",
+        "PF",
+        "ESI",
+        "PT",
+        "TDS",
+        "Total Deductions",
+        "Net Pay",
+    ]
+    export_landscape = True
+
+    def get_export_rows(self, queryset):
+        return [
+            [
+                s.code,
+                s.month,
+                s.employee.code if s.employee else "",
+                s.employee.name if s.employee else "",
+                s.employee.department.name if s.employee and s.employee.department else "",
+                s.basic or Decimal("0.00"),
+                s.gross or Decimal("0.00"),
+                s.pf or Decimal("0.00"),
+                s.esi or Decimal("0.00"),
+                s.pt or Decimal("0.00"),
+                s.tds or Decimal("0.00"),
+                s.deductions or Decimal("0.00"),
+                s.net or Decimal("0.00"),
+            ]
+            for s in queryset
+        ]
+
+    @action(detail=True, methods=["get"], url_path="pdf")
+    def pdf(self, request, pk=None):
+        s = self.get_object()
+        emp = s.employee
+        party_lines = [emp.name] if emp else ["-"]
+        if emp:
+            party_lines.append(f"Employee ID: {emp.code}")
+            dept = emp.department.name if emp.department else ""
+            desig = emp.designation.title if emp.designation else ""
+            if dept or desig:
+                party_lines.append(" · ".join(p for p in [dept, desig] if p))
+        earnings_deductions = [
+            ["Basic Salary", fmt_inr_pdf(s.basic), "Provident Fund (PF)", fmt_inr_pdf(s.pf)],
+            ["House Rent Allowance (HRA)", fmt_inr_pdf(s.hra), "ESI", fmt_inr_pdf(s.esi)],
+            ["Conveyance", fmt_inr_pdf(s.conveyance), "Professional Tax (PT)", fmt_inr_pdf(s.pt)],
+            ["Special Allowance", fmt_inr_pdf(s.special), "Income Tax (TDS)", fmt_inr_pdf(s.tds)],
+            ["Overtime & Travel Allowance", fmt_inr_pdf((s.overtime or 0) + (s.ta or 0)), "Salary Advance", fmt_inr_pdf(s.advance)],
+        ]
+        if s.adjust:
+            earnings_deductions.append(["Adjustments", fmt_inr_pdf(s.adjust), "-", "-"])
+        return build_document_pdf_response(
+            doc_title="Payslip",
+            doc_number=s.code,
+            doc_date=s.month,
+            status_label=s.payroll_run.status if s.payroll_run else "Generated",
+            party_heading="Employee",
+            party_lines=party_lines,
+            meta_pairs=[
+                ("Pay Period", s.month),
+                ("Working Days", str(s.working_days)),
+                ("LOP Days", str(s.lop_days)),
+                ("Bank", emp.bank_name if emp and emp.bank_name else "-"),
+            ],
+            columns=[("Earnings", 2.8, "left"), ("Amount", 1.7, "right"), ("Deductions", 2.8, "left"), ("Amount", 1.7, "right")],
+            line_rows=earnings_deductions,
+            totals_rows=[
+                ("Gross Earnings", fmt_inr_pdf(s.gross), False),
+                ("Total Deductions", fmt_inr_pdf(s.deductions), False),
+                ("Net Take-Home Pay", fmt_inr_pdf(s.net), True),
+            ],
+            filename=f"{s.code}_payslip.pdf",
+        )
 
     def get_object(self):
         queryset = self.filter_queryset(self.get_queryset())
@@ -1029,7 +1151,7 @@ class PayrollSlipViewSet(HRModelViewSet):
         return qs
 
 
-class TravelClaimViewSet(HRModelViewSet):
+class TravelClaimViewSet(TabularExportMixin, HRModelViewSet):
     """CRUD ViewSet for travel and mileage claims with approval actions."""
 
     queryset = TravelClaim.objects.select_related("employee").all()
@@ -1040,6 +1162,26 @@ class TravelClaimViewSet(HRModelViewSet):
         "approve": "Approve",
         "reject": "Approve",
     }
+    export_title = "Travel & Mileage Claims"
+    export_filename = "travel_claims"
+    export_headers = ["Code", "Date", "Employee", "From", "To", "Distance (km)", "Rate/km", "Allowance", "Status"]
+    export_landscape = True
+
+    def get_export_rows(self, queryset):
+        return [
+            [
+                tc.code,
+                tc.claim_date,
+                tc.employee.name if tc.employee else "",
+                tc.from_location,
+                tc.to_location,
+                tc.km or Decimal("0.0"),
+                tc.rate_per_km or Decimal("0.00"),
+                tc.allowance or Decimal("0.00"),
+                tc.status,
+            ]
+            for tc in queryset
+        ]
 
     def get_object(self):
         queryset = self.filter_queryset(self.get_queryset())

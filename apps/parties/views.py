@@ -9,6 +9,11 @@ from rest_framework.decorators import action
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
+from apps.common.exports import (
+    TabularExportMixin,
+    build_document_pdf_response,
+    fmt_inr_pdf,
+)
 from apps.common.permissions import CanViewFullBankDetails, HasERPModulePermission
 from apps.common.utils import safe_int_param
 from apps.core.models import AuditLog
@@ -27,7 +32,7 @@ from apps.parties.serializers import (
 )
 
 
-class CustomerViewSet(viewsets.ModelViewSet):
+class CustomerViewSet(TabularExportMixin, viewsets.ModelViewSet):
     """
     CRUD ViewSet for managing customers.
     Requires CRM or Sales permissions.
@@ -37,6 +42,84 @@ class CustomerViewSet(viewsets.ModelViewSet):
     serializer_class = CustomerSerializer
     permission_classes = [IsAuthenticated, HasERPModulePermission]
     erp_modules = ["CRM", "Sales"]
+    action_permissions_map = {"statement_pdf": "View"}
+    export_title = "Customers"
+    export_filename = "customers"
+    export_headers = ["Code", "Name", "Type", "City", "State", "Phone", "Email", "GSTIN", "Credit Limit", "Status"]
+    export_landscape = True
+
+    def get_export_rows(self, queryset):
+        from decimal import Decimal
+
+        return [
+            [
+                c.code,
+                c.name,
+                c.customer_type,
+                c.city or "",
+                c.state or "",
+                c.phone or "",
+                c.email or "",
+                c.gstin or "",
+                c.credit_limit or Decimal("0.00"),
+                c.status,
+            ]
+            for c in queryset
+        ]
+
+    @action(detail=True, methods=["get"], url_path="statement-pdf")
+    def statement_pdf(self, request, pk=None):
+        from decimal import Decimal
+        from django.utils import timezone
+        from apps.core.non_gst import request_in_non_gst_mode
+        from apps.sales.models import SalesInvoice
+
+        cust = self.get_object()
+        non_gst = request_in_non_gst_mode(request)
+        invoices = SalesInvoice.objects.filter(customer=cust, is_non_gst=non_gst).exclude(status="Cancelled").order_by("invoice_date", "id")
+
+        tot_billed = Decimal("0.00")
+        tot_received = Decimal("0.00")
+        tot_balance = Decimal("0.00")
+        rows = []
+        for inv in invoices:
+            total = inv.total_amount or Decimal("0.00")
+            rec = inv.received_amount or Decimal("0.00")
+            bal = inv.balance_amount or Decimal("0.00")
+            tot_billed += total
+            tot_received += rec
+            tot_balance += bal
+            rows.append([inv.code, str(inv.invoice_date), inv.status, fmt_inr_pdf(total), fmt_inr_pdf(rec), fmt_inr_pdf(bal)])
+
+        party_lines = [cust.name]
+        if cust.address or cust.city or cust.state:
+            party_lines.append(", ".join(p for p in [cust.address, cust.city, cust.state] if p))
+        if cust.gstin:
+            party_lines.append(f"GSTIN: {cust.gstin}")
+        if cust.phone or cust.email:
+            party_lines.append(" · ".join(p for p in [cust.phone, cust.email] if p))
+
+        return build_document_pdf_response(
+            doc_title="Customer Statement",
+            doc_number=cust.code,
+            doc_date=str(timezone.localdate()),
+            status_label=cust.status,
+            party_heading="Customer",
+            party_lines=party_lines,
+            meta_pairs=[
+                ("Customer Type", cust.customer_type),
+                ("Credit Limit", fmt_inr_pdf(cust.credit_limit)),
+                ("Invoices Count", str(len(rows))),
+            ],
+            columns=[("Invoice", 1.8, "left"), ("Date", 1.3, "left"), ("Status", 1.2, "left"), ("Total", 1.5, "right"), ("Received", 1.5, "right"), ("Balance", 1.5, "right")],
+            line_rows=rows or [["-", "No active invoices", "-", "-", "-", "-"]],
+            totals_rows=[
+                ("Total Billed", fmt_inr_pdf(tot_billed), False),
+                ("Total Received", fmt_inr_pdf(tot_received), False),
+                ("Outstanding Balance", fmt_inr_pdf(tot_balance), True),
+            ],
+            filename=f"{cust.code}_statement.pdf",
+        )
 
     def get_object(self):
         queryset = self.filter_queryset(self.get_queryset())
@@ -80,7 +163,7 @@ class CustomerViewSet(viewsets.ModelViewSet):
             )
 
 
-class SupplierViewSet(viewsets.ModelViewSet):
+class SupplierViewSet(TabularExportMixin, viewsets.ModelViewSet):
     """
     CRUD ViewSet for managing vendors and suppliers.
     Requires Purchase permissions.
@@ -90,6 +173,27 @@ class SupplierViewSet(viewsets.ModelViewSet):
     serializer_class = SupplierSerializer
     permission_classes = [IsAuthenticated, HasERPModulePermission]
     erp_module = "Purchase"
+    export_title = "Suppliers"
+    export_filename = "suppliers"
+    export_headers = ["Code", "Name", "Category", "City", "State", "Phone", "Email", "GSTIN", "Terms", "Status"]
+    export_landscape = True
+
+    def get_export_rows(self, queryset):
+        return [
+            [
+                s.code,
+                s.name,
+                s.category or "",
+                s.city or "",
+                s.state or "",
+                s.phone or "",
+                s.email or "",
+                s.gstin or "",
+                s.payment_terms,
+                s.status,
+            ]
+            for s in queryset
+        ]
 
     def get_object(self):
         queryset = self.filter_queryset(self.get_queryset())

@@ -11,6 +11,7 @@ from rest_framework.decorators import action
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
+from apps.common.exports import TabularExportMixin
 from apps.common.permissions import HasERPModulePermission
 from apps.manufacturing.models import ProductionOrder
 from apps.manufacturing.serializers import (
@@ -19,7 +20,7 @@ from apps.manufacturing.serializers import (
 )
 
 
-class ProductionOrderViewSet(viewsets.ModelViewSet):
+class ProductionOrderViewSet(TabularExportMixin, viewsets.ModelViewSet):
     """
     CRUD ViewSet for Production Orders.
     Manages manufacturing lifecycle: Draft -> Planned -> In Production -> Completed / Cancelled.
@@ -44,6 +45,27 @@ class ProductionOrderViewSet(viewsets.ModelViewSet):
     action_permissions_map = {
         "complete": "Edit",
     }
+    export_title = "Production Orders"
+    export_filename = "production_orders"
+    export_headers = ["Code", "Batch No", "Order Date", "Product", "Planned Qty", "Produced Qty", "Wastage Qty", "Status"]
+    export_landscape = True
+
+    def get_export_rows(self, queryset):
+        from decimal import Decimal
+
+        return [
+            [
+                po.code,
+                po.batch_number or "",
+                po.order_date,
+                po.product.name if po.product else "",
+                po.planned_quantity or Decimal("0.00"),
+                po.produced_quantity or Decimal("0.00"),
+                po.wastage_quantity or Decimal("0.00"),
+                po.status,
+            ]
+            for po in queryset
+        ]
 
     def get_queryset(self):
         qs = super().get_queryset()

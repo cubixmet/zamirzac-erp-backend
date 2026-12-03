@@ -30,6 +30,7 @@ from apps.catalog.serializers import (
     UnitOfMeasureSerializer,
     WarehouseStockSerializer,
 )
+from apps.common.exports import TabularExportMixin
 from apps.common.permissions import HasERPModulePermission
 from apps.common.utils import safe_date_param, safe_int_param
 
@@ -65,7 +66,7 @@ class UnitOfMeasureViewSet(viewsets.ModelViewSet):
     erp_module = "Inventory"
 
 
-class ItemViewSet(viewsets.ModelViewSet):
+class ItemViewSet(TabularExportMixin, viewsets.ModelViewSet):
     """
     CRUD ViewSet for catalog items (Raw Materials, Finished Goods, Consumables, Services).
     Requires Inventory module permissions.
@@ -87,6 +88,29 @@ class ItemViewSet(viewsets.ModelViewSet):
     serializer_class = ItemSerializer
     permission_classes = [IsAuthenticated, HasERPModulePermission]
     erp_modules = ["Inventory", "Sales", "Purchase", "Manufacturing"]
+    export_title = "Inventory Catalog"
+    export_filename = "inventory_items"
+    export_headers = ["Code", "Name", "Type", "Category", "UOM", "Purchase Price", "Selling Price", "Tax %", "Stock Qty", "Status"]
+    export_landscape = True
+
+    def get_export_rows(self, queryset):
+        from decimal import Decimal
+
+        return [
+            [
+                it.code,
+                it.name,
+                it.item_type,
+                it.category.name if it.category else "",
+                it.uom.code if it.uom else "",
+                it.purchase_price or Decimal("0.00"),
+                it.selling_price or Decimal("0.00"),
+                it.default_tax_rate or Decimal("0.00"),
+                getattr(it, "annotated_current_stock", None) or Decimal("0.00"),
+                it.status,
+            ]
+            for it in queryset
+        ]
 
     def get_object(self):
         queryset = self.filter_queryset(self.get_queryset())
@@ -221,7 +245,7 @@ class WarehouseStockViewSet(viewsets.ReadOnlyModelViewSet):
         return qs
 
 
-class StockMovementViewSet(viewsets.ModelViewSet):
+class StockMovementViewSet(TabularExportMixin, viewsets.ModelViewSet):
     """
     ViewSet for immutable stock movement ledger.
     Supports querying history with rich filters and posting new approved movements (e.g. stock adjustments).
@@ -236,6 +260,28 @@ class StockMovementViewSet(viewsets.ModelViewSet):
     permission_classes = [IsAuthenticated, HasERPModulePermission]
     erp_module = "Inventory"
     http_method_names = ["get", "post", "head", "options"]
+    export_title = "Stock Movements"
+    export_filename = "stock_movements"
+    export_headers = ["Date", "Item Code", "Item Name", "Branch", "Movement Type", "Direction", "Quantity", "Unit Cost", "Reference"]
+    export_landscape = True
+
+    def get_export_rows(self, queryset):
+        from decimal import Decimal
+
+        return [
+            [
+                mv.created_at.strftime("%Y-%m-%d %H:%M") if mv.created_at else "",
+                mv.item.code if mv.item else "",
+                mv.item.name if mv.item else "",
+                mv.branch.name if mv.branch else "",
+                mv.movement_type,
+                mv.direction,
+                mv.quantity or Decimal("0.00"),
+                mv.unit_cost or Decimal("0.00"),
+                mv.reference_document or "",
+            ]
+            for mv in queryset
+        ]
 
     def get_serializer_class(self):
         if self.action in ("create",):

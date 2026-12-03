@@ -13,6 +13,12 @@ from rest_framework.decorators import action
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
+from apps.common.exports import (
+    TabularExportMixin,
+    build_document_pdf_response,
+    fmt_inr_pdf,
+    render_gst_voucher_pdf,
+)
 from apps.common.permissions import HasERPModulePermission
 from apps.common.utils import safe_int_param
 from apps.core.models import AuditLog
@@ -55,7 +61,7 @@ from apps.sales.serializers import (
 )
 
 
-class QuotationViewSet(viewsets.ModelViewSet):
+class QuotationViewSet(TabularExportMixin, viewsets.ModelViewSet):
     """
     CRUD ViewSet for Quotations.
     Requires Quotations module permissions.
@@ -69,6 +75,43 @@ class QuotationViewSet(viewsets.ModelViewSet):
     serializer_class = QuotationSerializer
     permission_classes = [IsAuthenticated, HasERPModulePermission]
     erp_module = "Quotations"
+    action_permissions_map = {"pdf": "View"}
+    export_title = "Quotations"
+    export_filename = "quotations"
+    export_headers = ["Code", "Date", "Valid Until", "Customer", "Status", "Taxable", "Tax", "Total Amount"]
+
+    def get_export_rows(self, queryset):
+        return [
+            [
+                q.code,
+                q.quotation_date,
+                q.valid_till or "",
+                q.customer.name if q.customer else "",
+                q.status,
+                q.taxable_amount or Decimal("0.00"),
+                q.tax_amount or Decimal("0.00"),
+                q.total_amount or Decimal("0.00"),
+            ]
+            for q in queryset
+        ]
+
+    @action(detail=True, methods=["get"], url_path="pdf")
+    def pdf(self, request, pk=None):
+        q = self.get_object()
+        return render_gst_voucher_pdf(
+            q,
+            doc_title="Quotation",
+            doc_date=q.quotation_date,
+            status_label=q.status,
+            party=q.customer,
+            party_heading="Quotation For",
+            meta_pairs=[
+                ("Valid Until", str(q.valid_till or "-")),
+                ("Branch", q.branch.name if q.branch else "-"),
+                ("Prepared By", q.assigned_owner.name if q.assigned_owner else "-"),
+            ],
+            filename=f"{q.code}.pdf",
+        )
 
     def get_queryset(self):
         qs = super().get_queryset()
@@ -179,7 +222,7 @@ class QuotationViewSet(viewsets.ModelViewSet):
             return Response(serializer.data, status=status.HTTP_201_CREATED)
 
 
-class SalesOrderViewSet(viewsets.ModelViewSet):
+class SalesOrderViewSet(TabularExportMixin, viewsets.ModelViewSet):
     """
     CRUD ViewSet for Sales Orders.
     Requires Sales module permissions.
@@ -193,6 +236,41 @@ class SalesOrderViewSet(viewsets.ModelViewSet):
     serializer_class = SalesOrderSerializer
     permission_classes = [IsAuthenticated, HasERPModulePermission]
     erp_module = "Sales"
+    action_permissions_map = {"pdf": "View"}
+    export_title = "Sales Orders"
+    export_filename = "sales_orders"
+    export_headers = ["Code", "Order Date", "Delivery Date", "Customer", "Status", "Total Amount"]
+
+    def get_export_rows(self, queryset):
+        return [
+            [
+                o.code,
+                o.order_date,
+                o.delivery_date or "",
+                o.customer.name if o.customer else "",
+                o.status,
+                o.total_amount or Decimal("0.00"),
+            ]
+            for o in queryset
+        ]
+
+    @action(detail=True, methods=["get"], url_path="pdf")
+    def pdf(self, request, pk=None):
+        order = self.get_object()
+        return render_gst_voucher_pdf(
+            order,
+            doc_title="Sales Order",
+            doc_date=order.order_date,
+            status_label=order.status,
+            party=order.customer,
+            party_heading="Customer",
+            meta_pairs=[
+                ("Delivery Date", str(order.delivery_date or "-")),
+                ("Quotation Ref", order.quotation.code if order.quotation else "-"),
+                ("Branch", order.branch.name if order.branch else "-"),
+            ],
+            filename=f"{order.code}.pdf",
+        )
 
     def get_queryset(self):
         qs = super().get_queryset()
@@ -272,7 +350,7 @@ class SalesOrderViewSet(viewsets.ModelViewSet):
         )
 
 
-class SalesInvoiceViewSet(viewsets.ModelViewSet):
+class SalesInvoiceViewSet(TabularExportMixin, viewsets.ModelViewSet):
     """
     CRUD ViewSet for Sales Invoices.
     Requires Sales module permissions.
@@ -288,6 +366,62 @@ class SalesInvoiceViewSet(viewsets.ModelViewSet):
     serializer_class = SalesInvoiceSerializer
     permission_classes = [IsAuthenticated, HasERPModulePermission]
     erp_module = "Sales"
+    export_title = "Sales Invoices"
+    export_filename = "sales_invoices"
+    export_headers = [
+        "Invoice No",
+        "Date",
+        "Due Date",
+        "Customer",
+        "Status",
+        "Taxable",
+        "Tax",
+        "Total Amount",
+        "Received",
+        "Balance",
+    ]
+    export_landscape = True
+
+    def get_export_rows(self, queryset):
+        return [
+            [
+                inv.code,
+                inv.invoice_date,
+                inv.due_date or "",
+                inv.customer.name if inv.customer else "",
+                inv.status,
+                inv.taxable_amount or Decimal("0.00"),
+                inv.tax_amount or Decimal("0.00"),
+                inv.total_amount or Decimal("0.00"),
+                inv.received_amount or Decimal("0.00"),
+                inv.balance_amount or Decimal("0.00"),
+            ]
+            for inv in queryset
+        ]
+
+    @action(detail=True, methods=["get"], url_path="pdf")
+    def pdf(self, request, pk=None):
+        inv = self.get_object()
+        doc_title = "Invoice" if inv.is_non_gst else "Tax Invoice"
+        extra_totals = [
+            ("Received", fmt_inr_pdf(inv.received_amount or Decimal("0.00")), False),
+            ("Balance Due", fmt_inr_pdf(inv.balance_amount or Decimal("0.00")), False),
+        ]
+        return render_gst_voucher_pdf(
+            inv,
+            doc_title=doc_title,
+            doc_date=inv.invoice_date,
+            status_label=inv.status,
+            party=inv.customer,
+            party_heading="Bill To",
+            meta_pairs=[
+                ("Due Date", str(inv.due_date or "-")),
+                ("PO Ref", inv.customer_po_ref or "-"),
+                ("Branch", inv.branch.name if inv.branch else "-"),
+            ],
+            filename=f"{inv.code}.pdf",
+            extra_totals=extra_totals,
+        )
 
     def get_object(self):
         queryset = self.filter_queryset(self.get_queryset())
@@ -379,6 +513,7 @@ class SalesInvoiceViewSet(viewsets.ModelViewSet):
     action_permissions_map = {
         "post_to_gl": "Edit",
         "void": "Edit",
+        "pdf": "View",
         "send_email": "Create",
         "send_reminder": "Create",
         "send_batch_reminders": "Create",
@@ -537,7 +672,7 @@ class SalesInvoiceViewSet(viewsets.ModelViewSet):
 
 
 
-class SalesReturnViewSet(viewsets.ModelViewSet):
+class SalesReturnViewSet(TabularExportMixin, viewsets.ModelViewSet):
     """
     CRUD ViewSet for Sales Returns (Credit Note Requests).
     Requires Sales module permissions.
@@ -551,6 +686,22 @@ class SalesReturnViewSet(viewsets.ModelViewSet):
     serializer_class = SalesReturnSerializer
     permission_classes = [IsAuthenticated, HasERPModulePermission]
     erp_module = "Sales"
+    export_title = "Sales Returns"
+    export_filename = "sales_returns"
+    export_headers = ["Code", "Return Date", "Invoice", "Customer", "Status", "Total Amount"]
+
+    def get_export_rows(self, queryset):
+        return [
+            [
+                sr.code,
+                sr.return_date,
+                sr.invoice.code if sr.invoice else "",
+                sr.invoice.customer.name if sr.invoice and sr.invoice.customer else "",
+                sr.status,
+                sr.total_amount or Decimal("0.00"),
+            ]
+            for sr in queryset
+        ]
 
     def get_object(self):
         queryset = self.filter_queryset(self.get_queryset())
@@ -587,7 +738,7 @@ class SalesReturnViewSet(viewsets.ModelViewSet):
         return qs
 
 
-class CustomerPaymentViewSet(viewsets.ModelViewSet):
+class CustomerPaymentViewSet(TabularExportMixin, viewsets.ModelViewSet):
     """
     CRUD ViewSet for Customer Payments.
     Requires Sales module permissions.
@@ -600,7 +751,61 @@ class CustomerPaymentViewSet(viewsets.ModelViewSet):
     serializer_class = CustomerPaymentSerializer
     permission_classes = [IsAuthenticated, HasERPModulePermission]
     erp_module = "Sales"
-    action_permissions_map = {"void": "Edit"}
+    action_permissions_map = {"void": "Edit", "pdf": "View"}
+    export_title = "Customer Receipts"
+    export_filename = "customer_receipts"
+    export_headers = ["Code", "Date", "Customer", "Invoice", "Mode", "Reference", "Status", "Amount"]
+    export_landscape = True
+
+    def get_export_rows(self, queryset):
+        return [
+            [
+                p.code,
+                p.payment_date,
+                p.customer.name if p.customer else "",
+                p.invoice.code if p.invoice else "Advance",
+                p.payment_mode,
+                p.reference_number or "",
+                p.status,
+                p.amount or Decimal("0.00"),
+            ]
+            for p in queryset
+        ]
+
+    @action(detail=True, methods=["get"], url_path="pdf")
+    def pdf(self, request, pk=None):
+        p = self.get_object()
+        party = p.customer
+        party_lines = [party.name] if party else ["-"]
+        if party and getattr(party, "gstin", None):
+            party_lines.append(f"GSTIN: {party.gstin}")
+        if party and (party.phone or party.email):
+            party_lines.append(" · ".join(x for x in [party.phone, party.email] if x))
+        return build_document_pdf_response(
+            doc_title="Payment Receipt",
+            doc_number=p.code,
+            doc_date=str(p.payment_date),
+            status_label=p.status,
+            party_heading="Received From",
+            party_lines=party_lines,
+            meta_pairs=[
+                ("Payment Mode", p.payment_mode or "-"),
+                ("Reference / UTR", p.reference_number or "-"),
+                ("Against Invoice", p.invoice.code if p.invoice else "Advance / On Account"),
+            ],
+            columns=[("Particulars", 4.0, "left"), ("Mode", 1.5, "left"), ("Reference", 2.0, "left"), ("Amount", 1.5, "right")],
+            line_rows=[
+                [
+                    f"Payment towards {p.invoice.code}" if p.invoice else "On-account customer advance receipt",
+                    p.payment_mode or "-",
+                    p.reference_number or "-",
+                    fmt_inr_pdf(p.amount),
+                ]
+            ],
+            totals_rows=[("Amount Received", fmt_inr_pdf(p.amount), True)],
+            filename=f"{p.code}_receipt.pdf",
+            notes=p.notes or "",
+        )
 
     @action(detail=True, methods=["post"], url_path="void")
     def void(self, request, pk=None):
@@ -821,7 +1026,7 @@ class CustomerPaymentViewSet(viewsets.ModelViewSet):
 
 
 
-class CreditNoteViewSet(viewsets.ModelViewSet):
+class CreditNoteViewSet(TabularExportMixin, viewsets.ModelViewSet):
     """
     CRUD ViewSet for Credit Notes.
     Requires Sales module permissions.
@@ -834,6 +1039,48 @@ class CreditNoteViewSet(viewsets.ModelViewSet):
     serializer_class = CreditNoteSerializer
     permission_classes = [IsAuthenticated, HasERPModulePermission]
     erp_module = "Sales"
+    action_permissions_map = {"pdf": "View"}
+    export_title = "Credit Notes"
+    export_filename = "credit_notes"
+    export_headers = ["Code", "Issue Date", "Customer", "Invoice", "Reason", "Status", "Amount"]
+
+    def get_export_rows(self, queryset):
+        return [
+            [
+                cn.code,
+                cn.note_date,
+                cn.customer.name if cn.customer else "",
+                cn.invoice.code if cn.invoice else "",
+                cn.reason or "",
+                cn.status,
+                cn.amount or Decimal("0.00"),
+            ]
+            for cn in queryset
+        ]
+
+    @action(detail=True, methods=["get"], url_path="pdf")
+    def pdf(self, request, pk=None):
+        cn = self.get_object()
+        party = cn.customer
+        party_lines = [party.name] if party else ["-"]
+        if party and getattr(party, "gstin", None):
+            party_lines.append(f"GSTIN: {party.gstin}")
+        return build_document_pdf_response(
+            doc_title="Credit Note",
+            doc_number=cn.code,
+            doc_date=str(cn.note_date),
+            status_label=cn.status,
+            party_heading="Issued To",
+            party_lines=party_lines,
+            meta_pairs=[
+                ("Against Invoice", cn.invoice.code if cn.invoice else "-"),
+                ("Sales Return", cn.sales_return.code if cn.sales_return else "-"),
+            ],
+            columns=[("Reason / Particulars", 5.5, "left"), ("Status", 1.5, "left"), ("Credit Amount", 2.0, "right")],
+            line_rows=[[cn.reason or "Credit note adjustment", cn.status, fmt_inr_pdf(cn.amount)]],
+            totals_rows=[("Total Credit", fmt_inr_pdf(cn.amount), True)],
+            filename=f"{cn.code}.pdf",
+        )
 
     def get_object(self):
         queryset = self.filter_queryset(self.get_queryset())

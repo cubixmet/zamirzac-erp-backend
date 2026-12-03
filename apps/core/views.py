@@ -21,6 +21,7 @@ from rest_framework.views import APIView
 from rest_framework_simplejwt.tokens import RefreshToken
 from rest_framework_simplejwt.views import TokenObtainPairView
 
+from apps.common.exports import TabularExportMixin
 from apps.common.permissions import HasERPModulePermission
 from apps.common.utils import get_safe_test_email_recipient
 from apps.core.models import AuditLog, Branch, Company, Notification, Role, SystemSetting, User
@@ -1139,7 +1140,7 @@ class HealthCheckView(APIView):
         )
 
 
-class AuditLogViewSet(viewsets.ReadOnlyModelViewSet):
+class AuditLogViewSet(TabularExportMixin, viewsets.ReadOnlyModelViewSet):
     """
     Read-only ViewSet for immutable activity audit trail entries.
     Matches frontend src/data/audit.ts.
@@ -1151,6 +1152,23 @@ class AuditLogViewSet(viewsets.ReadOnlyModelViewSet):
     erp_module = "Settings"
     filterset_fields = ["module", "action"]
     search_fields = ["user_name", "action", "module", "record", "description"]
+    export_title = "Activity & Audit Log"
+    export_filename = "activity_audit_log"
+    export_headers = ["Timestamp", "User", "Module", "Action", "Record", "Description"]
+    export_landscape = True
+
+    def get_export_rows(self, queryset):
+        return [
+            [
+                log.created_at.strftime("%Y-%m-%d %H:%M") if log.created_at else "",
+                log.user_name,
+                log.module,
+                log.action,
+                log.record or "",
+                log.description or "",
+            ]
+            for log in queryset
+        ]
 
 
 class NotificationViewSet(mixins.DestroyModelMixin, viewsets.ReadOnlyModelViewSet):
@@ -1731,6 +1749,71 @@ class CompanyDocumentViewSet(viewsets.ModelViewSet):
             size_bytes=size_bytes,
             uploaded_by=self.request.user if self.request.user.is_authenticated else None,
         )
+
+
+class TabularExportView(APIView):
+    """
+    Server-side CSV, Excel (.xlsx), and PDF generator for client-assembled financial
+    statements and report tables. Enforces Export RBAC on the target module.
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        from apps.common.exports import export_tabular_response
+
+        data = request.data if isinstance(request.data, dict) else {}
+        module = str(data.get("module") or "Reports").strip()
+        user = request.user
+        if not getattr(user, "is_superuser", False):
+            role = getattr(user, "role", None)
+            matrix = getattr(role, "matrix", {}) if role else {}
+            mod_perms = matrix.get(module, {}) if isinstance(matrix, dict) else {}
+            if not isinstance(mod_perms, dict) or not mod_perms.get("Export", False):
+                return Response(
+                    {"error": {"code": "PERMISSION_DENIED", "message": f"Export permission required for {module}."}},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+
+        fmt = str(data.get("format") or "csv").strip().lower()
+        title = str(data.get("title") or "ERP Report").strip()[:160]
+        subtitle = str(data.get("subtitle") or "").strip()[:240]
+        filename = str(data.get("filename") or title.lower().replace(" ", "_")).strip()[:100]
+        headers = data.get("headers") or []
+        rows = data.get("rows") or []
+        totals = data.get("totals")
+        landscape_mode = data.get("landscape")
+
+        if not isinstance(headers, list) or not headers or len(headers) > 40:
+            return Response(
+                {"error": {"message": "headers must be a non-empty list of up to 40 columns."}},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if not isinstance(rows, list) or len(rows) > 10000:
+            return Response(
+                {"error": {"message": "rows must be a list of at most 10,000 rows."}},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        clean_headers = [str(h) for h in headers]
+        clean_rows = [list(r) if isinstance(r, (list, tuple)) else [r] for r in rows]
+        clean_totals = list(totals) if isinstance(totals, (list, tuple)) else None
+
+        try:
+            return export_tabular_response(
+                fmt,
+                title=title,
+                subtitle=subtitle,
+                sheet_name=title[:31] or "Report",
+                headers=clean_headers,
+                rows=clean_rows,
+                filename_stem=filename,
+                totals=clean_totals,
+                landscape_mode=landscape_mode if isinstance(landscape_mode, bool) else None,
+            )
+        except ValueError as exc:
+            return Response({"error": {"message": str(exc)}}, status=status.HTTP_400_BAD_REQUEST)
+
 
 
 
