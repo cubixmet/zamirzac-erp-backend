@@ -93,34 +93,71 @@ def parse_extracted_invoice_data(raw_text: str, filename: str, uploaded_bytes: b
     """
     Parses metadata and line items from extracted text.
     Matches with registered Suppliers and Catalog Items.
+    When raw_text is empty (e.g. PNG/JPG or scanned PDF without OCR), returns
+    ocr_supported=False with empty lines and warning rather than fabricating items.
     """
     today = timezone.localdate()
+    due_date = today + timedelta(days=30)
+    clean_text = (raw_text or "").strip()
+
+    if not clean_text:
+        is_pdf = filename.lower().endswith(".pdf")
+        warning = (
+            "No embedded text found in this scanned PDF. No OCR engine is configured — please select the supplier and enter bill lines manually."
+            if is_pdf
+            else "Image OCR is not configured on this server for PNG/JPG bills. Please select the supplier and enter bill lines manually."
+        )
+        return {
+            "supplier": {
+                "id": None,
+                "name": "",
+                "gstin": "",
+                "confidence": 0,
+            },
+            "invoice_number": {
+                "value": "",
+                "confidence": 0,
+            },
+            "bill_date": {
+                "value": today.strftime("%Y-%m-%d"),
+                "confidence": 0,
+            },
+            "due_date": {
+                "value": due_date.strftime("%Y-%m-%d"),
+                "confidence": 0,
+            },
+            "place_of_supply": {
+                "value": "Kerala (32)",
+                "confidence": 0,
+            },
+            "lines": [],
+            "text_extracted_chars": 0,
+            "ocr_supported": False,
+            "extraction_warning": warning,
+        }
+
     extracted_inv_number = None
     extracted_gstin = None
     extracted_date = None
 
     # 1. Detect GSTIN (15 characters: 2 digits state + 10 PAN chars + 1 entity + 1 Z + 1 check)
-    gstin_matches = re.findall(r"\b\d{2}[A-Z]{5}\d{4}[A-Z]{1}[A-Z\d]{1}Z[A-Z\d]{1}\b", raw_text)
+    gstin_matches = re.findall(r"\b\d{2}[A-Z]{5}\d{4}[A-Z]{1}[A-Z\d]{1}Z[A-Z\d]{1}\b", clean_text)
     if gstin_matches:
         extracted_gstin = gstin_matches[0]
 
     # 2. Detect Invoice / Bill Number
-    # Match patterns like "Invoice No: INV-2026-081" or "Bill No. 4501" or "INV/2026/9102"
-    inv_match = re.search(r"(?:invoice|bill|inv)[\s#.:\/-]*([A-Z0-9\/-]{3,25})", raw_text, re.IGNORECASE)
+    inv_match = re.search(r"(?:invoice|bill|inv)[\s#.:\/-]*([A-Z0-9\/-]{3,25})", clean_text, re.IGNORECASE)
     if inv_match:
         val = inv_match.group(1).strip()
-        # Filter out common false positives like "DATE", "TAX", "NO"
         if len(val) >= 3 and val.upper() not in ["DATE", "TAX", "DETAILS", "TOTAL"]:
             extracted_inv_number = val
 
     if not extracted_inv_number:
-        # Fallback to deriving from filename or unique sequential timestamp
         clean_file = re.sub(r"[^A-Za-z0-9]", "-", filename.rsplit(".", 1)[0])
         extracted_inv_number = f"BILL-{clean_file[:12].upper()}"
 
     # 3. Detect Bill Date
-    # Match DD/MM/YYYY, DD-MM-YYYY, or YYYY-MM-DD
-    date_match = re.search(r"\b(\d{1,2}[\/-]\d{1,2}[\/-]\d{2,4})\b", raw_text)
+    date_match = re.search(r"\b(\d{1,2}[\/-]\d{1,2}[\/-]\d{2,4})\b", clean_text)
     if date_match:
         d_str = date_match.group(1).replace("/", "-")
         for fmt in ("%d-%m-%Y", "%d-%m-%y", "%Y-%m-%d", "%m-%d-%Y"):
@@ -135,9 +172,9 @@ def parse_extracted_invoice_data(raw_text: str, filename: str, uploaded_bytes: b
 
     due_date = extracted_date + timedelta(days=30)
 
-    # 4. Match Supplier
+    # 4. Match Supplier (strictly from extracted text/GSTIN — no fake fallback)
     matched_supplier = None
-    supplier_conf = 75
+    supplier_conf = 0
 
     if extracted_gstin:
         matched_supplier = Supplier.objects.filter(gstin__iexact=extracted_gstin).first()
@@ -145,75 +182,61 @@ def parse_extracted_invoice_data(raw_text: str, filename: str, uploaded_bytes: b
             supplier_conf = 98
 
     if not matched_supplier:
-        # Search registered supplier names within the text
         all_suppliers = list(Supplier.objects.filter(status="Active"))
         for sup in all_suppliers:
-            if sup.name.lower() in raw_text.lower():
+            if sup.name.lower() in clean_text.lower():
                 matched_supplier = sup
                 supplier_conf = 92
                 break
 
-    if not matched_supplier:
-        matched_supplier = Supplier.objects.filter(status="Active").order_by("id").first()
-        supplier_conf = 80 if matched_supplier else 60
-
-    # 5. Match Catalog Items from Text
+    # 5. Match Catalog Items from Text (only real matches — no fake fallback items)
     catalog_items = list(Item.objects.filter(status="Active").select_related("category", "uom"))
     matched_lines = []
 
     for item in catalog_items:
-        # Match item code or item name in text
-        if item.code.lower() in raw_text.lower() or (len(item.name) > 4 and item.name.lower() in raw_text.lower()):
+        if item.code.lower() in clean_text.lower() or (len(item.name) > 4 and item.name.lower() in clean_text.lower()):
             matched_lines.append({
                 "item_id": item.id,
                 "item_code": item.code,
                 "item_name": item.name,
                 "quantity": 10,
-                "unit_price": float(item.purchase_price or 1200.0),
+                "unit_price": float(item.purchase_price or 0),
                 "discount_percentage": 0.0,
                 "tax_rate": float(item.default_tax_rate or 18.0),
                 "confidence": 94,
             })
-            if len(matched_lines) >= 3:
+            if len(matched_lines) >= 10:
                 break
-
-    # If no specific items identified in text, load standard catalog items for review
-    if not matched_lines:
-        for item in catalog_items[:3]:
-            matched_lines.append({
-                "item_id": item.id,
-                "item_code": item.code,
-                "item_name": item.name,
-                "quantity": 10,
-                "unit_price": float(item.purchase_price or 1200.0),
-                "discount_percentage": 0.0,
-                "tax_rate": float(item.default_tax_rate or 18.0),
-                "confidence": 85,
-            })
 
     return {
         "supplier": {
             "id": matched_supplier.id if matched_supplier else None,
-            "name": matched_supplier.name if matched_supplier else "General Supplier",
-            "gstin": getattr(matched_supplier, "gstin", "") or extracted_gstin or "32AAAAA0000A1Z5",
+            "name": matched_supplier.name if matched_supplier else "",
+            "gstin": getattr(matched_supplier, "gstin", "") or extracted_gstin or "",
             "confidence": supplier_conf,
         },
         "invoice_number": {
             "value": extracted_inv_number,
-            "confidence": 95 if inv_match else 85,
+            "confidence": 95 if inv_match else 40,
         },
         "bill_date": {
             "value": extracted_date.strftime("%Y-%m-%d"),
-            "confidence": 95 if date_match else 88,
+            "confidence": 95 if date_match else 40,
         },
         "due_date": {
             "value": due_date.strftime("%Y-%m-%d"),
-            "confidence": 90,
+            "confidence": 85 if date_match else 40,
         },
         "place_of_supply": {
             "value": "Kerala (32)",
-            "confidence": 92,
+            "confidence": 80,
         },
         "lines": matched_lines,
-        "text_extracted_chars": len(raw_text),
+        "text_extracted_chars": len(clean_text),
+        "ocr_supported": True,
+        "extraction_warning": (
+            "PDF text was extracted, but no registered catalog items matched automatically. Please add or verify line items manually."
+            if not matched_lines
+            else None
+        ),
     }

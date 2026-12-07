@@ -332,24 +332,49 @@ class TestPurchaseBills:
 
     def test_extract_bill_action(self):
         """Test the AI bill extraction endpoint returns matched supplier, items, and confidence metrics."""
+        import zlib
         from django.core.files.uploadedfile import SimpleUploadedFile
         from apps.core.models import CompanyDocument
 
         self.api_client.force_authenticate(user=self.purchase_user)
         extract_url = "/api/v1/purchases/bills/extract-bill/"
 
-        fake_pdf = SimpleUploadedFile("sample_invoice.pdf", b"%PDF-1.4 test invoice content", content_type="application/pdf")
+        pdf_stream = zlib.compress(b"BT (Apex Materials INV-2026-881 RM-OVL-01 Overlay Film) Tj ET")
+        fake_pdf = SimpleUploadedFile(
+            "sample_invoice.pdf",
+            b"%PDF-1.4\nstream\n" + pdf_stream + b"\nendstream",
+            content_type="application/pdf",
+        )
         res = self.api_client.post(extract_url, {"file": fake_pdf}, format="multipart")
 
         assert res.status_code == status.HTTP_200_OK
         data = res.json()
         assert data["success"] is True
-        assert "supplier" in data
-        assert "invoice_number" in data
-        assert "lines" in data
+        assert data["supplier"]["id"] == self.supplier.id
+        assert data["invoice_number"]["value"]
         assert len(data["lines"]) > 0
+        assert data["lines"][0]["item_code"] == "RM-OVL-01"
         assert data["lines"][0]["confidence"] > 0
         assert data["document_id"] is not None
+        assert str(data["document_url"]).startswith("http")
         assert CompanyDocument.objects.filter(id=data["document_id"], category="Purchases").exists()
+
+    def test_extract_bill_image_without_ocr_does_not_fabricate_items(self):
+        """Image uploads without OCR return empty lines and an explicit warning instead of fake DB items."""
+        from django.core.files.uploadedfile import SimpleUploadedFile
+
+        self.api_client.force_authenticate(user=self.purchase_user)
+        extract_url = "/api/v1/purchases/bills/extract-bill/"
+        png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde"
+        fake_png = SimpleUploadedFile("invoice_demo.png", png_bytes, content_type="image/png")
+
+        res = self.api_client.post(extract_url, {"file": fake_png}, format="multipart")
+        assert res.status_code == status.HTTP_200_OK
+        data = res.json()
+        assert data["ocr_supported"] is False
+        assert data["lines"] == []
+        assert data["supplier"]["id"] is None
+        assert data["extraction_warning"]
+        assert str(data["document_url"]).startswith("http")
 
 

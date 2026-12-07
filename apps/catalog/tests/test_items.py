@@ -202,3 +202,26 @@ class TestCatalogItems:
         data = response.json()
         assert data["count"] == 1
         assert data["results"][0]["code"] == "RM-01"
+
+    def test_category_and_uom_delete_protects_in_use_and_allows_unused(self):
+        """DELETE /catalog/categories/{id}/ and /uoms/{id}/ return 400 when referenced by items and 204 when unused."""
+        self.api_client.force_authenticate(user=self.inventory_user)
+        Item.objects.create(
+            code="RM-CAT-LOCK",
+            name="Locked PVC",
+            item_type="Raw Material",
+            category=self.category_pvc,
+            uom=self.uom_sheet,
+        )
+        unused_cat = Category.objects.create(name="Temporary Ribbon", slug="temp-ribbon")
+        unused_uom = UnitOfMeasure.objects.create(code="Roll", name="Roll")
+
+        blocked_cat = self.api_client.delete(f"/api/v1/catalog/categories/{self.category_pvc.id}/")
+        assert blocked_cat.status_code == status.HTTP_400_BAD_REQUEST
+        assert "cannot delete category" in blocked_cat.json()["error"]["message"].lower()
+
+        blocked_uom = self.api_client.delete(f"/api/v1/catalog/uoms/{self.uom_sheet.id}/")
+        assert blocked_uom.status_code == status.HTTP_400_BAD_REQUEST
+
+        assert self.api_client.delete(f"/api/v1/catalog/categories/{unused_cat.id}/").status_code == status.HTTP_204_NO_CONTENT
+        assert self.api_client.delete(f"/api/v1/catalog/uoms/{unused_uom.id}/").status_code == status.HTTP_204_NO_CONTENT

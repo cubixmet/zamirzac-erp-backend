@@ -499,3 +499,29 @@ class TestManufacturingProductionOrders:
         assert comp_res.status_code == status.HTTP_200_OK
         assert comp_res.data["status"] == "Completed"
         assert Decimal(comp_res.data["produced_quantity"]) == Decimal("98.0000")
+
+    def test_production_order_delete_guards_active_and_completed_orders(self):
+        """Draft orders can be deleted, while In Production or Completed orders are blocked with 400."""
+        self.client.force_authenticate(user=self.mfg_user)
+        draft = ProductionOrder.objects.create(
+            code="PRD-DEL-DRAFT",
+            product=self.fg_card,
+            bom=self.bom,
+            order_date="2026-09-29",
+            batch_number="B-DRAFT",
+            planned_quantity=Decimal("10.0000"),
+            status="Draft",
+        )
+        active = ProductionOrder.objects.create(
+            code="PRD-DEL-ACTIVE",
+            product=self.fg_card,
+            bom=self.bom,
+            order_date="2026-09-29",
+            batch_number="B-ACTIVE",
+            planned_quantity=Decimal("10.0000"),
+            status="In Production",
+        )
+
+        blocked = self.client.delete(f"/api/v1/manufacturing/orders/{active.code}/")
+        assert blocked.status_code == status.HTTP_400_BAD_REQUEST
+        assert self.client.delete(f"/api/v1/manufacturing/orders/{draft.code}/").status_code == status.HTTP_204_NO_CONTENT

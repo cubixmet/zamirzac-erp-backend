@@ -8,6 +8,8 @@ from apps.sales.models import (
     Lead,
     Quotation,
     QuotationLine,
+    QuotationTemplate,
+    QuotationTemplateLine,
     SalesFollowUp,
     SalesInvoice,
     SalesInvoiceLine,
@@ -31,6 +33,20 @@ class QuotationAdmin(admin.ModelAdmin):
     search_fields = ("code", "customer__name", "terms", "notes")
     inlines = [QuotationLineInline]
     ordering = ("-quotation_date",)
+
+
+class QuotationTemplateLineInline(admin.TabularInline):
+    model = QuotationTemplateLine
+    extra = 1
+    fields = ("item", "description", "quantity", "unit_price", "discount_percentage", "tax_rate")
+
+
+@admin.register(QuotationTemplate)
+class QuotationTemplateAdmin(admin.ModelAdmin):
+    list_display = ("code", "name", "usage_count", "is_active")
+    list_filter = ("is_active",)
+    search_fields = ("code", "name", "description")
+    inlines = [QuotationTemplateLineInline]
 
 
 class SalesOrderLineInline(admin.TabularInline):

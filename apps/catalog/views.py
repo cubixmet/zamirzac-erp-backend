@@ -3,9 +3,9 @@ API views for Category, Unit of Measure, Item, and Bill of Materials (BOM).
 Conforms strictly to frontend contracts in src/data/ops.ts.
 """
 
-from django.db.models import Count, Max, Prefetch, Q, Sum
+from django.db.models import Count, Max, Prefetch, ProtectedError, Q, Sum
 from django.utils import timezone
-from rest_framework import viewsets
+from rest_framework import status, viewsets
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -35,6 +35,22 @@ from apps.common.permissions import HasERPModulePermission
 from apps.common.utils import safe_date_param, safe_int_param
 
 
+def _safe_protected_destroy(viewset, instance, entity_label: str):
+    """Delete a catalog master row or return 400 if items/documents reference it."""
+    try:
+        instance.delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
+    except ProtectedError:
+        return Response(
+            {
+                "error": {
+                    "message": f"Cannot delete {entity_label} '{instance}' because catalog items depend on it."
+                }
+            },
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+
 class CategoryViewSet(viewsets.ModelViewSet):
     """
     CRUD ViewSet for managing product and material categories.
@@ -53,6 +69,9 @@ class CategoryViewSet(viewsets.ModelViewSet):
             qs = qs.filter(name__icontains=q)
         return qs
 
+    def destroy(self, request, *args, **kwargs):
+        return _safe_protected_destroy(self, self.get_object(), "category")
+
 
 class UnitOfMeasureViewSet(viewsets.ModelViewSet):
     """
@@ -64,6 +83,9 @@ class UnitOfMeasureViewSet(viewsets.ModelViewSet):
     serializer_class = UnitOfMeasureSerializer
     permission_classes = [IsAuthenticated, HasERPModulePermission]
     erp_module = "Inventory"
+
+    def destroy(self, request, *args, **kwargs):
+        return _safe_protected_destroy(self, self.get_object(), "unit of measure")
 
 
 class ItemViewSet(TabularExportMixin, viewsets.ModelViewSet):

@@ -6,7 +6,13 @@ Matches frontend DataTable and form field contracts.
 import re
 
 from rest_framework import serializers
-from apps.parties.models import Customer, Supplier, Transporter, SupplierBankAccount
+from apps.parties.models import (
+    Customer,
+    CustomerGroup,
+    Supplier,
+    SupplierBankAccount,
+    Transporter,
+)
 
 
 class CustomerSerializer(serializers.ModelSerializer):
@@ -68,6 +74,132 @@ class CustomerSerializer(serializers.ModelSerializer):
                 )
             return val
         return None
+
+
+class CustomerGroupSerializer(serializers.ModelSerializer):
+    """
+    Serializes CustomerGroup entities with aggregated member count, sales, and outstanding totals.
+    Reads precomputed group metrics from serializer context to avoid N+1 queries.
+    """
+
+    customer_count = serializers.SerializerMethodField()
+    total_sales = serializers.SerializerMethodField()
+    outstanding = serializers.SerializerMethodField()
+    customers = serializers.SerializerMethodField()
+
+    class Meta:
+        model = CustomerGroup
+        fields = [
+            "id",
+            "uuid",
+            "name",
+            "price_list",
+            "payment_terms",
+            "description",
+            "is_active",
+            "customer_count",
+            "total_sales",
+            "outstanding",
+            "customers",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = [
+            "id",
+            "uuid",
+            "customer_count",
+            "total_sales",
+            "outstanding",
+            "customers",
+            "created_at",
+            "updated_at",
+        ]
+
+    def _get_group_stats(self, obj):
+        metrics_map = self.context.get("group_metrics_map")
+        if metrics_map is not None:
+            return metrics_map.get(
+                obj.name.strip().lower(),
+                {
+                    "customer_count": 0,
+                    "total_sales": 0.0,
+                    "outstanding": 0.0,
+                    "customers": [],
+                },
+            )
+        from decimal import Decimal
+        from django.db.models import Sum
+        from apps.sales.models import SalesInvoice
+
+        custs = list(
+            Customer.objects.filter(customer_group__iexact=obj.name, is_active=True)
+            .order_by("name")
+            .values("id", "code", "name")
+        )
+        cust_ids = [c["id"] for c in custs]
+        if not cust_ids:
+            return {
+                "customer_count": 0,
+                "total_sales": 0.0,
+                "outstanding": 0.0,
+                "customers": [],
+            }
+        non_gst = bool(self.context.get("non_gst_mode", False))
+        agg = (
+            SalesInvoice.objects.filter(customer_id__in=cust_ids, is_non_gst=non_gst)
+            .exclude(status="Cancelled")
+            .aggregate(
+                total_sales=Sum("total_amount"),
+                outstanding=Sum("balance_amount"),
+            )
+        )
+        return {
+            "customer_count": len(custs),
+            "total_sales": float(agg["total_sales"] or Decimal("0.00")),
+            "outstanding": float(agg["outstanding"] or Decimal("0.00")),
+            "customers": custs,
+        }
+
+    def get_customer_count(self, obj):
+        return self._get_group_stats(obj)["customer_count"]
+
+    def get_total_sales(self, obj):
+        return self._get_group_stats(obj)["total_sales"]
+
+    def get_outstanding(self, obj):
+        return self._get_group_stats(obj)["outstanding"]
+
+    def get_customers(self, obj):
+        return self._get_group_stats(obj)["customers"]
+
+    def validate_name(self, value):
+        cleaned = (value or "").strip()
+        if not cleaned:
+            raise serializers.ValidationError("Group name is required.")
+        qs = CustomerGroup.objects.filter(name__iexact=cleaned)
+        if self.instance:
+            qs = qs.exclude(pk=self.instance.pk)
+        if qs.exists():
+            raise serializers.ValidationError(
+                f"A customer group named '{cleaned}' already exists."
+            )
+        return cleaned
+
+    def validate_price_list(self, value):
+        cleaned = (value or "").strip()
+        return cleaned or "Standard"
+
+    def update(self, instance, validated_data):
+        from django.db import transaction
+
+        old_name = instance.name
+        with transaction.atomic():
+            updated = super().update(instance, validated_data)
+            if updated.name != old_name:
+                Customer.objects.filter(customer_group__iexact=old_name).update(
+                    customer_group=updated.name
+                )
+        return updated
 
 
 class SupplierSerializer(serializers.ModelSerializer):

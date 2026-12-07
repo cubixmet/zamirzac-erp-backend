@@ -19,6 +19,7 @@ from apps.hr.models import (
     LeaveType,
     PayrollRun,
     PayrollSlip,
+    SalaryRevision,
     TravelClaim,
 )
 
@@ -142,3 +143,10 @@ class TravelClaimAdmin(admin.ModelAdmin):
     list_display = ("code", "employee", "claim_date", "from_location", "to_location", "km", "allowance", "status", "vehicle")
     list_filter = ("status", "vehicle")
     search_fields = ("code", "employee__name", "from_location", "to_location")
+
+
+@admin.register(SalaryRevision)
+class SalaryRevisionAdmin(admin.ModelAdmin):
+    list_display = ("employee", "effective_date", "change_type", "previous_gross", "new_gross", "approved_by")
+    list_filter = ("change_type", "effective_date")
+    search_fields = ("employee__name", "employee__code", "reason")

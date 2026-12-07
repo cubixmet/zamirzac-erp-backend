@@ -557,5 +557,85 @@ class TestHRModelsAndAPIs:
         assert new_res.data["account_number_masked"] == "•••• •••• 1234"
         assert Employee.objects.get(pk=emp_id).account_number == "998877661234"
 
+    def test_welcome_email_deduplicates_burst_sends(self, hr_setup, monkeypatch):
+        """
+        Rapid duplicate resend-welcome calls within the cooldown window must send
+        only a single email and must not overwrite the user's password.
+        """
+        from django.core.cache import cache
+
+        cache.clear()
+        sent_calls = []
+
+        def fake_send_welcome(employee, raw_password, frontend_url=None, request_user=None):
+            sent_calls.append((employee.email, raw_password))
+            return {"success": True, "recipient": employee.email}
+
+        monkeypatch.setattr("apps.hr.views.send_employee_welcome_email", fake_send_welcome)
+        monkeypatch.setattr(
+            "apps.hr.services.email_notifications.send_employee_welcome_email",
+            fake_send_welcome,
+        )
+
+        emp = Employee.objects.create(
+            code="EMP-DEDUPE",
+            name="Dedupe Emp",
+            email="dedupe_emp@zamirzac.com",
+            department=hr_setup["dept"],
+            designation=hr_setup["desig"],
+            gross_salary=40000,
+            basic_salary=20000,
+        )
+
+        client = APIClient()
+        client.force_authenticate(user=hr_setup["admin_user"])
+
+        first = client.post(f"/api/v1/hr/employees/{emp.id}/resend-welcome/")
+        assert first.status_code == 200
+        assert len(sent_calls) == 1
+
+        user = User.objects.get(email="dedupe_emp@zamirzac.com")
+        first_hash = user.password
+
+        second = client.post(f"/api/v1/hr/employees/{emp.id}/resend-welcome/")
+        assert second.status_code == 429
+
+        sys_admin = User.objects.create_superuser(
+            email="sysadmin_dedupe@zamirzac.com",
+            name="Sys Admin",
+            password="Password123!",
+        )
+        client.force_authenticate(user=sys_admin)
+        third = client.post(f"/api/v1/users/{user.id}/resend-welcome/")
+        assert third.status_code == 429
+        assert len(sent_calls) == 1
+
+        user.refresh_from_db()
+        assert user.password == first_hash
+
+        # AuditLog fallback also blocks a resend within cooldown even if cache is empty
+        from apps.core.models import AuditLog
+
+        cache.clear()
+        emp2 = Employee.objects.create(
+            code="EMP-DEDUPE2",
+            name="Dedupe Emp 2",
+            email="dedupe_audit@zamirzac.com",
+            department=hr_setup["dept"],
+            designation=hr_setup["desig"],
+            gross_salary=40000,
+            basic_salary=20000,
+        )
+        AuditLog.objects.create(
+            action="Welcome Email Sent",
+            module="HR",
+            record=emp2.code,
+            description="Welcome email with credentials dispatched to dedupe_audit@zamirzac.com",
+        )
+        client.force_authenticate(user=hr_setup["admin_user"])
+        fourth = client.post(f"/api/v1/hr/employees/{emp2.id}/resend-welcome/")
+        assert fourth.status_code == 429
+        assert len(sent_calls) == 1
+
 
 

@@ -202,3 +202,53 @@ def test_gstr1_csv_sanitizes_formulas_and_preserves_negative_numbers():
     assert ",-500.00,-45.00,-45.00,0.00,-90.00,-590.00" in csv_text
     assert "'-500.00" not in csv_text
     assert sanitize_csv_filename('pb_../"bad\r\n.csv') == "bad_.csv"
+
+
+@pytest.mark.django_db
+def test_gstr_send_email_endpoint_and_history(gst_test_setup):
+    """POST /api/v1/finance/gstr/send-email/ sends Excel attachment & records AuditLog history."""
+    from rest_framework.test import APIClient
+
+    client = APIClient()
+    user = gst_test_setup["user"]
+    client.force_authenticate(user=user)
+    mail.outbox.clear()
+
+    # Role without Export permission is rejected cleanly with 403
+    denied_res = client.post(
+        "/api/v1/finance/gstr/send-email/",
+        {
+            "year": gst_test_setup["year"],
+            "month": gst_test_setup["month"],
+            "report_type": "gstr3b",
+            "recipients": ["ca@auditfirm.in"],
+            "body": "Monthly GST summary attached.",
+        },
+        format="json",
+    )
+    assert denied_res.status_code == 403
+
+    # Grant Export permission and retry
+    user.role.matrix["GST"]["Export"] = True
+    user.role.save(update_fields=["matrix"])
+
+    post_res = client.post(
+        "/api/v1/finance/gstr/send-email/",
+        {
+            "year": gst_test_setup["year"],
+            "month": gst_test_setup["month"],
+            "report_type": "gstr3b",
+            "recipients": ["ca@auditfirm.in"],
+            "body": "Monthly GST summary attached.",
+        },
+        format="json",
+    )
+    assert post_res.status_code == 200
+    assert post_res.json()["success"] is True
+    assert len(mail.outbox) == 1
+    assert mail.outbox[0].to == ["ca@auditfirm.in"]
+    assert any(fname.endswith(".xlsx") for fname, _, _ in mail.outbox[0].attachments)
+
+    hist_res = client.get("/api/v1/finance/gstr/send-email/")
+    assert hist_res.status_code == 200
+    assert len(hist_res.json()) >= 1

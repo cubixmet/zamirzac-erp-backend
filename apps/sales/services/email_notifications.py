@@ -655,3 +655,102 @@ def send_batch_payment_reminders(
         "results": results,
     }
 
+
+def send_quotation_email(quotation, recipient_email=None, custom_subject=None, custom_message=None, request_user=None):
+    """
+    Sends a branded Quotation HTML + plain-text email to the customer and
+    transitions Draft -> Sent when dispatched successfully.
+    """
+    email = recipient_email or getattr(quotation.customer, "email", None)
+    if not email:
+        return {
+            "success": False,
+            "error": "CUSTOMER_NO_EMAIL",
+            "message": f"Customer '{getattr(quotation.customer, 'name', 'Unknown')}' has no email address configured.",
+        }
+
+    company_name = getattr(settings, "COMPANY_NAME", "Zamirzac Solutions")
+    from_email = getattr(settings, "DEFAULT_FROM_EMAIL", "no-reply@zamirzac.com")
+    subject = custom_subject or f"Quotation {quotation.code} from {company_name}"
+
+    lines_html = ""
+    lines_text = ""
+    for idx, line in enumerate(quotation.lines.all(), 1):
+        item_title = getattr(line.item, "name", line.description or f"Item #{idx}")
+        qty = line.quantity
+        rate = format_inr(line.unit_price)
+        total = format_inr(getattr(line, "line_total", 0))
+        lines_html += f"""
+        <tr style="border-bottom: 1px solid #e2e8f0;">
+            <td style="padding: 8px; font-size: 13px; color: #1e293b;">{idx}</td>
+            <td style="padding: 8px; font-size: 13px; color: #1e293b;"><strong>{item_title}</strong></td>
+            <td style="padding: 8px; font-size: 13px; color: #1e293b; text-align: center;">{qty}</td>
+            <td style="padding: 8px; font-size: 13px; color: #1e293b; text-align: right;">{rate}</td>
+            <td style="padding: 8px; font-size: 13px; color: #1e293b; text-align: right; font-weight: 600;">{total}</td>
+        </tr>
+        """
+        lines_text += f"{idx}. {item_title} | Qty: {qty} | Rate: {rate} | Total: {total}\n"
+
+    valid_str = str(quotation.valid_till or "30 days")
+    intro = custom_message or f"Please review Quotation <strong>{quotation.code}</strong> valid until {valid_str}."
+    html_content = f"""
+    <!DOCTYPE html>
+    <html><head><meta charset="utf-8"></head>
+    <body style="font-family: Arial, sans-serif; background:#f8fafc; padding:24px; color:#1e293b;">
+      <div style="max-width:640px;margin:0 auto;background:#fff;border:1px solid #e2e8f0;border-radius:8px;overflow:hidden;">
+        <div style="background:#0f172a;padding:20px 24px;color:#fff;">
+          <h2 style="margin:0;font-size:18px;">{company_name}</h2>
+          <p style="margin:4px 0 0;font-size:12px;color:#94a3b8;">Quotation &middot; {quotation.code}</p>
+        </div>
+        <div style="padding:24px;">
+          <p style="margin:0 0 12px;font-size:14px;">Dear {quotation.customer.name},</p>
+          <p style="margin:0 0 16px;font-size:13px;color:#475569;">{intro}</p>
+          <table width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;margin-bottom:16px;">
+            <thead>
+              <tr style="background:#f1f5f9;font-size:12px;text-align:left;">
+                <th style="padding:8px;">#</th><th style="padding:8px;">Item</th><th style="padding:8px;text-align:center;">Qty</th><th style="padding:8px;text-align:right;">Rate</th><th style="padding:8px;text-align:right;">Total</th>
+              </tr>
+            </thead>
+            <tbody>{lines_html}</tbody>
+          </table>
+          <p style="font-size:15px;font-weight:700;text-align:right;margin:0;">Grand Total: {format_inr(quotation.total_amount)}</p>
+          {f'<p style="margin-top:14px;font-size:12px;color:#475569;"><strong>Terms:</strong> {quotation.terms}</p>' if quotation.terms else ''}
+        </div>
+      </div>
+    </body></html>
+    """
+    plain_content = f"Quotation {quotation.code} from {company_name}\nCustomer: {quotation.customer.name}\nValid Until: {valid_str}\n\n{lines_text}\nGrand Total: {format_inr(quotation.total_amount)}"
+
+    recipients = [email]
+    test_recipient = get_safe_test_email_recipient()
+    if test_recipient and test_recipient not in recipients:
+        recipients.append(test_recipient)
+
+    try:
+        msg = EmailMultiAlternatives(subject=subject, body=plain_content, from_email=from_email, to=recipients)
+        msg.attach_alternative(html_content, "text/html")
+        msg.send(fail_silently=False)
+
+        if quotation.status == "Draft":
+            quotation.status = "Sent"
+            quotation.save(update_fields=["status", "updated_at"])
+
+        AuditLog.objects.create(
+            user=request_user if getattr(request_user, "is_authenticated", False) else None,
+            user_name=getattr(request_user, "name", str(request_user)) if request_user else "System",
+            action="QUOTATION_EMAILED",
+            module="Quotations",
+            record=quotation.code,
+            description=f"Quotation {quotation.code} emailed to {email} (dispatched: {', '.join(recipients)})",
+        )
+        return {
+            "success": True,
+            "recipient": email,
+            "dispatched_to": recipients,
+            "status": quotation.status,
+            "message": f"Quotation {quotation.code} emailed to {email}",
+        }
+    except Exception as exc:
+        logger.exception("Failed to send quotation email for %s: %s", quotation.code, exc)
+        return {"success": False, "error": "SMTP_ERROR", "message": f"Failed to send email: {exc}"}
+

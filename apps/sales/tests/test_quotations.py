@@ -310,3 +310,62 @@ class TestQuotations:
         convert_url = reverse("quotation-convert-to-invoice", kwargs={"pk": quote.pk})
         r_convert = self.api_client.post(convert_url, format="json")
         assert r_convert.status_code == status.HTTP_403_FORBIDDEN
+
+    def test_quotation_send_email_convert_order_and_templates_crud(self):
+        """Tests QuotationTemplate CRUD, send-email endpoint, and convert-order endpoint."""
+        from django.core import mail
+
+        self.cust_intra.email = "farook@example.com"
+        self.cust_intra.save(update_fields=["email"])
+        self.api_client.force_authenticate(user=self.quote_user)
+
+        # Create quotation template
+        tpl_res = self.api_client.post(
+            "/api/v1/sales/quotation-templates/",
+            {
+                "name": "Campus ID Bundle",
+                "description": "500 ID cards bundle",
+                "default_terms": "100% advance",
+                "lines": [
+                    {
+                        "item": self.item_card.id,
+                        "quantity": "500.000",
+                        "unit_price": "25.00",
+                        "tax_rate": "18.00",
+                    }
+                ],
+            },
+            format="json",
+        )
+        assert tpl_res.status_code == status.HTTP_201_CREATED
+        assert tpl_res.json()["code"].startswith("QTP-")
+
+        # Create quotation and send email
+        q_res = self.api_client.post(
+            self.list_url,
+            {
+                "customer": self.cust_intra.id,
+                "branch": self.branch_kl.id,
+                "quotation_date": "2026-10-15",
+                "valid_till": "2026-10-30",
+                "status": "Draft",
+                "lines": [{"item": self.item_card.id, "quantity": "10.0000", "unit_price": "100.00", "tax_rate": "18.00"}],
+            },
+            format="json",
+        )
+        assert q_res.status_code == status.HTTP_201_CREATED
+        q_id = q_res.json()["id"]
+
+        mail.outbox.clear()
+        mail_res = self.api_client.post(f"/api/v1/sales/quotations/{q_id}/send-email/", {}, format="json")
+        assert mail_res.status_code == status.HTTP_200_OK
+        assert mail_res.json()["success"] is True
+        assert len(mail.outbox) == 1
+
+        # Convert to Sales Order
+        so_res = self.api_client.post(f"/api/v1/sales/quotations/{q_id}/convert-order/", {}, format="json")
+        assert so_res.status_code == status.HTTP_201_CREATED
+        assert so_res.json()["code"].startswith("SO-")
+        quote = Quotation.objects.get(id=q_id)
+        assert quote.status == "Converted"
+        assert quote.converted_to == so_res.json()["code"]

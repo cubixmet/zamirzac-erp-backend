@@ -104,6 +104,19 @@ class ProductionOrderViewSet(TabularExportMixin, viewsets.ModelViewSet):
         self.check_object_permissions(self.request, obj)
         return obj
 
+    def destroy(self, request, *args, **kwargs):
+        instance = self.get_object()
+        if instance.status in ("In Production", "Completed"):
+            return Response(
+                {
+                    "error": {
+                        "message": f"Cannot delete production order '{instance.code}' because it is '{instance.status}'."
+                    }
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        return super().destroy(request, *args, **kwargs)
+
     @action(detail=True, methods=["post"], url_path="complete")
     def complete(self, request, pk=None):
         """

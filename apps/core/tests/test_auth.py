@@ -160,3 +160,25 @@ class TestAuthentication:
         )
         assert response.status_code == status.HTTP_400_BAD_REQUEST
         assert "error" in response.json()
+
+    def test_assignable_users_accessible_without_settings_permission(self, client):
+        """Any authenticated user (even without Settings permission) can list active assignable staff."""
+        from rest_framework_simplejwt.tokens import RefreshToken
+
+        mfg_role = Role.objects.create(
+            name="Mfg Staff Only",
+            matrix={"Manufacturing": {"View": True, "Create": True}},
+        )
+        mfg_staff = User.objects.create_user(
+            email="mfg_assign@zamirzac.com",
+            name="Mfg Operator",
+            password=self.password,
+            role=mfg_role,
+        )
+        token = str(RefreshToken.for_user(mfg_staff).access_token)
+        response = client.get("/api/v1/users/assignable/", HTTP_AUTHORIZATION=f"Bearer {token}")
+        assert response.status_code == status.HTTP_200_OK
+        rows = response.json()
+        names = [u["name"] for u in rows]
+        assert "Mfg Operator" in names
+        assert all("email" not in u for u in rows)

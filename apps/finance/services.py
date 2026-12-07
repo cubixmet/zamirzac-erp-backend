@@ -1433,4 +1433,97 @@ def get_system_financial_reconciliation():
     }
 
 
+def post_payroll_run_to_gl(
+    payroll_run,
+    *,
+    payment_account: Account | None = None,
+    user=None,
+) -> JournalEntry | None:
+    """
+    Creates and posts an idempotent General Ledger JournalEntry when a PayrollRun
+    transitions to 'Processed':
+      Debit:  Salaries & Wages (5210)         [gross_amount]
+      Credit: Selected Bank/Cash Account      [net_amount]
+      Credit: Statutory & Tax Payables (2140) [deductions_amount] (if > 0)
+    Returns the posted JournalEntry or None when gross_amount <= 0.
+    """
+    gross_amt = Decimal(str(payroll_run.gross_amount or "0.00")).quantize(Decimal("0.01"))
+    net_amt = Decimal(str(payroll_run.net_amount or "0.00")).quantize(Decimal("0.01"))
+    ded_amt = Decimal(str(payroll_run.deductions_amount or "0.00")).quantize(Decimal("0.01"))
+
+    if gross_amt <= Decimal("0.00"):
+        return None
+
+    idem_key = f"PAYROLL-RUN-{payroll_run.id}"
+    with transaction.atomic():
+        existing = JournalEntry.objects.filter(idempotency_key=idem_key).first()
+        if existing:
+            return existing
+
+        t_date = payroll_run.processed_date or timezone.localdate()
+        fy, period = get_or_create_financial_period(t_date, None)
+
+        salary_exp_acct = get_or_create_gl_account("5210", "Salaries & Wages", "Expenses")
+        statutory_acct = get_or_create_gl_account("2140", "Statutory & Tax Payables", "Liabilities")
+        credit_asset_acct = payment_account or get_or_create_gl_account("1120", "Bank Accounts", "Assets")
+
+        # Keep exact double-entry balance if clamping/rounding creates minor variance
+        credit_total = net_amt + ded_amt
+        diff = gross_amt - credit_total
+        if diff != Decimal("0.00"):
+            net_amt = max(Decimal("0.00"), (gross_amt - ded_amt).quantize(Decimal("0.01")))
+            if gross_amt != net_amt + ded_amt:
+                ded_amt = max(Decimal("0.00"), (gross_amt - net_amt).quantize(Decimal("0.01")))
+
+        entry_number = FinanceSequence.next_code("PAY")
+        entry = JournalEntry.objects.create(
+            entry_number=entry_number,
+            entry_type="Payment",
+            date=t_date,
+            fiscal_year=fy,
+            accounting_period=period,
+            status="Draft",
+            narration=(
+                f"Payroll disbursement for {payroll_run.month} ({payroll_run.code}) "
+                f"paid from {credit_asset_acct.code} {credit_asset_acct.name}"
+            ),
+            source_document_type="PayrollRun",
+            source_document_id=payroll_run.id,
+            idempotency_key=idem_key,
+            created_by=user if getattr(user, "is_authenticated", False) else None,
+        )
+
+        JournalEntryLine.objects.create(
+            journal_entry=entry,
+            line_number=1,
+            account=salary_exp_acct,
+            debit_amount=gross_amt,
+            credit_amount=Decimal("0.00"),
+            description=f"Gross salaries for {payroll_run.month} ({payroll_run.total_employees} staff)",
+        )
+        line_no = 2
+        if net_amt > Decimal("0.00"):
+            JournalEntryLine.objects.create(
+                journal_entry=entry,
+                line_number=line_no,
+                account=credit_asset_acct,
+                debit_amount=Decimal("0.00"),
+                credit_amount=net_amt,
+                description=f"Net salary payout via {credit_asset_acct.name}",
+            )
+            line_no += 1
+        if ded_amt > Decimal("0.00"):
+            JournalEntryLine.objects.create(
+                journal_entry=entry,
+                line_number=line_no,
+                account=statutory_acct,
+                debit_amount=Decimal("0.00"),
+                credit_amount=ded_amt,
+                description=f"PF / ESI / PT / TDS statutory deductions ({payroll_run.month})",
+            )
+
+        entry.post(user=user)
+        return entry
+
+
 

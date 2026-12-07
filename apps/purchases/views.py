@@ -721,7 +721,7 @@ class PurchaseBillViewSet(TabularExportMixin, viewsets.ModelViewSet):
             )
             doc_id = doc_obj.id
             if doc_obj.file:
-                doc_url = doc_obj.file.url
+                doc_url = request.build_absolute_uri(doc_obj.file.url)
         except Exception:
             logger.warning("Could not persist extracted CompanyDocument for %s", filename)
 
@@ -754,6 +754,8 @@ class PurchaseBillViewSet(TabularExportMixin, viewsets.ModelViewSet):
                 "document_url": doc_url,
                 "filename": filename,
                 "extracted_text_chars": parsed.get("text_extracted_chars", 0),
+                "ocr_supported": parsed.get("ocr_supported", True),
+                "extraction_warning": parsed.get("extraction_warning"),
             },
             status=status.HTTP_200_OK,
         )

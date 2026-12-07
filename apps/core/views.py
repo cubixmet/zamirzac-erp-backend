@@ -537,14 +537,23 @@ class UserViewSet(viewsets.ModelViewSet):
         user.set_password(raw_password)
         user.save(update_fields=["password"])
 
+        from apps.hr.services.email_notifications import (
+            claim_welcome_email_slot,
+            release_welcome_email_slot,
+        )
+
+        email = (user.email or "").strip().lower()
+        should_send = claim_welcome_email_slot(email)
         frontend_url = request.headers.get("Origin") or getattr(settings, "FRONTEND_URL", "http://localhost:8080")
         employee, email_result = sync_user_to_employee(
             user=user,
             raw_password=raw_password,
             frontend_url=frontend_url,
             request_user=request.user,
-            send_email=True,
+            send_email=should_send,
         )
+        if should_send and (not email_result or not email_result.get("success")):
+            release_welcome_email_slot(email)
 
         headers = self.get_success_headers(serializer.data)
         response_data = UserSerializer(user).data
@@ -604,12 +613,26 @@ class UserViewSet(viewsets.ModelViewSet):
 
     @action(detail=True, methods=["post"], url_path="resend-welcome")
     def resend_welcome(self, request, pk=None):
+        from apps.hr.services.email_notifications import (
+            claim_welcome_email_slot,
+            release_welcome_email_slot,
+        )
+
         user = self.get_object()
         email = (user.email or "").strip().lower()
         if not email or "@" not in email:
             return Response(
                 {"success": False, "error": "User does not have a valid email configured."},
                 status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if not claim_welcome_email_slot(email):
+            return Response(
+                {
+                    "success": False,
+                    "error": "Welcome email was already sent recently. Please wait 60 seconds before resending.",
+                },
+                status=status.HTTP_429_TOO_MANY_REQUESTS,
             )
 
         alphabet = string.ascii_letters + string.digits
@@ -627,6 +650,7 @@ class UserViewSet(viewsets.ModelViewSet):
         )
 
         if not res or not res.get("success"):
+            release_welcome_email_slot(email)
             return Response(
                 {"success": False, "error": res.get("error") if res else "Failed to send welcome email via SMTP."},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -638,6 +662,31 @@ class UserViewSet(viewsets.ModelViewSet):
                 "message": f"Welcome credentials email sent to {email}.",
                 "recipient": email,
             },
+            status=status.HTTP_200_OK,
+        )
+
+    @action(
+        detail=False,
+        methods=["get"],
+        url_path="assignable",
+        permission_classes=[IsAuthenticated],
+    )
+    def assignable(self, request):
+        """
+        Lightweight active-user directory (id + display name + department)
+        for assignment dropdowns across Manufacturing, Quotations, and Operations
+        without exposing Settings-only email/role/permission fields.
+        """
+        active_users = User.objects.filter(is_active=True).order_by("name", "id")
+        return Response(
+            [
+                {
+                    "id": u.id,
+                    "name": (u.name or "").strip() or (u.email.split("@")[0] if u.email else f"User {u.id}"),
+                    "department": u.department or "",
+                }
+                for u in active_users
+            ],
             status=status.HTTP_200_OK,
         )
 
@@ -699,7 +748,7 @@ class BranchViewSet(viewsets.ModelViewSet):
     queryset = Branch.objects.all()
     serializer_class = BranchSerializer
     permission_classes = [IsAuthenticated, HasERPModulePermission]
-    erp_modules = ["Settings", "Inventory", "Purchase", "Sales", "Attendance"]
+    erp_modules = ["Settings", "Inventory", "Purchase", "Sales", "Attendance", "Manufacturing", "Quotations"]
 
     def get_queryset(self):
         qs = super().get_queryset()
@@ -707,6 +756,25 @@ class BranchViewSet(viewsets.ModelViewSet):
         if active_only in ["true", "1", "True"]:
             qs = qs.filter(is_active=True)
         return qs
+
+    def destroy(self, request, *args, **kwargs):
+        from django.db.models import ProtectedError
+
+        instance = self.get_object()
+        try:
+            return super().destroy(request, *args, **kwargs)
+        except ProtectedError:
+            return Response(
+                {
+                    "error": {
+                        "message": (
+                            f"Cannot delete branch '{instance.name}' because warehouse stock, "
+                            "accounting entries, or production orders depend on it. Deactivate the location instead."
+                        )
+                    }
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
 
 class CompanyView(APIView):

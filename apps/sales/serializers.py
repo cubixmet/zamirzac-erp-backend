@@ -17,6 +17,8 @@ from apps.sales.models import (
     Lead,
     Quotation,
     QuotationLine,
+    QuotationTemplate,
+    QuotationTemplateLine,
     SalesAttachment,
     SalesFollowUp,
     SalesInvoice,
@@ -161,6 +163,10 @@ class QuotationSerializer(serializers.ModelSerializer):
     """Serializes quotations with nested lines and atomic total aggregation."""
 
     customer_name = serializers.CharField(source="customer.name", read_only=True)
+    customer_gstin = serializers.CharField(source="customer.gstin", read_only=True)
+    customer_address = serializers.CharField(source="customer.address", read_only=True)
+    customer_email = serializers.CharField(source="customer.email", read_only=True)
+    assigned_owner_name = serializers.CharField(source="assigned_owner.name", read_only=True)
     code = serializers.CharField(required=False, allow_blank=True)
     lines = QuotationLineSerializer(many=True, required=False)
 
@@ -172,11 +178,15 @@ class QuotationSerializer(serializers.ModelSerializer):
             "code",
             "customer",
             "customer_name",
+            "customer_gstin",
+            "customer_address",
+            "customer_email",
             "branch",
             "quotation_date",
             "valid_till",
             "status",
             "assigned_owner",
+            "assigned_owner_name",
             "terms",
             "notes",
             "converted_to",
@@ -1164,6 +1174,7 @@ class SalesAttachmentSerializer(serializers.ModelSerializer):
 
     customer_name = serializers.CharField(source="customer.name", read_only=True)
     invoice_code = serializers.CharField(source="invoice.code", read_only=True)
+    quotation_code = serializers.CharField(source="quotation.code", read_only=True)
     code = serializers.CharField(required=False, allow_blank=True)
 
     class Meta:
@@ -1180,6 +1191,8 @@ class SalesAttachmentSerializer(serializers.ModelSerializer):
             "customer_name",
             "invoice",
             "invoice_code",
+            "quotation",
+            "quotation_code",
             "record_ref",
             "uploaded_by",
             "created_at",
@@ -1298,4 +1311,71 @@ class SalesFollowUpSerializer(serializers.ModelSerializer):
             code = SalesSequence.next_code("FU")
             validated_data["code"] = code
         return super().create(validated_data)
+
+
+class QuotationTemplateLineSerializer(serializers.ModelSerializer):
+    """Serializes item lines within a QuotationTemplate."""
+
+    item_code = serializers.CharField(source="item.code", read_only=True)
+    item_name = serializers.CharField(source="item.name", read_only=True)
+
+    class Meta:
+        model = QuotationTemplateLine
+        fields = [
+            "id",
+            "item",
+            "item_code",
+            "item_name",
+            "description",
+            "quantity",
+            "unit_price",
+            "discount_percentage",
+            "tax_rate",
+        ]
+
+
+class QuotationTemplateSerializer(serializers.ModelSerializer):
+    """Serializes reusable quotation templates with nested catalog item lines."""
+
+    code = serializers.CharField(required=False, allow_blank=True)
+    lines = QuotationTemplateLineSerializer(many=True, required=False)
+
+    class Meta:
+        model = QuotationTemplate
+        fields = [
+            "id",
+            "uuid",
+            "code",
+            "name",
+            "description",
+            "default_terms",
+            "usage_count",
+            "is_active",
+            "lines",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = ["id", "uuid", "created_at", "updated_at"]
+
+    def create(self, validated_data):
+        lines_data = validated_data.pop("lines", [])
+        if not validated_data.get("code"):
+            validated_data["code"] = SalesSequence.next_code("QTP")
+        with transaction.atomic():
+            tpl = QuotationTemplate.objects.create(**validated_data)
+            for ld in lines_data:
+                QuotationTemplateLine.objects.create(template=tpl, **ld)
+            return tpl
+
+    def update(self, instance, validated_data):
+        lines_data = validated_data.pop("lines", None)
+        for attr, val in validated_data.items():
+            setattr(instance, attr, val)
+        with transaction.atomic():
+            instance.save()
+            if lines_data is not None:
+                instance.lines.all().delete()
+                for ld in lines_data:
+                    QuotationTemplateLine.objects.create(template=instance, **ld)
+            return instance
 

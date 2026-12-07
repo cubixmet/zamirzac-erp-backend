@@ -875,11 +875,10 @@ class GstrExportView(APIView):
             return (renderers[0], renderers[0].media_type)
         return super().perform_content_negotiation(request, force=force)
 
-    def get(self, request):
+    def _build_export(self, user, report_type: str, fmt: str, year_param, month_param):
         from apps.finance.gstr_service import compile_monthly_gst_data
         from apps.sales.models import SalesInvoiceLine
 
-        user = request.user
         if not getattr(user, "is_superuser", False):
             role = getattr(user, "role", None)
             matrix = getattr(role, "matrix", {}) if role else {}
@@ -890,10 +889,6 @@ class GstrExportView(APIView):
                     status=status.HTTP_403_FORBIDDEN,
                 )
 
-        report_type = (request.query_params.get("type") or "gstr1").strip().lower()
-        fmt = (request.query_params.get("format") or "csv").strip().lower()
-        year_param = safe_int_param(request.query_params.get("year"))
-        month_param = safe_int_param(request.query_params.get("month"))
         if month_param is not None and not (1 <= month_param <= 12):
             return Response({"error": {"message": "month must be between 1 and 12."}}, status=status.HTTP_400_BAD_REQUEST)
 
@@ -986,6 +981,102 @@ class GstrExportView(APIView):
             )
         except ValueError as exc:
             return Response({"error": {"message": str(exc)}}, status=status.HTTP_400_BAD_REQUEST)
+
+    def get(self, request):
+        report_type = (request.query_params.get("type") or "gstr1").strip().lower()
+        fmt = (request.query_params.get("format") or "csv").strip().lower()
+        year_param = safe_int_param(request.query_params.get("year"))
+        month_param = safe_int_param(request.query_params.get("month"))
+        return self._build_export(request.user, report_type, fmt, year_param, month_param)
+
+
+class GstrSendEmailView(APIView):
+    """
+    Real GSTR report email endpoint and history feed.
+    - GET: returns recent GST email dispatch audit logs.
+    - POST: builds the requested period/type Excel (.xlsx) schedule via export_tabular_response
+      and emails it via Django SMTP / dispatch_monthly_gstr_email.
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def _has_gst_perm(self, user, perm_name: str) -> bool:
+        if getattr(user, "is_superuser", False):
+            return True
+        role = getattr(user, "role", None)
+        matrix = getattr(role, "matrix", {}) if role else {}
+        gst_perms = matrix.get("GST", {}) if isinstance(matrix, dict) else {}
+        return isinstance(gst_perms, dict) and bool(gst_perms.get(perm_name, False))
+
+    def get(self, request):
+        if not self._has_gst_perm(request.user, "View"):
+            return Response(
+                {"error": {"code": "PERMISSION_DENIED", "message": "View permission required for GST."}},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        from apps.core.models import AuditLog
+
+        logs = AuditLog.objects.filter(module="GST", action="GSTR_REPORT_EMAILED").order_by("-timestamp")[:50]
+        return Response(
+            [
+                {
+                    "id": f"GX-{log.id}",
+                    "record": log.record,
+                    "description": log.description,
+                    "by": log.user_name or "System",
+                    "at": log.timestamp.strftime("%d %b %Y, %H:%M") if log.timestamp else "",
+                }
+                for log in logs
+            ],
+            status=status.HTTP_200_OK,
+        )
+
+    def post(self, request):
+        if not self._has_gst_perm(request.user, "Export"):
+            return Response(
+                {"error": {"code": "PERMISSION_DENIED", "message": "Export permission required for GST."}},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        from apps.finance.gstr_service import dispatch_monthly_gstr_email
+
+        data = request.data if isinstance(request.data, dict) else {}
+        report_type = str(data.get("type") or data.get("report_type") or "all").strip().lower()
+        year_param = safe_int_param(data.get("year"))
+        month_param = safe_int_param(data.get("month"))
+        if month_param is not None and not (1 <= month_param <= 12):
+            return Response({"error": {"message": "month must be between 1 and 12."}}, status=status.HTTP_400_BAD_REQUEST)
+
+        recipients = data.get("recipients")
+        custom_subject = str(data.get("subject") or "").strip() or None
+        custom_body = str(data.get("body") or "").strip() or None
+
+        attachments = []
+        if report_type in ("gstr1", "gstr2", "gstr2b", "gstr3b", "summary", "hsn"):
+            export_resp = GstrExportView()._build_export(request.user, report_type, "xlsx", year_param, month_param)
+            if export_resp.status_code == 200:
+                cd = export_resp.get("Content-Disposition", "")
+                fname = f"{report_type.upper()}_report.xlsx"
+                if 'filename="' in cd:
+                    fname = cd.split('filename="', 1)[1].split('"', 1)[0]
+                elif "filename=" in cd:
+                    fname = cd.split("filename=", 1)[1].split(";", 1)[0].strip().strip('"')
+                attachments.append(
+                    (fname, export_resp.content, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+                )
+
+        res = dispatch_monthly_gstr_email(
+            recipient_emails=recipients,
+            year=year_param,
+            month=month_param,
+            request_user=request.user,
+            report_type=report_type,
+            custom_subject=custom_subject,
+            custom_body=custom_body,
+            attachments=attachments or None,
+        )
+        if res.get("success"):
+            return Response(res, status=status.HTTP_200_OK)
+        return Response(res, status=status.HTTP_400_BAD_REQUEST)
 
 
 

@@ -16,6 +16,7 @@ from rest_framework.response import Response
 from apps.common.exports import (
     TabularExportMixin,
     build_document_pdf_response,
+    export_tabular_response,
     fmt_inr_pdf,
     render_gst_voucher_pdf,
 )
@@ -31,6 +32,7 @@ from apps.sales.services.email_notifications import (
     send_batch_payment_reminders,
     send_customer_payment_receipt_email,
     send_payment_reminder_email,
+    send_quotation_email,
     send_sales_invoice_email,
 )
 from apps.sales.tasks import async_send_sales_invoice_email
@@ -40,11 +42,13 @@ from apps.sales.models import (
     CustomerPayment,
     Lead,
     Quotation,
+    QuotationTemplate,
     SalesAttachment,
     SalesFollowUp,
     SalesInvoice,
     SalesInvoiceLine,
     SalesOrder,
+    SalesOrderLine,
     SalesReturn,
     SalesSequence,
 )
@@ -53,6 +57,7 @@ from apps.sales.serializers import (
     CustomerPaymentSerializer,
     LeadSerializer,
     QuotationSerializer,
+    QuotationTemplateSerializer,
     SalesAttachmentSerializer,
     SalesFollowUpSerializer,
     SalesInvoiceSerializer,
@@ -75,7 +80,12 @@ class QuotationViewSet(TabularExportMixin, viewsets.ModelViewSet):
     serializer_class = QuotationSerializer
     permission_classes = [IsAuthenticated, HasERPModulePermission]
     erp_module = "Quotations"
-    action_permissions_map = {"pdf": "View"}
+    action_permissions_map = {
+        "pdf": "View",
+        "send_email": "Edit",
+        "convert_to_invoice": "Create",
+        "convert_to_order": "Create",
+    }
     export_title = "Quotations"
     export_filename = "quotations"
     export_headers = ["Code", "Date", "Valid Until", "Customer", "Status", "Taxable", "Tax", "Total Amount"]
@@ -220,6 +230,101 @@ class QuotationViewSet(TabularExportMixin, viewsets.ModelViewSet):
 
             serializer = SalesInvoiceSerializer(invoice)
             return Response(serializer.data, status=status.HTTP_201_CREATED)
+
+    @action(detail=True, methods=["post"], url_path="send-email")
+    def send_email(self, request, pk=None):
+        """Dispatches the quotation to the customer's email address."""
+        quotation = self.get_object()
+        override_email = request.data.get("email") if isinstance(request.data, dict) else None
+        subject = request.data.get("subject") if isinstance(request.data, dict) else None
+        message = request.data.get("message") if isinstance(request.data, dict) else None
+        res = send_quotation_email(
+            quotation,
+            recipient_email=override_email,
+            custom_subject=subject,
+            custom_message=message,
+            request_user=request.user,
+        )
+        if res.get("success"):
+            return Response(res, status=status.HTTP_200_OK)
+        return Response(res, status=status.HTTP_400_BAD_REQUEST)
+
+    @action(detail=True, methods=["post"], url_path="convert-order")
+    def convert_to_order(self, request, pk=None):
+        """Converts an active/accepted quotation into a SalesOrder."""
+        target = self.get_object()
+        with transaction.atomic():
+            quotation = (
+                Quotation.objects.select_for_update()
+                .select_related("customer", "branch", "assigned_owner")
+                .prefetch_related("lines__item")
+                .get(pk=target.pk)
+            )
+            if quotation.status == "Converted":
+                return Response(
+                    {"error": {"message": f"Quotation {quotation.code} has already been converted to {quotation.converted_to}."}},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if quotation.status in ["Rejected", "Expired"]:
+                return Response(
+                    {"error": {"message": f"Cannot convert quotation in '{quotation.status}' state."}},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            branch_state = quotation.branch.state_code if quotation.branch else None
+            customer_state = quotation.customer.state_code
+            so_code = SalesSequence.next_code("SO")
+            order = SalesOrder.objects.create(
+                code=so_code,
+                customer=quotation.customer,
+                branch=quotation.branch,
+                quotation=quotation,
+                order_date=timezone.now().date(),
+                status="Confirmed",
+                notes=f"Converted from quotation {quotation.code}. {quotation.notes}".strip(),
+            )
+            for q_line in quotation.lines.all():
+                so_line = SalesOrderLine(
+                    order=order,
+                    item=q_line.item,
+                    description=q_line.description,
+                    quantity=q_line.quantity,
+                    unit_price=q_line.unit_price,
+                    discount_percentage=q_line.discount_percentage,
+                    tax_rate=q_line.tax_rate,
+                )
+                so_line.compute_amounts(branch_state, customer_state)
+                so_line.save()
+
+            order.recalculate_totals()
+            order.save()
+            quotation.status = "Converted"
+            quotation.converted_to = order.code
+            quotation.save(update_fields=["status", "converted_to"])
+
+            return Response(SalesOrderSerializer(order).data, status=status.HTTP_201_CREATED)
+
+
+class QuotationTemplateViewSet(viewsets.ModelViewSet):
+    """CRUD ViewSet for reusable quotation item-bundle templates."""
+
+    queryset = QuotationTemplate.objects.prefetch_related("lines__item").all()
+    serializer_class = QuotationTemplateSerializer
+    permission_classes = [IsAuthenticated, HasERPModulePermission]
+    erp_module = "Quotations"
+
+    def get_object(self):
+        queryset = self.filter_queryset(self.get_queryset())
+        lookup = self.kwargs.get(self.lookup_url_kwarg or self.lookup_field)
+        if str(lookup).isdigit():
+            obj = queryset.filter(pk=lookup).first()
+        else:
+            obj = queryset.filter(code__iexact=lookup).first()
+        if not obj:
+            from rest_framework.exceptions import NotFound
+            raise NotFound(f"Quotation template '{lookup}' not found.")
+        self.check_object_permissions(self.request, obj)
+        return obj
 
 
 class SalesOrderViewSet(TabularExportMixin, viewsets.ModelViewSet):
@@ -1127,22 +1232,23 @@ class CreditNoteViewSet(TabularExportMixin, viewsets.ModelViewSet):
 class SalesAttachmentViewSet(viewsets.ModelViewSet):
     """
     CRUD ViewSet for Sales Attachments.
-    Requires Sales module permissions.
+    Requires Sales or Quotations module permissions.
     """
 
     queryset = (
-        SalesAttachment.objects.select_related("customer", "invoice")
+        SalesAttachment.objects.select_related("customer", "invoice", "quotation")
         .all()
     )
     serializer_class = SalesAttachmentSerializer
     permission_classes = [IsAuthenticated, HasERPModulePermission]
-    erp_module = "Sales"
+    erp_modules = ["Sales", "Quotations"]
 
     def get_queryset(self):
         qs = super().get_queryset()
         category = self.request.query_params.get("category")
         customer_id = self.request.query_params.get("customer")
         invoice_id = self.request.query_params.get("invoice")
+        quotation_id = self.request.query_params.get("quotation")
         q = self.request.query_params.get("q")
 
         if category:
@@ -1157,6 +1263,11 @@ class SalesAttachmentViewSet(viewsets.ModelViewSet):
             if parsed_inv is None:
                 return qs.none()
             qs = qs.filter(invoice_id=parsed_inv)
+        if quotation_id:
+            parsed_qt = safe_int_param(quotation_id)
+            if parsed_qt is None:
+                return qs.none()
+            qs = qs.filter(quotation_id=parsed_qt)
         if q:
             qs = qs.filter(
                 Q(code__icontains=q)
@@ -1330,4 +1441,231 @@ class SalesFollowUpViewSet(viewsets.ModelViewSet):
         follow_up.status = "Completed"
         follow_up.save(update_fields=["status", "updated_at"])
         return Response(SalesFollowUpSerializer(follow_up).data)
+
+
+class CrmActivityViewSet(viewsets.ViewSet):
+    """
+    Read-only unified CRM Activity feed combining real Follow-ups, Quotations,
+    Sales Invoices, Customer Payments, and WhatsApp/Email communications.
+    Requires CRM or Sales View permissions.
+    """
+
+    permission_classes = [IsAuthenticated, HasERPModulePermission]
+    erp_modules = ["CRM", "Sales"]
+
+    def perform_content_negotiation(self, request, force=False):
+        if getattr(self, "action", None) == "export":
+            renderers = self.get_renderers()
+            if renderers:
+                return (renderers[0], renderers[0].media_type)
+        return super().perform_content_negotiation(request, force=force)
+
+    @staticmethod
+    def _format_when(dt_or_date) -> tuple[str, str]:
+        if dt_or_date is None:
+            return ("", "")
+        if hasattr(dt_or_date, "hour"):
+            local_dt = timezone.localtime(dt_or_date) if timezone.is_aware(dt_or_date) else dt_or_date
+            return (local_dt.strftime("%d %b %Y, %I:%M %p"), local_dt.isoformat())
+        return (dt_or_date.strftime("%d %b %Y"), dt_or_date.isoformat())
+
+    def _collect_activities(self, request) -> list[dict]:
+        from apps.communication.models import WhatsAppMessage
+        from apps.core.non_gst import request_in_non_gst_mode
+        from apps.parties.models import Customer
+
+        kind_filter = (request.query_params.get("kind") or "").strip()
+        q = (request.query_params.get("q") or "").strip().lower()
+        customer_param = (request.query_params.get("customer") or "").strip()
+        limit = safe_int_param(request.query_params.get("limit")) or 100
+        limit = max(1, min(limit, 200))
+        non_gst = request_in_non_gst_mode(request)
+
+        target_customer = None
+        if customer_param:
+            if customer_param.isdigit():
+                target_customer = Customer.objects.filter(pk=int(customer_param)).first()
+            else:
+                target_customer = Customer.objects.filter(code__iexact=customer_param).first()
+            if target_customer is None:
+                return []
+
+        fetch_cap = limit if not kind_filter else max(limit, 100)
+        items: list[dict] = []
+
+        # 1. Follow-ups (Call, Message, Email, Follow-up)
+        follow_map = {
+            "Call": "Call",
+            "WhatsApp": "Message",
+            "Email": "Email",
+            "Visit": "Follow-up",
+            "Meeting": "Follow-up",
+        }
+        if not kind_filter or kind_filter in ("Call", "Message", "Email", "Follow-up"):
+            fu_qs = SalesFollowUp.objects.select_related("lead", "lead__customer").order_by(
+                "-scheduled_date", "-id"
+            )
+            if target_customer:
+                fu_qs = fu_qs.filter(
+                    Q(lead__customer=target_customer)
+                    | Q(customer__iexact=target_customer.name)
+                )
+            for f in fu_qs[:fetch_cap]:
+                kind = follow_map.get(f.follow_up_type, "Follow-up")
+                if kind_filter and kind != kind_filter:
+                    continue
+                cust_code = (
+                    f.lead.customer.code
+                    if f.lead and f.lead.customer_id
+                    else ""
+                )
+                when, iso = self._format_when(f.created_at or f.scheduled_date)
+                note_part = f": {f.notes}" if f.notes else ""
+                items.append(
+                    {
+                        "id": f"FU-{f.id}",
+                        "kind": kind,
+                        "when": when,
+                        "iso": iso,
+                        "customer": f.customer,
+                        "customerId": cust_code,
+                        "text": f"{f.follow_up_type} ({f.status}){note_part}",
+                        "by": f.assigned or "Sales Team",
+                    }
+                )
+
+        # 2. Quotations
+        if not kind_filter or kind_filter == "Quotation":
+            qt_qs = Quotation.objects.select_related("customer", "assigned_owner").order_by(
+                "-quotation_date", "-id"
+            )
+            if target_customer:
+                qt_qs = qt_qs.filter(customer=target_customer)
+            for qt in qt_qs[:fetch_cap]:
+                when, iso = self._format_when(qt.created_at or qt.quotation_date)
+                items.append(
+                    {
+                        "id": f"QT-{qt.id}",
+                        "kind": "Quotation",
+                        "when": when,
+                        "iso": iso,
+                        "customer": qt.customer.name if qt.customer else "",
+                        "customerId": qt.customer.code if qt.customer else "",
+                        "text": f"Quotation {qt.code} · {qt.status} (₹{qt.total_amount:,.2f})",
+                        "by": qt.assigned_owner.name if qt.assigned_owner else "Sales Team",
+                    }
+                )
+
+        # 3. Sales Invoices
+        if not kind_filter or kind_filter == "Sale":
+            inv_qs = (
+                SalesInvoice.objects.select_related("customer", "salesperson")
+                .filter(is_non_gst=non_gst)
+                .exclude(status="Cancelled")
+                .order_by("-invoice_date", "-id")
+            )
+            if target_customer:
+                inv_qs = inv_qs.filter(customer=target_customer)
+            for inv in inv_qs[:fetch_cap]:
+                when, iso = self._format_when(inv.created_at or inv.invoice_date)
+                items.append(
+                    {
+                        "id": f"INV-{inv.id}",
+                        "kind": "Sale",
+                        "when": when,
+                        "iso": iso,
+                        "customer": inv.customer.name if inv.customer else "",
+                        "customerId": inv.customer.code if inv.customer else "",
+                        "text": f"Invoice {inv.code} · {inv.status} (₹{inv.total_amount:,.2f})",
+                        "by": inv.salesperson.name if inv.salesperson else "Sales Team",
+                    }
+                )
+
+        # 4. Customer Payments
+        if not kind_filter or kind_filter == "Payment":
+            pay_qs = (
+                CustomerPayment.objects.select_related("customer", "invoice")
+                .exclude(status="Bounced")
+                .filter(Q(invoice__isnull=True) | Q(invoice__is_non_gst=non_gst))
+                .order_by("-payment_date", "-id")
+            )
+            if target_customer:
+                pay_qs = pay_qs.filter(customer=target_customer)
+            for p in pay_qs[:fetch_cap]:
+                when, iso = self._format_when(p.created_at or p.payment_date)
+                inv_ref = f" against {p.invoice.code}" if p.invoice else ""
+                items.append(
+                    {
+                        "id": f"PAY-{p.id}",
+                        "kind": "Payment",
+                        "when": when,
+                        "iso": iso,
+                        "customer": p.customer.name if p.customer else "",
+                        "customerId": p.customer.code if p.customer else "",
+                        "text": f"{p.payment_mode} receipt {p.code} (₹{p.amount:,.2f}){inv_ref}",
+                        "by": "Accounts",
+                    }
+                )
+
+        # 5. Outbound / Inbound WhatsApp & Email Communications
+        if not kind_filter or kind_filter in ("Message", "Email"):
+            msg_qs = WhatsAppMessage.objects.select_related("customer").order_by("-created_at", "-id")
+            if target_customer:
+                msg_qs = msg_qs.filter(
+                    Q(customer=target_customer)
+                    | Q(recipient_name__iexact=target_customer.name)
+                )
+            for m in msg_qs[:fetch_cap]:
+                kind = "Message" if m.channel == "WhatsApp" else "Email"
+                if kind_filter and kind != kind_filter:
+                    continue
+                when, iso = self._format_when(m.dispatched_at or m.created_at)
+                doc_part = f" ({m.document_reference})" if m.document_reference else ""
+                items.append(
+                    {
+                        "id": f"MSG-{m.id}",
+                        "kind": kind,
+                        "when": when,
+                        "iso": iso,
+                        "customer": m.customer.name if m.customer else m.recipient_name,
+                        "customerId": m.customer.code if m.customer else "",
+                        "text": f"{m.message_type}{doc_part} · {m.status}",
+                        "by": m.trigger_type or "Communication",
+                    }
+                )
+
+        if q:
+            items = [
+                it
+                for it in items
+                if q in f"{it['text']} {it['customer']} {it['by']} {it['kind']}".lower()
+            ]
+
+        items.sort(key=lambda x: x["iso"] or "", reverse=True)
+        return items[:limit]
+
+    def list(self, request):
+        items = self._collect_activities(request)
+        return Response({"count": len(items), "results": items})
+
+    @action(detail=False, methods=["get"], url_path="export")
+    def export(self, request):
+        fmt = (request.query_params.get("format") or "csv").strip().lower()
+        items = self._collect_activities(request)
+        rows = [
+            [it["when"], it["kind"], it["customer"], it["text"].replace("₹", "Rs. "), it["by"]]
+            for it in items
+        ]
+        try:
+            return export_tabular_response(
+                fmt,
+                title="CRM Activities",
+                subtitle=f"Total records: {len(rows)}",
+                sheet_name="CRM Activities",
+                headers=["When", "Type", "Customer", "Details", "By"],
+                rows=rows,
+                filename_stem="crm_activities",
+            )
+        except ValueError as exc:
+            return Response({"error": {"message": str(exc)}}, status=400)
 

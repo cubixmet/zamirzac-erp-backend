@@ -17,6 +17,7 @@ from apps.hr.models import (
     LeaveType,
     PayrollRun,
     PayrollSlip,
+    SalaryRevision,
     TravelClaim,
 )
 from apps.parties.serializers import (
@@ -172,6 +173,8 @@ class EmployeeSerializer(serializers.ModelSerializer):
             "conveyance",
             "special_allowance",
             "gross_salary",
+            "pf_applicable",
+            "esi_applicable",
             "manager_name",
             "employment_type",
             "vehicle_type",
@@ -438,6 +441,7 @@ class PayrollSlipSerializer(serializers.ModelSerializer):
 
     employee_code = serializers.CharField(source="employee.code", read_only=True)
     employee_name = serializers.CharField(source="employee.name", read_only=True)
+    payroll_run_status = serializers.CharField(source="payroll_run.status", read_only=True)
 
     class Meta:
         model = PayrollSlip
@@ -446,6 +450,7 @@ class PayrollSlipSerializer(serializers.ModelSerializer):
             "uuid",
             "code",
             "payroll_run",
+            "payroll_run_status",
             "employee",
             "employee_code",
             "employee_name",
@@ -477,6 +482,9 @@ class PayrollRunSerializer(serializers.ModelSerializer):
     """Monthly payroll run serializer."""
 
     slips = PayrollSlipSerializer(many=True, read_only=True)
+    payment_account_code = serializers.CharField(source="payment_account.code", read_only=True)
+    payment_account_name = serializers.CharField(source="payment_account.name", read_only=True)
+    journal_entry_number = serializers.CharField(source="journal_entry.entry_number", read_only=True)
 
     class Meta:
         model = PayrollRun
@@ -492,7 +500,38 @@ class PayrollRunSerializer(serializers.ModelSerializer):
             "net_amount",
             "processed_date",
             "processed_by",
+            "payment_account",
+            "payment_account_code",
+            "payment_account_name",
+            "journal_entry",
+            "journal_entry_number",
             "slips",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = ["id", "uuid", "created_at", "updated_at"]
+
+
+class SalaryRevisionSerializer(serializers.ModelSerializer):
+    """Serializes historical salary increment & revision log rows."""
+
+    employee_code = serializers.CharField(source="employee.code", read_only=True)
+    employee_name = serializers.CharField(source="employee.name", read_only=True)
+
+    class Meta:
+        model = SalaryRevision
+        fields = [
+            "id",
+            "uuid",
+            "employee",
+            "employee_code",
+            "employee_name",
+            "effective_date",
+            "change_type",
+            "previous_gross",
+            "new_gross",
+            "reason",
+            "approved_by",
             "created_at",
             "updated_at",
         ]

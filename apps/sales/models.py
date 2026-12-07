@@ -192,6 +192,63 @@ class Quotation(BaseERPModel):
         self.total_amount = total
 
 
+class QuotationTemplate(BaseERPModel):
+    """Reusable item-bundle template for creating customer quotations quickly."""
+
+    code = models.CharField(max_length=30, unique=True, blank=True, db_index=True)
+    name = models.CharField(max_length=200, unique=True)
+    description = models.TextField(blank=True)
+    default_terms = models.TextField(blank=True)
+    usage_count = models.PositiveIntegerField(default=0)
+    is_active = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ["name", "id"]
+        verbose_name = "Quotation Template"
+        verbose_name_plural = "Quotation Templates"
+
+    def __str__(self):
+        return f"{self.code} - {self.name}" if self.code else self.name
+
+
+class QuotationTemplateLine(models.Model):
+    """Item line inside a QuotationTemplate."""
+
+    template = models.ForeignKey(
+        QuotationTemplate, on_delete=models.CASCADE, related_name="lines"
+    )
+    item = models.ForeignKey(
+        "catalog.Item",
+        on_delete=models.PROTECT,
+        related_name="quotation_template_lines",
+    )
+    description = models.CharField(max_length=255, blank=True)
+    quantity = models.DecimalField(
+        max_digits=12, decimal_places=3, validators=[MinValueValidator(Decimal("0.001"))]
+    )
+    unit_price = models.DecimalField(
+        max_digits=12, decimal_places=2, validators=[MinValueValidator(Decimal("0.00"))]
+    )
+    discount_percentage = models.DecimalField(
+        max_digits=5,
+        decimal_places=2,
+        default=Decimal("0.00"),
+        validators=[MinValueValidator(Decimal("0.00")), MaxValueValidator(Decimal("100.00"))],
+    )
+    tax_rate = models.DecimalField(
+        max_digits=5,
+        decimal_places=2,
+        default=Decimal("18.00"),
+        validators=[MinValueValidator(Decimal("0.00")), MaxValueValidator(Decimal("100.00"))],
+    )
+
+    class Meta:
+        ordering = ["id"]
+
+    def __str__(self):
+        return f"{self.template.name} - {self.item.code} ({self.quantity})"
+
+
 class QuotationLine(models.Model):
     """
     Individual product or service item line in a Quotation.
@@ -658,7 +715,6 @@ class SalesInvoice(BaseERPModel):
         self.sgst_amount = sgst
         self.igst_amount = igst
         self.total_amount = total
-
         self.balance_amount = max(
             Decimal("0.00"), self.total_amount - self.received_amount
         )
@@ -965,6 +1021,9 @@ class SalesAttachment(BaseERPModel):
     )
     invoice = models.ForeignKey(
         SalesInvoice, on_delete=models.SET_NULL, null=True, blank=True, related_name="attachments"
+    )
+    quotation = models.ForeignKey(
+        Quotation, on_delete=models.CASCADE, null=True, blank=True, related_name="attachments"
     )
     record_ref = models.CharField(max_length=50, blank=True)
     uploaded_by = models.CharField(max_length=150, default="Admin")
