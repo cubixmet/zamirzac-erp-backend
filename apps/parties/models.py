@@ -46,7 +46,13 @@ class PartySequence(models.Model):
         import time
         from django.db import IntegrityError, OperationalError
 
-        max_retries = 10
+        from django.db import connection
+
+        if connection.vendor == "sqlite":
+            with connection.cursor() as cursor:
+                cursor.execute("PRAGMA busy_timeout = 30000")
+
+        max_retries = 20
         for attempt in range(max_retries):
             try:
                 with transaction.atomic():
