@@ -12,6 +12,7 @@ from apps.hr.views import (
     LeaveTypeViewSet,
     PayrollRunViewSet,
     PayrollSlipViewSet,
+    SalaryRevisionViewSet,
     TravelClaimViewSet,
 )
 
@@ -25,6 +26,7 @@ router.register(r"leave-types", LeaveTypeViewSet, basename="leave-type")
 router.register(r"leaves", LeaveRequestViewSet, basename="leave")
 router.register(r"payroll-runs", PayrollRunViewSet, basename="payroll-run")
 router.register(r"payroll-slips", PayrollSlipViewSet, basename="payroll-slip")
+router.register(r"salary-revisions", SalaryRevisionViewSet, basename="salary-revision")
 router.register(r"travel-claims", TravelClaimViewSet, basename="travel-claim")
 
 urlpatterns = router.urls

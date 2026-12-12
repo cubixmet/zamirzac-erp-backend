@@ -3,22 +3,32 @@ API views for Customer, Supplier, and Transporter management.
 """
 
 from django.db import transaction
+from django.db.models import Sum
 from django.utils import timezone
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
+from apps.common.exports import (
+    TabularExportMixin,
+    build_document_pdf_response,
+    fmt_inr_pdf,
+)
 from apps.common.permissions import CanViewFullBankDetails, HasERPModulePermission
+from apps.common.utils import safe_int_param
 from apps.core.models import AuditLog
+from apps.core.non_gst import request_in_non_gst_mode
 from apps.parties.models import (
     Customer,
+    CustomerGroup,
     Supplier,
     SupplierBankAccount,
     Transporter,
     set_primary_supplier_bank_account,
 )
 from apps.parties.serializers import (
+    CustomerGroupSerializer,
     CustomerSerializer,
     SupplierBankAccountSerializer,
     SupplierSerializer,
@@ -26,7 +36,7 @@ from apps.parties.serializers import (
 )
 
 
-class CustomerViewSet(viewsets.ModelViewSet):
+class CustomerViewSet(TabularExportMixin, viewsets.ModelViewSet):
     """
     CRUD ViewSet for managing customers.
     Requires CRM or Sales permissions.
@@ -36,6 +46,84 @@ class CustomerViewSet(viewsets.ModelViewSet):
     serializer_class = CustomerSerializer
     permission_classes = [IsAuthenticated, HasERPModulePermission]
     erp_modules = ["CRM", "Sales"]
+    action_permissions_map = {"statement_pdf": "View"}
+    export_title = "Customers"
+    export_filename = "customers"
+    export_headers = ["Code", "Name", "Type", "City", "State", "Phone", "Email", "GSTIN", "Credit Limit", "Status"]
+    export_landscape = True
+
+    def get_export_rows(self, queryset):
+        from decimal import Decimal
+
+        return [
+            [
+                c.code,
+                c.name,
+                c.customer_type,
+                c.city or "",
+                c.state or "",
+                c.phone or "",
+                c.email or "",
+                c.gstin or "",
+                c.credit_limit or Decimal("0.00"),
+                c.status,
+            ]
+            for c in queryset
+        ]
+
+    @action(detail=True, methods=["get"], url_path="statement-pdf")
+    def statement_pdf(self, request, pk=None):
+        from decimal import Decimal
+        from django.utils import timezone
+        from apps.core.non_gst import request_in_non_gst_mode
+        from apps.sales.models import SalesInvoice
+
+        cust = self.get_object()
+        non_gst = request_in_non_gst_mode(request)
+        invoices = SalesInvoice.objects.filter(customer=cust, is_non_gst=non_gst).exclude(status="Cancelled").order_by("invoice_date", "id")
+
+        tot_billed = Decimal("0.00")
+        tot_received = Decimal("0.00")
+        tot_balance = Decimal("0.00")
+        rows = []
+        for inv in invoices:
+            total = inv.total_amount or Decimal("0.00")
+            rec = inv.received_amount or Decimal("0.00")
+            bal = inv.balance_amount or Decimal("0.00")
+            tot_billed += total
+            tot_received += rec
+            tot_balance += bal
+            rows.append([inv.code, str(inv.invoice_date), inv.status, fmt_inr_pdf(total), fmt_inr_pdf(rec), fmt_inr_pdf(bal)])
+
+        party_lines = [cust.name]
+        if cust.address or cust.city or cust.state:
+            party_lines.append(", ".join(p for p in [cust.address, cust.city, cust.state] if p))
+        if cust.gstin:
+            party_lines.append(f"GSTIN: {cust.gstin}")
+        if cust.phone or cust.email:
+            party_lines.append(" · ".join(p for p in [cust.phone, cust.email] if p))
+
+        return build_document_pdf_response(
+            doc_title="Customer Statement",
+            doc_number=cust.code,
+            doc_date=str(timezone.localdate()),
+            status_label=cust.status,
+            party_heading="Customer",
+            party_lines=party_lines,
+            meta_pairs=[
+                ("Customer Type", cust.customer_type),
+                ("Credit Limit", fmt_inr_pdf(cust.credit_limit)),
+                ("Invoices Count", str(len(rows))),
+            ],
+            columns=[("Invoice", 1.8, "left"), ("Date", 1.3, "left"), ("Status", 1.2, "left"), ("Total", 1.5, "right"), ("Received", 1.5, "right"), ("Balance", 1.5, "right")],
+            line_rows=rows or [["-", "No active invoices", "-", "-", "-", "-"]],
+            totals_rows=[
+                ("Total Billed", fmt_inr_pdf(tot_billed), False),
+                ("Total Received", fmt_inr_pdf(tot_received), False),
+                ("Outstanding Balance", fmt_inr_pdf(tot_balance), True),
+            ],
+            filename=f"{cust.code}_statement.pdf",
+        )
 
     def get_object(self):
         queryset = self.filter_queryset(self.get_queryset())
@@ -79,7 +167,152 @@ class CustomerViewSet(viewsets.ModelViewSet):
             )
 
 
-class SupplierViewSet(viewsets.ModelViewSet):
+def _build_group_metrics_map(group_names, non_gst_mode: bool):
+    """
+    Bulk-computes customer counts, member summaries, total sales, and outstanding balances
+    for a list of CustomerGroup names using two queries (avoiding N+1 lookups).
+    """
+    from decimal import Decimal
+    from django.db.models import Q
+    from apps.sales.models import SalesInvoice
+
+    normalized_names = [n.strip().lower() for n in group_names if n and n.strip()]
+    metrics = {
+        key: {
+            "customer_count": 0,
+            "total_sales": 0.0,
+            "outstanding": 0.0,
+            "customers": [],
+        }
+        for key in normalized_names
+    }
+    if not normalized_names:
+        return metrics
+
+    name_filter = Q()
+    for n in group_names:
+        if n and n.strip():
+            name_filter |= Q(customer_group__iexact=n.strip())
+
+    matched_customers = list(
+        Customer.objects.filter(name_filter, is_active=True)
+        .order_by("name")
+        .values("id", "code", "name", "customer_group")
+    )
+    if not matched_customers:
+        return metrics
+
+    cust_to_group = {}
+    for c in matched_customers:
+        key = (c["customer_group"] or "").strip().lower()
+        if key in metrics:
+            cust_to_group[c["id"]] = key
+            metrics[key]["customer_count"] += 1
+            metrics[key]["customers"].append(
+                {"id": c["id"], "code": c["code"], "name": c["name"]}
+            )
+
+    if cust_to_group:
+        inv_aggs = (
+            SalesInvoice.objects.filter(
+                customer_id__in=list(cust_to_group.keys()),
+                is_non_gst=non_gst_mode,
+            )
+            .exclude(status="Cancelled")
+            .values("customer_id")
+            .annotate(
+                total_sales=Sum("total_amount"),
+                outstanding=Sum("balance_amount"),
+            )
+        )
+        for row in inv_aggs:
+            key = cust_to_group.get(row["customer_id"])
+            if key in metrics:
+                metrics[key]["total_sales"] += float(
+                    row["total_sales"] or Decimal("0.00")
+                )
+                metrics[key]["outstanding"] += float(
+                    row["outstanding"] or Decimal("0.00")
+                )
+
+    return metrics
+
+
+class CustomerGroupViewSet(TabularExportMixin, viewsets.ModelViewSet):
+    """
+    CRUD ViewSet for Customer Groups (price lists, payment terms, and group reporting).
+    Requires CRM or Sales permissions.
+    """
+
+    queryset = CustomerGroup.objects.all()
+    serializer_class = CustomerGroupSerializer
+    permission_classes = [IsAuthenticated, HasERPModulePermission]
+    erp_modules = ["CRM", "Sales"]
+    export_title = "Customer Groups"
+    export_filename = "customer_groups"
+    export_headers = [
+        "Group",
+        "Customers",
+        "Price List",
+        "Payment Terms",
+        "Total Sales",
+        "Outstanding",
+    ]
+
+    def get_export_rows(self, queryset):
+        non_gst = request_in_non_gst_mode(self.request)
+        metrics_map = _build_group_metrics_map(
+            [g.name for g in queryset], non_gst_mode=non_gst
+        )
+        rows = []
+        for g in queryset:
+            stats = metrics_map.get(g.name.strip().lower(), {})
+            rows.append(
+                [
+                    g.name,
+                    stats.get("customer_count", 0),
+                    g.price_list or "",
+                    g.payment_terms or "",
+                    stats.get("total_sales", 0.0),
+                    stats.get("outstanding", 0.0),
+                ]
+            )
+        return rows
+
+    def get_queryset(self):
+        from django.db.models import Q
+
+        qs = super().get_queryset()
+        q = self.request.query_params.get("q")
+        terms = self.request.query_params.get("payment_terms")
+        if q:
+            qs = qs.filter(Q(name__icontains=q) | Q(price_list__icontains=q))
+        if terms and terms != "all":
+            qs = qs.filter(payment_terms=terms)
+        return qs
+
+    def get_serializer_context(self):
+        ctx = super().get_serializer_context()
+        if not self.request:
+            return ctx
+        non_gst = request_in_non_gst_mode(self.request)
+        ctx["non_gst_mode"] = non_gst
+        if getattr(self, "action", None) == "list":
+            group_names = list(self.filter_queryset(self.get_queryset()).values_list("name", flat=True))
+            ctx["group_metrics_map"] = _build_group_metrics_map(
+                group_names, non_gst_mode=non_gst
+            )
+        return ctx
+
+    def perform_destroy(self, instance):
+        with transaction.atomic():
+            Customer.objects.filter(customer_group__iexact=instance.name).update(
+                customer_group=""
+            )
+            instance.delete()
+
+
+class SupplierViewSet(TabularExportMixin, viewsets.ModelViewSet):
     """
     CRUD ViewSet for managing vendors and suppliers.
     Requires Purchase permissions.
@@ -89,6 +322,27 @@ class SupplierViewSet(viewsets.ModelViewSet):
     serializer_class = SupplierSerializer
     permission_classes = [IsAuthenticated, HasERPModulePermission]
     erp_module = "Purchase"
+    export_title = "Suppliers"
+    export_filename = "suppliers"
+    export_headers = ["Code", "Name", "Category", "City", "State", "Phone", "Email", "GSTIN", "Terms", "Status"]
+    export_landscape = True
+
+    def get_export_rows(self, queryset):
+        return [
+            [
+                s.code,
+                s.name,
+                s.category or "",
+                s.city or "",
+                s.state or "",
+                s.phone or "",
+                s.email or "",
+                s.gstin or "",
+                s.payment_terms,
+                s.status,
+            ]
+            for s in queryset
+        ]
 
     def get_object(self):
         queryset = self.filter_queryset(self.get_queryset())
@@ -218,7 +472,10 @@ class SupplierBankAccountViewSet(viewsets.ModelViewSet):
         q = self.request.query_params.get("q")
 
         if supplier_id:
-            qs = qs.filter(supplier_id=supplier_id)
+            parsed_sup = safe_int_param(supplier_id)
+            if parsed_sup is None:
+                return qs.none()
+            qs = qs.filter(supplier_id=parsed_sup)
         if is_primary is not None:
             if is_primary.lower() in ["true", "1"]:
                 qs = qs.filter(is_primary=True)

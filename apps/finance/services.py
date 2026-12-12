@@ -967,6 +967,7 @@ def post_sales_invoice_to_gl(invoice, user=None) -> JournalEntry | None:
         cgst = invoice.cgst_amount or Decimal("0.00")
         sgst = invoice.sgst_amount or Decimal("0.00")
         igst = invoice.igst_amount or Decimal("0.00")
+        posted_tax = Decimal("0.00")
 
         if cgst > Decimal("0.00") or sgst > Decimal("0.00") or igst > Decimal("0.00"):
             if is_interstate and igst > Decimal("0.00"):
@@ -980,6 +981,7 @@ def post_sales_invoice_to_gl(invoice, user=None) -> JournalEntry | None:
                     description=f"Output IGST on {invoice.code}",
                 )
                 line_num += 1
+                posted_tax += igst
             else:
                 if cgst > Decimal("0.00"):
                     cgst_acct = get_or_create_gl_account("2120", "GST Output Payable", "Liabilities")
@@ -992,6 +994,7 @@ def post_sales_invoice_to_gl(invoice, user=None) -> JournalEntry | None:
                         description=f"Output CGST on {invoice.code}",
                     )
                     line_num += 1
+                    posted_tax += cgst
                 if sgst > Decimal("0.00"):
                     sgst_acct = get_or_create_gl_account("2120", "GST Output Payable", "Liabilities")
                     JournalEntryLine.objects.create(
@@ -1003,6 +1006,7 @@ def post_sales_invoice_to_gl(invoice, user=None) -> JournalEntry | None:
                         description=f"Output SGST on {invoice.code}",
                     )
                     line_num += 1
+                    posted_tax += sgst
         elif tax_total > Decimal("0.00"):
             gst_acct = get_or_create_gl_account("2120", "GST Output Payable", "Liabilities")
             JournalEntryLine.objects.create(
@@ -1013,8 +1017,34 @@ def post_sales_invoice_to_gl(invoice, user=None) -> JournalEntry | None:
                 credit_amount=tax_total,
                 description=f"Output GST on {invoice.code}",
             )
+            line_num += 1
+            posted_tax += tax_total
 
-        # Balance rounding adjustment
+        # Dedicated Round Off GL line when invoice total is rounded from line totals (< 1.00 INR)
+        round_off = (invoice.total_amount or Decimal("0.00")) - (taxable + posted_tax)
+        if round_off != Decimal("0.00") and abs(round_off) < Decimal("1.00"):
+            round_off_acct = get_or_create_gl_account("5290", "Round Off", "Expenses")
+            if round_off > Decimal("0.00"):
+                JournalEntryLine.objects.create(
+                    journal_entry=entry,
+                    line_number=line_num,
+                    account=round_off_acct,
+                    debit_amount=Decimal("0.00"),
+                    credit_amount=round_off,
+                    description=f"Round off adjustment on {invoice.code}",
+                )
+            else:
+                JournalEntryLine.objects.create(
+                    journal_entry=entry,
+                    line_number=line_num,
+                    account=round_off_acct,
+                    debit_amount=abs(round_off),
+                    credit_amount=Decimal("0.00"),
+                    description=f"Round off adjustment on {invoice.code}",
+                )
+            line_num += 1
+
+        # Small sub-paise multi-line tax rounding tolerance fallback
         diff = entry.total_debit - entry.total_credit
         if diff != Decimal("0.00") and abs(diff) <= Decimal("0.05"):
             sales_line = entry.lines.filter(account=sales_acct).first()
@@ -1221,6 +1251,80 @@ def post_purchase_bill_to_gl(bill, user=None) -> JournalEntry | None:
         return entry
 
 
+def post_supplier_bill_payment_to_gl(
+    bill,
+    amount: Decimal,
+    *,
+    payment_date=None,
+    payment_mode: str = "Bank Transfer",
+    reference_number: str = "",
+    bank_account=None,
+    notes: str = "",
+    user=None,
+) -> JournalEntry:
+    """
+    Posts a General Ledger JournalEntry when settling a Posted PurchaseBill:
+    Debit: Sundry Creditors (2110) [amount]
+    Credit: Cash in Hand (1110) / selected BankAccount GL / Bank Accounts (1120) [amount]
+    """
+    pay_amt = Decimal(str(amount)).quantize(Decimal("0.01"))
+    if pay_amt <= Decimal("0.00"):
+        raise ValueError("Supplier payment amount must be positive.")
+
+    with transaction.atomic():
+        t_date = payment_date or timezone.localdate()
+        branch = bill.branch
+        fy, period = get_or_create_financial_period(t_date, branch)
+
+        creditors_acct = get_or_create_gl_account("2110", "Sundry Creditors", "Liabilities")
+        if payment_mode == "Cash":
+            asset_acct = get_or_create_gl_account("1110", "Cash in Hand", "Assets")
+        elif bank_account is not None and getattr(bank_account, "gl_account", None) is not None:
+            asset_acct = bank_account.gl_account
+        else:
+            asset_acct = get_or_create_gl_account("1120", "Bank Accounts", "Assets")
+
+        entry_number = FinanceSequence.next_code("PAY")
+        ref_label = f" ref:{reference_number}" if reference_number else ""
+        entry = JournalEntry.objects.create(
+            entry_number=entry_number,
+            entry_type="Payment",
+            date=t_date,
+            fiscal_year=fy,
+            accounting_period=period,
+            status="Draft",
+            narration=(
+                f"Supplier payment ({payment_mode}{ref_label}) to {bill.supplier.name} "
+                f"against bill {bill.code}"
+            ),
+            source_document_type="PurchaseBillPayment",
+            source_document_id=bill.id,
+            idempotency_key=f"PURCHASE-PAY-{bill.id}-{entry_number}",
+            branch=branch,
+            created_by=user if getattr(user, "is_authenticated", False) else None,
+        )
+
+        JournalEntryLine.objects.create(
+            journal_entry=entry,
+            line_number=1,
+            account=creditors_acct,
+            debit_amount=pay_amt,
+            credit_amount=Decimal("0.00"),
+            description=f"Vendor payable settlement for bill {bill.code}{ref_label}",
+        )
+        JournalEntryLine.objects.create(
+            journal_entry=entry,
+            line_number=2,
+            account=asset_acct,
+            debit_amount=Decimal("0.00"),
+            credit_amount=pay_amt,
+            description=f"Paid via {payment_mode}{ref_label} ({notes})" if notes else f"Paid via {payment_mode}{ref_label}",
+        )
+
+        entry.post(user=user)
+        return entry
+
+
 def get_system_financial_reconciliation():
     """
     Executes a comprehensive, read-only system financial and sub-ledger reconciliation:
@@ -1283,7 +1387,7 @@ def get_system_financial_reconciliation():
     debtor_gl_balance = _get_account_balance("1120")
 
     # 4. Accounts Payable (AP) check
-    ap_bill_unpaid = PurchaseBill.objects.filter(stage="Posted", payment_status__in=["Pending", "Partially Paid"]).aggregate(
+    ap_bill_unpaid = PurchaseBill.objects.filter(stage="Posted", payment_status__in=["Pending", "Partial", "Partially Paid"]).aggregate(
         total=Coalesce(Sum("balance_amount"), Value(Decimal("0.00")), output_field=DecimalField())
     )["total"]
 
@@ -1327,6 +1431,99 @@ def get_system_financial_reconciliation():
             "net_gst_liability": str(output_gst_balance - input_gst_balance),
         },
     }
+
+
+def post_payroll_run_to_gl(
+    payroll_run,
+    *,
+    payment_account: Account | None = None,
+    user=None,
+) -> JournalEntry | None:
+    """
+    Creates and posts an idempotent General Ledger JournalEntry when a PayrollRun
+    transitions to 'Processed':
+      Debit:  Salaries & Wages (5210)         [gross_amount]
+      Credit: Selected Bank/Cash Account      [net_amount]
+      Credit: Statutory & Tax Payables (2140) [deductions_amount] (if > 0)
+    Returns the posted JournalEntry or None when gross_amount <= 0.
+    """
+    gross_amt = Decimal(str(payroll_run.gross_amount or "0.00")).quantize(Decimal("0.01"))
+    net_amt = Decimal(str(payroll_run.net_amount or "0.00")).quantize(Decimal("0.01"))
+    ded_amt = Decimal(str(payroll_run.deductions_amount or "0.00")).quantize(Decimal("0.01"))
+
+    if gross_amt <= Decimal("0.00"):
+        return None
+
+    idem_key = f"PAYROLL-RUN-{payroll_run.id}"
+    with transaction.atomic():
+        existing = JournalEntry.objects.filter(idempotency_key=idem_key).first()
+        if existing:
+            return existing
+
+        t_date = payroll_run.processed_date or timezone.localdate()
+        fy, period = get_or_create_financial_period(t_date, None)
+
+        salary_exp_acct = get_or_create_gl_account("5210", "Salaries & Wages", "Expenses")
+        statutory_acct = get_or_create_gl_account("2140", "Statutory & Tax Payables", "Liabilities")
+        credit_asset_acct = payment_account or get_or_create_gl_account("1120", "Bank Accounts", "Assets")
+
+        # Keep exact double-entry balance if clamping/rounding creates minor variance
+        credit_total = net_amt + ded_amt
+        diff = gross_amt - credit_total
+        if diff != Decimal("0.00"):
+            net_amt = max(Decimal("0.00"), (gross_amt - ded_amt).quantize(Decimal("0.01")))
+            if gross_amt != net_amt + ded_amt:
+                ded_amt = max(Decimal("0.00"), (gross_amt - net_amt).quantize(Decimal("0.01")))
+
+        entry_number = FinanceSequence.next_code("PAY")
+        entry = JournalEntry.objects.create(
+            entry_number=entry_number,
+            entry_type="Payment",
+            date=t_date,
+            fiscal_year=fy,
+            accounting_period=period,
+            status="Draft",
+            narration=(
+                f"Payroll disbursement for {payroll_run.month} ({payroll_run.code}) "
+                f"paid from {credit_asset_acct.code} {credit_asset_acct.name}"
+            ),
+            source_document_type="PayrollRun",
+            source_document_id=payroll_run.id,
+            idempotency_key=idem_key,
+            created_by=user if getattr(user, "is_authenticated", False) else None,
+        )
+
+        JournalEntryLine.objects.create(
+            journal_entry=entry,
+            line_number=1,
+            account=salary_exp_acct,
+            debit_amount=gross_amt,
+            credit_amount=Decimal("0.00"),
+            description=f"Gross salaries for {payroll_run.month} ({payroll_run.total_employees} staff)",
+        )
+        line_no = 2
+        if net_amt > Decimal("0.00"):
+            JournalEntryLine.objects.create(
+                journal_entry=entry,
+                line_number=line_no,
+                account=credit_asset_acct,
+                debit_amount=Decimal("0.00"),
+                credit_amount=net_amt,
+                description=f"Net salary payout via {credit_asset_acct.name}",
+            )
+            line_no += 1
+        if ded_amt > Decimal("0.00"):
+            JournalEntryLine.objects.create(
+                journal_entry=entry,
+                line_number=line_no,
+                account=statutory_acct,
+                debit_amount=Decimal("0.00"),
+                credit_amount=ded_amt,
+                description=f"PF / ESI / PT / TDS statutory deductions ({payroll_run.month})",
+            )
+
+        entry.post(user=user)
+        return entry
 
 
 

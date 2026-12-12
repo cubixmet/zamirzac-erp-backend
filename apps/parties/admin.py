@@ -3,7 +3,15 @@ Django Admin configuration for Parties (Customers, Suppliers, Transporters).
 """
 
 from django.contrib import admin
-from apps.parties.models import Customer, Supplier, Transporter
+from apps.parties.models import Customer, CustomerGroup, Supplier, Transporter
+
+
+@admin.register(CustomerGroup)
+class CustomerGroupAdmin(admin.ModelAdmin):
+    list_display = ("name", "price_list", "payment_terms", "is_active", "created_at")
+    list_filter = ("payment_terms", "is_active")
+    search_fields = ("name", "price_list")
+    ordering = ("name",)
 
 
 @admin.register(Customer)

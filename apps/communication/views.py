@@ -15,7 +15,7 @@ import uuid
 from datetime import timedelta
 from typing import Any
 from django.db.models import Count, Q
-from django.http import HttpResponse, JsonResponse
+from django.http import HttpResponse
 from django.utils import timezone
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
@@ -52,15 +52,18 @@ class WhatsAppWebhookView(APIView):
         token = request.GET.get("hub.verify_token")
         challenge = request.GET.get("hub.challenge")
 
-        configured_token = os.environ.get(
-            "WHATSAPP_WEBHOOK_VERIFY_TOKEN", "zamirzac_meta_wh_verify_2026"
-        )
+        configured_token = (os.environ.get("WHATSAPP_WEBHOOK_VERIFY_TOKEN") or "").strip()
 
-        if mode == "subscribe" and token == configured_token:
+        if (
+            mode == "subscribe"
+            and configured_token
+            and token is not None
+            and hmac.compare_digest(token.encode("utf-8"), configured_token.encode("utf-8"))
+        ):
             logger.info("Meta WhatsApp Webhook subscription verified successfully.")
-            return HttpResponse(challenge, content_type="text/plain", status=200)
+            return HttpResponse(challenge or "", content_type="text/plain", status=200)
 
-        logger.warning("Meta WhatsApp Webhook verification failed. Invalid verify token.")
+        logger.warning("Meta WhatsApp Webhook verification failed.")
         return HttpResponse("Verification token mismatch", status=403)
 
     def post(self, request):
@@ -69,23 +72,25 @@ class WhatsAppWebhookView(APIView):
         Verifies X-Hub-Signature-256 header and updates WhatsAppMessage records.
         """
         raw_body = request.body
-        app_secret = os.environ.get("WHATSAPP_APP_SECRET")
+        app_secret = (os.environ.get("WHATSAPP_APP_SECRET") or "").strip()
 
-        # Validate HMAC signature if app secret is configured
+        # Validate HMAC signature over raw request body bytes whenever app secret is configured
         if app_secret:
-            expected_sig = request.headers.get("X-Hub-Signature-256", "")
-            if expected_sig.startswith("sha256="):
-                computed = "sha256=" + hmac.new(
-                    app_secret.encode("utf-8"), raw_body, hashlib.sha256
-                ).hexdigest()
-                if not hmac.compare_digest(expected_sig, computed):
-                    logger.warning("Webhook HMAC signature validation failed.")
-                    return HttpResponse("Invalid signature", status=401)
+            expected_sig = (request.headers.get("X-Hub-Signature-256") or "").strip()
+            if not expected_sig.startswith("sha256="):
+                logger.warning("Webhook HMAC signature header missing or malformed.")
+                return HttpResponse("Missing or invalid signature", status=401)
+            computed = b"sha256=" + hmac.new(
+                app_secret.encode("utf-8"), raw_body, hashlib.sha256
+            ).hexdigest().encode("ascii")
+            if not hmac.compare_digest(expected_sig.encode("utf-8"), computed):
+                logger.warning("Webhook HMAC signature validation failed.")
+                return HttpResponse("Invalid signature", status=401)
 
         try:
             payload = json.loads(raw_body.decode("utf-8")) if raw_body else {}
-        except Exception as exc:
-            return HttpResponse(f"Malformed JSON: {exc}", status=400)
+        except Exception:
+            return HttpResponse("Malformed JSON", status=400)
 
         # Log webhook for audit & idempotency
         event_id = f"wh_{uuid.uuid4().hex[:16]}"
@@ -109,7 +114,6 @@ class WhatsAppWebhookView(APIView):
                     for stat in statuses:
                         wamid = stat.get("id")
                         raw_status = stat.get("status")  # sent, delivered, read, failed
-                        recipient_id = stat.get("recipient_id")
                         errors = stat.get("errors", [])
 
                         status_map = {
@@ -132,7 +136,7 @@ class WhatsAppWebhookView(APIView):
                             WhatsAppMessage.objects.filter(provider_message_id=wamid).update(**update_kwargs)
                             logger.info("Updated message %s to status %s via webhook.", wamid, mapped_status)
         except Exception as exc:
-            logger.exception("Error processing webhook payload: %s", exc)
+            logger.warning("Error processing webhook payload (%s).", type(exc).__name__)
 
         # Return fast 200 OK to Meta
         return HttpResponse("EVENT_RECEIVED", status=200)
@@ -145,7 +149,13 @@ class WhatsAppMessageViewSet(viewsets.ModelViewSet):
 
     queryset = WhatsAppMessage.objects.select_related("template", "customer").all()
     serializer_class = WhatsAppMessageSerializer
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, HasERPModulePermission]
+    erp_module = "Automation"
+    action_permissions_map = {
+        "retry_message": "Edit",
+        "cancel_message": "Edit",
+        "compose_message": "Create",
+    }
 
     def get_queryset(self):
         qs = super().get_queryset()
@@ -242,7 +252,8 @@ class MessageTemplateViewSet(viewsets.ModelViewSet):
 
     queryset = MessageTemplate.objects.all()
     serializer_class = MessageTemplateSerializer
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, HasERPModulePermission]
+    erp_module = "Automation"
 
 
 class AutomationRuleViewSet(viewsets.ModelViewSet):
@@ -252,7 +263,9 @@ class AutomationRuleViewSet(viewsets.ModelViewSet):
 
     queryset = AutomationRule.objects.select_related("template").all()
     serializer_class = AutomationRuleSerializer
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, HasERPModulePermission]
+    erp_module = "Automation"
+    action_permissions_map = {"toggle_rule": "Edit"}
 
     @action(detail=True, methods=["post"], url_path="toggle")
     def toggle_rule(self, request, pk=None):
@@ -267,7 +280,8 @@ class CommunicationStatsView(APIView):
     Returns aggregated KPI counters and 10-day chart metrics for Communication Dashboard.
     """
 
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, HasERPModulePermission]
+    erp_module = "Automation"
 
     def get(self, request):
         now = timezone.now()

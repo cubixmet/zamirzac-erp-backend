@@ -2,20 +2,28 @@
 API views and ViewSets for authentication, users, roles, branches, and company configuration.
 """
 
+import logging
 import secrets
 import string
+import uuid
 from django.conf import settings
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.signing import BadSignature, SignatureExpired, TimestampSigner
+from django.core.validators import validate_email
 from django.db import connection, models, transaction
-from rest_framework import status, viewsets
+from django.http import FileResponse, Http404
+from rest_framework import mixins, status, viewsets
 from rest_framework.decorators import action
+from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework_simplejwt.tokens import RefreshToken
 from rest_framework_simplejwt.views import TokenObtainPairView
 
+from apps.common.exports import TabularExportMixin
 from apps.common.permissions import HasERPModulePermission
+from apps.common.utils import get_safe_test_email_recipient
 from apps.core.models import AuditLog, Branch, Company, Notification, Role, SystemSetting, User
 from apps.core.non_gst import (
     issue_tokens_for_user,
@@ -32,9 +40,12 @@ from apps.core.serializers import (
     RoleSerializer,
     SystemSettingSerializer,
     UserCreateSerializer,
+    UserProfileUpdateSerializer,
     UserSerializer,
     build_auth_user_payload,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class LogoutView(APIView):
@@ -169,15 +180,10 @@ class UserMeView(APIView):
 
     def patch(self, request):
         user = request.user
-        allowed_fields = ["name", "phone", "department"]
-        fields_to_update = []
-        for f in allowed_fields:
-            if f in request.data:
-                setattr(user, f, request.data[f])
-                fields_to_update.append(f)
-
-        if fields_to_update:
-            user.save(update_fields=fields_to_update)
+        serializer = UserProfileUpdateSerializer(user, data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        if serializer.validated_data:
+            serializer.save()
             try:
                 AuditLog.objects.create(
                     user=user,
@@ -187,8 +193,8 @@ class UserMeView(APIView):
                     record=user.email,
                     description=f"User {user.name} ({user.email}) updated profile information.",
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Failed recording profile update audit log: %s", exc)
 
         return Response(self._payload(request))
 
@@ -403,6 +409,90 @@ def sync_user_to_employee(user, raw_password=None, frontend_url=None, request_us
     return employee, email_result
 
 
+def _actor_matrix(user) -> dict:
+    role = getattr(user, "role", None)
+    matrix = getattr(role, "matrix", None) if role else None
+    return matrix if isinstance(matrix, dict) else {}
+
+
+def _matrix_exceeds_actor(candidate_matrix, actor_matrix: dict) -> bool:
+    """Return True if candidate_matrix grants any permission not present in actor_matrix."""
+    if not isinstance(candidate_matrix, dict):
+        return False
+    for module, actions in candidate_matrix.items():
+        if not isinstance(actions, dict):
+            if actions:
+                return True
+            continue
+        actor_actions = actor_matrix.get(module)
+        if not isinstance(actor_actions, dict):
+            actor_actions = {}
+        for action_name, allowed in actions.items():
+            if isinstance(allowed, dict):
+                actor_sub = actor_actions.get(action_name)
+                actor_sub_map = actor_sub if isinstance(actor_sub, dict) else {}
+                for sub_key, sub_val in allowed.items():
+                    if sub_val and not bool(actor_sub_map.get(sub_key, False)):
+                        return True
+            elif allowed and not bool(actor_actions.get(action_name, False)):
+                return True
+    return False
+
+
+def _role_exceeds_actor(role_obj, actor) -> bool:
+    if role_obj is None or getattr(actor, "is_superuser", False):
+        return False
+    return _matrix_exceeds_actor(getattr(role_obj, "matrix", None), _actor_matrix(actor))
+
+
+def _user_exceeds_actor(target, actor) -> bool:
+    if getattr(actor, "is_superuser", False):
+        return False
+    if getattr(target, "is_superuser", False):
+        return True
+    if getattr(target, "is_staff", False) and not getattr(actor, "is_staff", False):
+        return True
+    return _role_exceeds_actor(getattr(target, "role", None), actor)
+
+
+def _is_active_admin_or_superuser(user) -> bool:
+    if not user or not user.is_active or user.status != "Active":
+        return False
+    if user.is_superuser:
+        return True
+    role = getattr(user, "role", None)
+    return bool(role and (role.name == "Administrator" or role.is_system))
+
+
+def _ensure_not_last_active_admin(target, *, removing_admin_access: bool) -> None:
+    if not removing_admin_access or not _is_active_admin_or_superuser(target):
+        return
+    other_exists = (
+        User.objects.filter(is_active=True, status="Active")
+        .filter(
+            models.Q(is_superuser=True)
+            | models.Q(role__name="Administrator")
+            | models.Q(role__is_system=True)
+        )
+        .exclude(pk=target.pk)
+        .exists()
+    )
+    if not other_exists:
+        raise ValidationError(
+            {"detail": "Cannot delete or deactivate the last remaining active administrator or superuser."}
+        )
+
+
+def _is_truthy_flag(val) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return val != 0
+    if isinstance(val, str):
+        return val.strip().lower() in ("true", "1", "yes")
+    return bool(val)
+
+
 class UserViewSet(viewsets.ModelViewSet):
     """
     CRUD ViewSet for managing user accounts.
@@ -421,8 +511,22 @@ class UserViewSet(viewsets.ModelViewSet):
 
     @transaction.atomic
     def create(self, request, *args, **kwargs):
+        actor = request.user
+        if not getattr(actor, "is_superuser", False):
+            if _is_truthy_flag(request.data.get("is_superuser")):
+                raise PermissionDenied("Only a superuser can grant superuser privileges.")
+            if _is_truthy_flag(request.data.get("is_staff")):
+                raise PermissionDenied("Only a superuser can grant is_staff privileges.")
+
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
+
+        if not getattr(actor, "is_superuser", False):
+            assigned_role = serializer.validated_data.get("role")
+            if _role_exceeds_actor(assigned_role, actor):
+                raise PermissionDenied(
+                    "You cannot assign a system role or a role with permissions exceeding your own."
+                )
 
         raw_password = request.data.get("password")
         if not raw_password:
@@ -433,14 +537,23 @@ class UserViewSet(viewsets.ModelViewSet):
         user.set_password(raw_password)
         user.save(update_fields=["password"])
 
+        from apps.hr.services.email_notifications import (
+            claim_welcome_email_slot,
+            release_welcome_email_slot,
+        )
+
+        email = (user.email or "").strip().lower()
+        should_send = claim_welcome_email_slot(email)
         frontend_url = request.headers.get("Origin") or getattr(settings, "FRONTEND_URL", "http://localhost:8080")
         employee, email_result = sync_user_to_employee(
             user=user,
             raw_password=raw_password,
             frontend_url=frontend_url,
             request_user=request.user,
-            send_email=True,
+            send_email=should_send,
         )
+        if should_send and (not email_result or not email_result.get("success")):
+            release_welcome_email_slot(email)
 
         headers = self.get_success_headers(serializer.data)
         response_data = UserSerializer(user).data
@@ -448,17 +561,78 @@ class UserViewSet(viewsets.ModelViewSet):
         return Response(response_data, status=status.HTTP_201_CREATED, headers=headers)
 
     def perform_update(self, serializer):
+        target = serializer.instance
+        actor = self.request.user
+        if not getattr(actor, "is_superuser", False):
+            if target.pk != actor.pk and _user_exceeds_actor(target, actor):
+                raise PermissionDenied(
+                    "You cannot modify a superuser or a user with higher privileges than your own."
+                )
+            if "is_superuser" in self.request.data and (
+                _is_truthy_flag(self.request.data.get("is_superuser")) != target.is_superuser
+                or _is_truthy_flag(self.request.data.get("is_superuser"))
+            ):
+                raise PermissionDenied("Only a superuser can modify superuser privileges.")
+            if serializer.validated_data.get("is_staff") is True and not target.is_staff:
+                raise PermissionDenied("Only a superuser can grant is_staff privileges.")
+            if target.pk == actor.pk and "role" in serializer.validated_data:
+                if serializer.validated_data["role"] != target.role:
+                    raise PermissionDenied("You cannot change your own role.")
+            if "role" in serializer.validated_data:
+                new_role = serializer.validated_data["role"]
+                if new_role != target.role and _role_exceeds_actor(new_role, actor):
+                    raise PermissionDenied(
+                        "You cannot assign a system role or a role with permissions exceeding your own."
+                    )
+
+        next_active = serializer.validated_data.get("is_active", target.is_active)
+        next_status = serializer.validated_data.get("status", target.status)
+        next_role = serializer.validated_data.get("role", target.role)
+        still_admin = bool(
+            next_active
+            and next_status == "Active"
+            and (
+                target.is_superuser
+                or (next_role and (next_role.name == "Administrator" or next_role.is_system))
+            )
+        )
+        _ensure_not_last_active_admin(target, removing_admin_access=not still_admin)
+
         user = serializer.save()
         sync_user_to_employee(user, send_email=False)
 
+    def destroy(self, request, *args, **kwargs):
+        target = self.get_object()
+        actor = request.user
+        if not getattr(actor, "is_superuser", False) and _user_exceeds_actor(target, actor):
+            raise PermissionDenied(
+                "You cannot delete a superuser or a user with higher privileges than your own."
+            )
+        _ensure_not_last_active_admin(target, removing_admin_access=True)
+        return super().destroy(request, *args, **kwargs)
+
     @action(detail=True, methods=["post"], url_path="resend-welcome")
     def resend_welcome(self, request, pk=None):
+        from apps.hr.services.email_notifications import (
+            claim_welcome_email_slot,
+            release_welcome_email_slot,
+        )
+
         user = self.get_object()
         email = (user.email or "").strip().lower()
         if not email or "@" not in email:
             return Response(
                 {"success": False, "error": "User does not have a valid email configured."},
                 status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if not claim_welcome_email_slot(email):
+            return Response(
+                {
+                    "success": False,
+                    "error": "Welcome email was already sent recently. Please wait 60 seconds before resending.",
+                },
+                status=status.HTTP_429_TOO_MANY_REQUESTS,
             )
 
         alphabet = string.ascii_letters + string.digits
@@ -476,6 +650,7 @@ class UserViewSet(viewsets.ModelViewSet):
         )
 
         if not res or not res.get("success"):
+            release_welcome_email_slot(email)
             return Response(
                 {"success": False, "error": res.get("error") if res else "Failed to send welcome email via SMTP."},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -487,6 +662,31 @@ class UserViewSet(viewsets.ModelViewSet):
                 "message": f"Welcome credentials email sent to {email}.",
                 "recipient": email,
             },
+            status=status.HTTP_200_OK,
+        )
+
+    @action(
+        detail=False,
+        methods=["get"],
+        url_path="assignable",
+        permission_classes=[IsAuthenticated],
+    )
+    def assignable(self, request):
+        """
+        Lightweight active-user directory (id + display name + department)
+        for assignment dropdowns across Manufacturing, Quotations, and Operations
+        without exposing Settings-only email/role/permission fields.
+        """
+        active_users = User.objects.filter(is_active=True).order_by("name", "id")
+        return Response(
+            [
+                {
+                    "id": u.id,
+                    "name": (u.name or "").strip() or (u.email.split("@")[0] if u.email else f"User {u.id}"),
+                    "department": u.department or "",
+                }
+                for u in active_users
+            ],
             status=status.HTTP_200_OK,
         )
 
@@ -502,6 +702,29 @@ class RoleViewSet(viewsets.ModelViewSet):
     permission_classes = [IsAuthenticated, HasERPModulePermission]
     erp_module = "Settings"
 
+    def perform_create(self, serializer):
+        actor = self.request.user
+        if not getattr(actor, "is_superuser", False):
+            if serializer.validated_data.get("is_system"):
+                raise PermissionDenied("Only a superuser can create a system role.")
+            if _matrix_exceeds_actor(serializer.validated_data.get("matrix"), _actor_matrix(actor)):
+                raise PermissionDenied("You cannot create a role with permissions you do not hold.")
+        serializer.save()
+
+    def perform_update(self, serializer):
+        role = serializer.instance
+        actor = self.request.user
+        if not getattr(actor, "is_superuser", False):
+            if role.is_system:
+                raise PermissionDenied("Non-superusers cannot modify system roles.")
+            if serializer.validated_data.get("is_system"):
+                raise PermissionDenied("Only a superuser can mark a role as a system role.")
+            if "matrix" in serializer.validated_data and _matrix_exceeds_actor(
+                serializer.validated_data.get("matrix"), _actor_matrix(actor)
+            ):
+                raise PermissionDenied("You cannot grant permissions you do not hold.")
+        serializer.save()
+
     def destroy(self, request, *args, **kwargs):
         role = self.get_object()
         if role.is_system:
@@ -509,6 +732,10 @@ class RoleViewSet(viewsets.ModelViewSet):
                 {"detail": "System-defined roles cannot be deleted."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        if not getattr(request.user, "is_superuser", False) and _matrix_exceeds_actor(
+            role.matrix, _actor_matrix(request.user)
+        ):
+            raise PermissionDenied("You cannot delete a role with permissions you do not hold.")
         return super().destroy(request, *args, **kwargs)
 
 
@@ -521,7 +748,7 @@ class BranchViewSet(viewsets.ModelViewSet):
     queryset = Branch.objects.all()
     serializer_class = BranchSerializer
     permission_classes = [IsAuthenticated, HasERPModulePermission]
-    erp_modules = ["Settings", "Inventory", "Purchase", "Sales", "Attendance"]
+    erp_modules = ["Settings", "Inventory", "Purchase", "Sales", "Attendance", "Manufacturing", "Quotations"]
 
     def get_queryset(self):
         qs = super().get_queryset()
@@ -529,6 +756,25 @@ class BranchViewSet(viewsets.ModelViewSet):
         if active_only in ["true", "1", "True"]:
             qs = qs.filter(is_active=True)
         return qs
+
+    def destroy(self, request, *args, **kwargs):
+        from django.db.models import ProtectedError
+
+        instance = self.get_object()
+        try:
+            return super().destroy(request, *args, **kwargs)
+        except ProtectedError:
+            return Response(
+                {
+                    "error": {
+                        "message": (
+                            f"Cannot delete branch '{instance.name}' because warehouse stock, "
+                            "accounting entries, or production orders depend on it. Deactivate the location instead."
+                        )
+                    }
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
 
 class CompanyView(APIView):
@@ -718,6 +964,11 @@ class SystemSettingViewSet(viewsets.ModelViewSet):
                 {"detail": "The 'section' parameter is required."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        if not isinstance(data, dict):
+            return Response(
+                {"detail": "The 'data' payload must be a JSON object."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         setting, _ = SystemSetting.objects.update_or_create(
             section=section,
             defaults={"data": data},
@@ -727,6 +978,11 @@ class SystemSettingViewSet(viewsets.ModelViewSet):
     def update(self, request, *args, **kwargs):
         section = self.kwargs.get(self.lookup_field)
         data = request.data.get("data", request.data)
+        if not isinstance(data, dict):
+            return Response(
+                {"detail": "The 'data' payload must be a JSON object."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         setting, _ = SystemSetting.objects.update_or_create(
             section=section,
             defaults={"data": data},
@@ -754,7 +1010,14 @@ class SystemSettingViewSet(viewsets.ModelViewSet):
         password = comm_data.get("smtp_password") or getattr(settings, "EMAIL_HOST_PASSWORD", None)
         from_email = comm_data.get("from_address") or getattr(settings, "DEFAULT_FROM_EMAIL", "info@zamirzac.com")
 
-        recipient = request.data.get("recipient") or getattr(settings, "TEST_EMAIL_RECIPIENT", from_email)
+        recipient = request.data.get("recipient") or get_safe_test_email_recipient() or from_email
+        try:
+            validate_email(str(recipient or "").strip())
+        except DjangoValidationError:
+            return Response(
+                {"success": False, "error": "A valid recipient email address is required."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         try:
             conn = get_connection(
@@ -775,8 +1038,9 @@ class SystemSettingViewSet(viewsets.ModelViewSet):
                 fail_silently=False,
             )
             return Response({"success": True, "recipient": recipient, "message": f"Test email dispatched to {recipient} via {host}:{port}"})
-        except Exception as e:
-            return Response({"success": False, "error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+        except Exception as exc:
+            logger.warning("SMTP test email failed for host %s:%s: %s", host, port, exc)
+            return Response({"success": False, "error": "Failed to send test email via configured SMTP server."}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
     @action(detail=False, methods=["post"], url_path="test-whatsapp")
     def test_whatsapp(self, request):
@@ -944,7 +1208,7 @@ class HealthCheckView(APIView):
         )
 
 
-class AuditLogViewSet(viewsets.ReadOnlyModelViewSet):
+class AuditLogViewSet(TabularExportMixin, viewsets.ReadOnlyModelViewSet):
     """
     Read-only ViewSet for immutable activity audit trail entries.
     Matches frontend src/data/audit.ts.
@@ -952,12 +1216,30 @@ class AuditLogViewSet(viewsets.ReadOnlyModelViewSet):
 
     queryset = AuditLog.objects.select_related("user").all()
     serializer_class = AuditLogSerializer
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, HasERPModulePermission]
+    erp_module = "Settings"
     filterset_fields = ["module", "action"]
     search_fields = ["user_name", "action", "module", "record", "description"]
+    export_title = "Activity & Audit Log"
+    export_filename = "activity_audit_log"
+    export_headers = ["Timestamp", "User", "Module", "Action", "Record", "Description"]
+    export_landscape = True
+
+    def get_export_rows(self, queryset):
+        return [
+            [
+                log.created_at.strftime("%Y-%m-%d %H:%M") if log.created_at else "",
+                log.user_name,
+                log.module,
+                log.action,
+                log.record or "",
+                log.description or "",
+            ]
+            for log in queryset
+        ]
 
 
-class NotificationViewSet(viewsets.ModelViewSet):
+class NotificationViewSet(mixins.DestroyModelMixin, viewsets.ReadOnlyModelViewSet):
     """
     ViewSet for In-App Notifications.
     Supports list, mark-read, mark-all-read, clear-all, and live event alert synchronization.
@@ -989,9 +1271,33 @@ class NotificationViewSet(viewsets.ModelViewSet):
                 pass
         return super().list(request, *args, **kwargs)
 
+    def destroy(self, request, *args, **kwargs):
+        notification = self.get_object()
+        if notification.user_id is None:
+            return Response(
+                {"detail": "Global broadcast notifications cannot be deleted."},
+                status=status.HTTP_405_METHOD_NOT_ALLOWED,
+            )
+        if notification.user_id != request.user.id:
+            return Response(
+                {"detail": "You can only delete your own notifications."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        return super().destroy(request, *args, **kwargs)
+
     @action(detail=True, methods=["post", "patch"], url_path="mark-read")
     def mark_read(self, request, pk=None):
         notification = self.get_object()
+        if notification.user_id is None:
+            return Response(
+                {"detail": "Global broadcast notifications cannot be marked read per user."},
+                status=status.HTTP_405_METHOD_NOT_ALLOWED,
+            )
+        if notification.user_id != request.user.id:
+            return Response(
+                {"detail": "You can only update your own notifications."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
         read_val = request.data.get("read", True)
         if isinstance(read_val, str):
             read_val = read_val.lower() in ["true", "1"]
@@ -1002,14 +1308,16 @@ class NotificationViewSet(viewsets.ModelViewSet):
 
     @action(detail=False, methods=["post"], url_path="mark-all-read")
     def mark_all_read(self, request):
-        qs = self.get_queryset().filter(is_read=False)
+        qs = self.get_queryset().filter(user=request.user, is_read=False)
         updated_count = qs.update(is_read=True)
         return Response({"success": True, "updated_count": updated_count})
 
     @action(detail=False, methods=["post", "delete"], url_path="clear-all")
     def clear_all(self, request):
-        qs = self.get_queryset()
-        deleted_count, _ = qs.delete()
+        # Notification.is_read is a single shared row flag (no per-user read tracking),
+        # so clear_all only removes personal notifications and leaves global broadcasts untouched.
+        personal_qs = Notification.objects.filter(user=request.user)
+        deleted_count, _ = personal_qs.delete()
         return Response({"success": True, "deleted_count": deleted_count})
 
     @action(detail=False, methods=["post"], url_path="sync-alerts")
@@ -1453,6 +1761,23 @@ class CompanyDocumentViewSet(viewsets.ModelViewSet):
     serializer_class = CompanyDocumentSerializer
     permission_classes = [IsAuthenticated, HasERPModulePermission]
     erp_module = "Documents"
+    action_permissions_map = {"download": "View"}
+
+    @action(detail=True, methods=["get"], url_path="download")
+    def download(self, request, pk=None):
+        import os
+        import re
+
+        doc = self.get_object()
+        if not doc.file:
+            raise Http404("Document file not found.")
+        raw_name = (doc.file.name or doc.name or f"document-{doc.pk}").replace("\\", "/")
+        base_name = os.path.basename(raw_name)
+        safe_name = re.sub(r'[\x00-\x1f\x7f"\\/;<>:|?*]+', "_", base_name).replace("..", "_").strip(" ._")
+        filename = safe_name or f"document-{doc.pk}"
+        response = FileResponse(doc.file.open("rb"), as_attachment=True, filename=filename)
+        response["X-Content-Type-Options"] = "nosniff"
+        return response
 
     def get_queryset(self):
         from apps.core.models import CompanyDocument
@@ -1476,9 +1801,12 @@ class CompanyDocumentViewSet(viewsets.ModelViewSet):
 
     def perform_create(self, serializer):
         from django.utils import timezone
-        import time
-        code = f"DOC-{timezone.now().strftime('%Y%m')}-{int(time.time() * 1000) % 10000:04d}"
+
         file_obj = self.request.FILES.get("file")
+        max_doc_bytes = 20 * 1024 * 1024
+        if file_obj and file_obj.size and file_obj.size > max_doc_bytes:
+            raise ValidationError({"file": "Uploaded document exceeds maximum size of 20 MB."})
+        code = f"DOC-{timezone.now().strftime('%Y%m')}-{uuid.uuid4().hex[:8].upper()}"
         size_bytes = file_obj.size if file_obj else 0
         name = serializer.validated_data.get("name")
         if not name and file_obj:
@@ -1489,6 +1817,71 @@ class CompanyDocumentViewSet(viewsets.ModelViewSet):
             size_bytes=size_bytes,
             uploaded_by=self.request.user if self.request.user.is_authenticated else None,
         )
+
+
+class TabularExportView(APIView):
+    """
+    Server-side CSV, Excel (.xlsx), and PDF generator for client-assembled financial
+    statements and report tables. Enforces Export RBAC on the target module.
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        from apps.common.exports import export_tabular_response
+
+        data = request.data if isinstance(request.data, dict) else {}
+        module = str(data.get("module") or "Reports").strip()
+        user = request.user
+        if not getattr(user, "is_superuser", False):
+            role = getattr(user, "role", None)
+            matrix = getattr(role, "matrix", {}) if role else {}
+            mod_perms = matrix.get(module, {}) if isinstance(matrix, dict) else {}
+            if not isinstance(mod_perms, dict) or not mod_perms.get("Export", False):
+                return Response(
+                    {"error": {"code": "PERMISSION_DENIED", "message": f"Export permission required for {module}."}},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+
+        fmt = str(data.get("format") or "csv").strip().lower()
+        title = str(data.get("title") or "ERP Report").strip()[:160]
+        subtitle = str(data.get("subtitle") or "").strip()[:240]
+        filename = str(data.get("filename") or title.lower().replace(" ", "_")).strip()[:100]
+        headers = data.get("headers") or []
+        rows = data.get("rows") or []
+        totals = data.get("totals")
+        landscape_mode = data.get("landscape")
+
+        if not isinstance(headers, list) or not headers or len(headers) > 40:
+            return Response(
+                {"error": {"message": "headers must be a non-empty list of up to 40 columns."}},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if not isinstance(rows, list) or len(rows) > 10000:
+            return Response(
+                {"error": {"message": "rows must be a list of at most 10,000 rows."}},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        clean_headers = [str(h) for h in headers]
+        clean_rows = [list(r) if isinstance(r, (list, tuple)) else [r] for r in rows]
+        clean_totals = list(totals) if isinstance(totals, (list, tuple)) else None
+
+        try:
+            return export_tabular_response(
+                fmt,
+                title=title,
+                subtitle=subtitle,
+                sheet_name=title[:31] or "Report",
+                headers=clean_headers,
+                rows=clean_rows,
+                filename_stem=filename,
+                totals=clean_totals,
+                landscape_mode=landscape_mode if isinstance(landscape_mode, bool) else None,
+            )
+        except ValueError as exc:
+            return Response({"error": {"message": str(exc)}}, status=status.HTTP_400_BAD_REQUEST)
+
 
 
 

@@ -8,11 +8,12 @@ Adheres strictly to AI_DEVELOPMENT_RULES.md.
 import io
 import csv
 import logging
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from datetime import date, timedelta
 from django.conf import settings
 from django.utils import timezone
 from django.core.mail import EmailMultiAlternatives
+from apps.common.utils import sanitize_csv_cell
 from apps.sales.models import SalesInvoice
 from apps.purchases.models import PurchaseBill
 from apps.core.models import AuditLog, SystemSetting
@@ -167,6 +168,10 @@ def compile_monthly_gst_data(year=None, month=None):
     }
 
 
+def _csv_decimal(val) -> Decimal:
+    return Decimal(str(val or 0)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
 def generate_gstr1_csv(sales_rows):
     output = io.StringIO()
     writer = csv.writer(output)
@@ -183,18 +188,19 @@ def generate_gstr1_csv(sales_rows):
         "Total Amount (INR)",
     ])
     for r in sales_rows:
-        writer.writerow([
+        row = [
             r["code"],
             r["party"],
             r["gstin"],
             r["date"],
-            f"{r['taxable']:.2f}",
-            f"{r['cgst']:.2f}",
-            f"{r['sgst']:.2f}",
-            f"{r['igst']:.2f}",
-            f"{r['total_tax']:.2f}",
-            f"{r['total_amount']:.2f}",
-        ])
+            _csv_decimal(r["taxable"]),
+            _csv_decimal(r["cgst"]),
+            _csv_decimal(r["sgst"]),
+            _csv_decimal(r["igst"]),
+            _csv_decimal(r["total_tax"]),
+            _csv_decimal(r["total_amount"]),
+        ]
+        writer.writerow([sanitize_csv_cell(col) for col in row])
     return output.getvalue()
 
 
@@ -206,40 +212,53 @@ def generate_gstr3b_csv(summary_data):
     out = summary_data["outward"]
     inp = summary_data["inward"]
 
-    writer.writerow([
-        "3.1(a)",
-        "Outward Taxable Supplies (Sales)",
-        f"{out['taxable']:.2f}",
-        f"{out['cgst']:.2f}",
-        f"{out['sgst']:.2f}",
-        f"{out['igst']:.2f}",
-        f"{out['tax']:.2f}",
-    ])
-    writer.writerow([
-        "4(A)(5)",
-        "All Other Input Tax Credit (ITC Available)",
-        f"{inp['taxable']:.2f}",
-        f"{inp['cgst']:.2f}",
-        f"{inp['sgst']:.2f}",
-        f"{inp['igst']:.2f}",
-        f"{inp['tax']:.2f}",
-    ])
-    writer.writerow([
-        "5.1",
-        "Net Tax Payable / (Excess Credit)",
-        "0.00",
-        "0.00",
-        "0.00",
-        "0.00",
-        f"{summary_data['net_tax_payable']:.2f}",
-    ])
+    rows = [
+        [
+            "3.1(a)",
+            "Outward Taxable Supplies (Sales)",
+            _csv_decimal(out["taxable"]),
+            _csv_decimal(out["cgst"]),
+            _csv_decimal(out["sgst"]),
+            _csv_decimal(out["igst"]),
+            _csv_decimal(out["tax"]),
+        ],
+        [
+            "4(A)(5)",
+            "All Other Input Tax Credit (ITC Available)",
+            _csv_decimal(inp["taxable"]),
+            _csv_decimal(inp["cgst"]),
+            _csv_decimal(inp["sgst"]),
+            _csv_decimal(inp["igst"]),
+            _csv_decimal(inp["tax"]),
+        ],
+        [
+            "5.1",
+            "Net Tax Payable / (Excess Credit)",
+            Decimal("0.00"),
+            Decimal("0.00"),
+            Decimal("0.00"),
+            Decimal("0.00"),
+            _csv_decimal(summary_data["net_tax_payable"]),
+        ],
+    ]
+    for row in rows:
+        writer.writerow([sanitize_csv_cell(col) for col in row])
     return output.getvalue()
 
 
-def dispatch_monthly_gstr_email(recipient_emails=None, year=None, month=None, request_user=None):
+def dispatch_monthly_gstr_email(
+    recipient_emails=None,
+    year=None,
+    month=None,
+    request_user=None,
+    report_type="all",
+    custom_subject=None,
+    custom_body=None,
+    attachments=None,
+):
     """
     Compiles GSTR-1 & GSTR-3B data and dispatches an automated HTML report
-    with attached CSV schedules to designated CA/Finance recipients.
+    with attached CSV/Excel schedules to designated CA/Finance recipients.
     """
     setting = SystemSetting.objects.filter(section="gst").first()
     setting_data = setting.data if setting and setting.data else {}
@@ -251,18 +270,41 @@ def dispatch_monthly_gstr_email(recipient_emails=None, year=None, month=None, re
         else:
             recipient_emails = ["ca.suresh@menonassociates.in", "finance@zamirzac.com"]
 
+    if isinstance(recipient_emails, str):
+        recipient_emails = [e.strip() for e in recipient_emails.replace(";", ",").split(",") if e.strip()]
+    else:
+        recipient_emails = [str(e).strip() for e in (recipient_emails or []) if str(e).strip()]
+
     if not recipient_emails:
         return {"success": False, "error": "NO_RECIPIENTS", "message": "No recipient emails configured for GST dispatch."}
+
+    send_to = list(recipient_emails)
 
     summary = compile_monthly_gst_data(year, month)
     period = summary["period_label"]
     company_name = getattr(settings, "COMPANY_NAME", "Zamirzac Solutions")
     from_email = getattr(settings, "DEFAULT_FROM_EMAIL", "no-reply@zamirzac.com")
-    subject = f"Monthly Statutory GST Filing Data ({period}) — {company_name}"
+    subject = custom_subject or f"Monthly Statutory GST Filing Data ({period}) — {company_name}"
 
     out = summary["outward"]
     inp = summary["inward"]
     net = summary["net_tax_payable"]
+
+    attached_names = [a[0] for a in (attachments or [])] or [
+        f"GSTR1_{period.replace(' ', '_')}.csv",
+        f"GSTR3B_Summary_{period.replace(' ', '_')}.csv",
+    ]
+    attached_list_html = "<br>".join(
+        f"{idx}. <code>{fname}</code>" for idx, fname in enumerate(attached_names, 1)
+    )
+    intro_note_html = ""
+    if custom_body:
+        import html as html_lib
+        safe_note = "<br>".join(html_lib.escape(line) for line in custom_body.splitlines())
+        intro_note_html = (
+            f'<div style="background:#f1f5f9;padding:12px;border-radius:6px;margin-bottom:16px;'
+            f'font-size:13px;color:#334155;">{safe_note}</div>'
+        )
 
     html_content = f"""
     <!DOCTYPE html>
@@ -281,8 +323,9 @@ def dispatch_monthly_gstr_email(recipient_emails=None, year=None, month=None, re
             <div style="padding: 24px;">
                 <p style="margin: 0 0 16px 0; font-size: 14px;">Dear Chartered Accountant / Finance Team,</p>
                 <p style="margin: 0 0 20px 0; font-size: 13px; color: #475569; line-height: 1.5;">
-                    Please find attached the compiled GSTR-1 outward sales and GSTR-2B input tax credit statements for <strong>{period}</strong> ready for filing reconciliation.
+                    Please find attached the compiled GST return schedule(s) for <strong>{period}</strong> ready for filing reconciliation.
                 </p>
+                {intro_note_html}
 
                 <!-- Summary Cards -->
                 <table width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-bottom: 24px;">
@@ -341,12 +384,11 @@ def dispatch_monthly_gstr_email(recipient_emails=None, year=None, month=None, re
 
                 <div style="background: #f8fafc; border-left: 4px solid #6366f1; padding: 12px; border-radius: 4px; font-size: 12px; color: #475569; margin-bottom: 20px;">
                     <strong>Attached Files:</strong><br>
-                    1. <code>GSTR1_{period.replace(' ', '_')}.csv</code> — Complete invoice-wise outward supplies with customer GSTIN.<br>
-                    2. <code>GSTR3B_Summary_{period.replace(' ', '_')}.csv</code> — Table-wise summary for filing Form GSTR-3B.
+                    {attached_list_html}
                 </div>
 
                 <div style="border-top: 1px solid #e2e8f0; padding-top: 16px; font-size: 11px; color: #94a3b8; text-align: center;">
-                    Generated automatically by {company_name} ERP statutory reporting daemon.
+                    Generated by {company_name} ERP statutory reporting module.
                 </div>
             </div>
         </div>
@@ -354,19 +396,19 @@ def dispatch_monthly_gstr_email(recipient_emails=None, year=None, month=None, re
     </html>
     """
 
-    plain_content = f"""
+    plain_content = custom_body or f"""
 MONTHLY GST RETURN SUMMARY: {period}
 {company_name} · GSTIN: 32AXDPN2087L1ZB
 
 Dear Team,
-Attached are the monthly GSTR-1 and GSTR-3B schedules for {period}.
+Attached are the monthly GST return schedules for {period}.
 
 SUMMARY:
 - Outward Taxable Supplies (GSTR-1): {format_inr(out['taxable'])} | Tax: {format_inr(out['tax'])} ({out['count']} invoices)
 - Eligible Input Tax Credit (GSTR-2B): {format_inr(inp['taxable'])} | Tax: {format_inr(inp['tax'])} ({inp['count']} bills)
 - Net Tax Payable (GSTR-3B): {format_inr(net)}
 
-Please review the attached CSV schedules for statutory filing.
+Please review the attached schedules for statutory filing.
     """.strip()
 
     try:
@@ -374,34 +416,40 @@ Please review the attached CSV schedules for statutory filing.
             subject=subject,
             body=plain_content,
             from_email=from_email,
-            to=recipient_emails,
+            to=send_to,
         )
         msg.attach_alternative(html_content, "text/html")
 
-        # Attach CSVs
-        gstr1_csv = generate_gstr1_csv(out["rows"])
-        msg.attach(f"GSTR1_{period.replace(' ', '_')}.csv", gstr1_csv, "text/csv")
+        if attachments:
+            for fname, content, mimetype in attachments:
+                msg.attach(fname, content, mimetype)
+        else:
+            gstr1_csv = generate_gstr1_csv(out["rows"])
+            msg.attach(f"GSTR1_{period.replace(' ', '_')}.csv", gstr1_csv, "text/csv")
 
-        gstr3b_csv = generate_gstr3b_csv(summary)
-        msg.attach(f"GSTR3B_Summary_{period.replace(' ', '_')}.csv", gstr3b_csv, "text/csv")
+            gstr3b_csv = generate_gstr3b_csv(summary)
+            msg.attach(f"GSTR3B_Summary_{period.replace(' ', '_')}.csv", gstr3b_csv, "text/csv")
 
         msg.send(fail_silently=False)
 
-        logger.info("Successfully dispatched monthly GSTR email for %s to %s", period, recipient_emails)
+        logger.info("Successfully dispatched GST email (%s) for %s to %s", report_type, period, send_to)
         AuditLog.objects.create(
             user=request_user if getattr(request_user, "is_authenticated", False) else None,
             user_name=getattr(request_user, "name", str(request_user)) if request_user else "System",
             action="GSTR_REPORT_EMAILED",
             module="GST",
-            record=f"GST-{period}",
-            description=f"Monthly GSTR statements for {period} (Net payable: {format_inr(net)}) emailed to {', '.join(recipient_emails)}",
+            record=f"GST-{report_type.upper()}-{period}",
+            description=f"{report_type.upper()} statements for {period} (Net payable: {format_inr(net)}) emailed to {', '.join(recipient_emails)}",
         )
         return {
             "success": True,
             "period": period,
+            "report_type": report_type,
             "recipients": recipient_emails,
+            "dispatched_to": send_to,
+            "attachments": attached_names,
             "net_tax_payable": str(net),
-            "message": f"Monthly GSTR returns for {period} emailed successfully to {', '.join(recipient_emails)}.",
+            "message": f"GST return email for {period} dispatched successfully to {', '.join(recipient_emails)}.",
         }
     except Exception as exc:
         logger.exception("Failed to dispatch monthly GSTR email for %s: %s", period, exc)

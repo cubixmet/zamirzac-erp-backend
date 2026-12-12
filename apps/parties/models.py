@@ -172,6 +172,48 @@ class Customer(BaseERPModel):
         return f"{self.name} ({self.code})"
 
 
+class CustomerGroup(BaseERPModel):
+    """
+    Logical grouping of customers for price lists, default payment terms, and group reporting.
+    Linked to Customer via group name while keeping Customer.customer_group backwards-compatible.
+    """
+
+    PAYMENT_TERMS_CHOICES = [
+        ("Advance", "Advance"),
+        ("15 days", "15 days"),
+        ("30 days", "30 days"),
+        ("45 days", "45 days"),
+    ]
+
+    name = models.CharField(
+        max_length=100,
+        unique=True,
+        db_index=True,
+        help_text="Unique customer group name (e.g. Schools & Colleges)",
+    )
+    price_list = models.CharField(
+        max_length=100,
+        blank=True,
+        default="Standard",
+        help_text="Price list label applied to customers in this group",
+    )
+    payment_terms = models.CharField(
+        max_length=50,
+        choices=PAYMENT_TERMS_CHOICES,
+        default="30 days",
+        help_text="Default payment terms for this group",
+    )
+    description = models.TextField(blank=True, help_text="Optional group notes")
+
+    class Meta(BaseERPModel.Meta):
+        ordering = ["name"]
+        verbose_name = "Customer Group"
+        verbose_name_plural = "Customer Groups"
+
+    def __str__(self):
+        return self.name
+
+
 class Supplier(BaseERPModel):
     """
     Supplier entity for card materials, ribbons, lanyards, fittings, and consumables.

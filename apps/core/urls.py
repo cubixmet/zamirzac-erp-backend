@@ -20,6 +20,7 @@ from apps.core.views import (
     NotificationViewSet,
     RoleViewSet,
     SystemSettingViewSet,
+    TabularExportView,
     UserMeView,
     UserViewSet,
     CompanyDocumentViewSet,
@@ -52,6 +53,8 @@ urlpatterns = [
     path("dashboard/summary/", DashboardSummaryView.as_view(), name="dashboard_summary"),
     # Company configuration
     path("company/", CompanyView.as_view(), name="company_profile"),
+    # Shared tabular report exporter
+    path("exports/tabular/", TabularExportView.as_view(), name="tabular_export"),
     # System Health Check
     path("health/", HealthCheckView.as_view(), name="health_check"),
     # Router endpoints (Users, Roles, Branches)

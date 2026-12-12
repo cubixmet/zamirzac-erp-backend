@@ -3,6 +3,8 @@ Serializers for HR and Payroll models.
 Matches frontend types in src/data/hr.ts and enforces validation.
 """
 
+import base64
+from django.core.files.base import ContentFile
 from rest_framework import serializers
 
 from apps.hr.models import (
@@ -15,8 +17,67 @@ from apps.hr.models import (
     LeaveType,
     PayrollRun,
     PayrollSlip,
+    SalaryRevision,
     TravelClaim,
 )
+from apps.parties.serializers import (
+    MaskedAccountNumberField,
+    reject_masked_account_number,
+)
+
+MAX_SELFIE_BYTES = 5 * 1024 * 1024  # 5 MB
+
+
+def validate_and_decode_selfie(raw_value, filename_prefix: str = "selfie") -> ContentFile | None:
+    """Validate selfie upload size (<=5 MB) and real image magic bytes (JPEG, PNG, WebP)."""
+    if raw_value is None or raw_value == "":
+        return None
+
+    if hasattr(raw_value, "read"):
+        if getattr(raw_value, "size", 0) > MAX_SELFIE_BYTES:
+            raise serializers.ValidationError("Selfie image exceeds maximum allowed size of 5 MB.")
+        pos = raw_value.tell() if hasattr(raw_value, "tell") else None
+        if hasattr(raw_value, "seek"):
+            raw_value.seek(0)
+        decoded = raw_value.read(MAX_SELFIE_BYTES + 1)
+        if hasattr(raw_value, "seek"):
+            raw_value.seek(pos if pos is not None else 0)
+    elif isinstance(raw_value, str):
+        text = raw_value.strip()
+        if not text:
+            return None
+        b64_str = text
+        if text.startswith("data:"):
+            if "," not in text:
+                raise serializers.ValidationError("Malformed base64 data URI for selfie.")
+            header, b64_str = text.split(",", 1)
+            header_lower = header.lower()
+            if not any(m in header_lower for m in ("image/jpeg", "image/jpg", "image/png", "image/webp")):
+                raise serializers.ValidationError("Unsupported selfie image type. Allowed formats: JPEG, PNG, WebP.")
+        try:
+            decoded = base64.b64decode("".join(b64_str.split()), validate=True)
+        except Exception as exc:
+            raise serializers.ValidationError("Invalid base64 selfie image data.") from exc
+    else:
+        raise serializers.ValidationError("Invalid selfie upload payload.")
+
+    if not decoded:
+        raise serializers.ValidationError("Selfie image cannot be empty.")
+    if len(decoded) > MAX_SELFIE_BYTES:
+        raise serializers.ValidationError("Selfie image exceeds maximum allowed size of 5 MB.")
+
+    if decoded.startswith(b"\xff\xd8\xff"):
+        detected_ext = "jpg"
+    elif decoded.startswith(b"\x89PNG\r\n\x1a\n"):
+        detected_ext = "png"
+    elif len(decoded) >= 12 and decoded[:4] == b"RIFF" and decoded[8:12] == b"WEBP":
+        detected_ext = "webp"
+    else:
+        raise serializers.ValidationError(
+            "Invalid selfie file content. Only genuine JPEG, PNG, and WebP images are allowed."
+        )
+
+    return ContentFile(decoded, name=f"{filename_prefix}.{detected_ext}")
 
 
 class DepartmentSerializer(serializers.ModelSerializer):
@@ -70,6 +131,16 @@ class EmployeeSerializer(serializers.ModelSerializer):
     department_name = serializers.CharField(source="department.name", read_only=True)
     designation_title = serializers.CharField(source="designation.title", read_only=True)
     initials = serializers.CharField(read_only=True)
+    account_number = serializers.CharField(
+        max_length=50,
+        write_only=True,
+        required=False,
+        allow_blank=True,
+    )
+    account_number_masked = MaskedAccountNumberField(
+        source="account_number",
+        read_only=True,
+    )
 
     class Meta:
         model = Employee
@@ -96,11 +167,14 @@ class EmployeeSerializer(serializers.ModelSerializer):
             "uan",
             "bank_name",
             "account_number",
+            "account_number_masked",
             "basic_salary",
             "hra",
             "conveyance",
             "special_allowance",
             "gross_salary",
+            "pf_applicable",
+            "esi_applicable",
             "manager_name",
             "employment_type",
             "vehicle_type",
@@ -111,6 +185,11 @@ class EmployeeSerializer(serializers.ModelSerializer):
             "updated_at",
         ]
         read_only_fields = ["id", "uuid", "initials", "created_at", "updated_at"]
+
+    def validate_account_number(self, value):
+        current = getattr(self.instance, "account_number", None)
+        cleaned = reject_masked_account_number(value, current_value=current)
+        return (cleaned or "").strip()
 
     def to_internal_value(self, data):
         data = data.copy() if hasattr(data, "copy") else dict(data)
@@ -208,6 +287,7 @@ class AttendancePunchSerializer(serializers.Serializer):
     def validate_selfie(self, value):
         if not value or not str(value).strip():
             raise serializers.ValidationError("A live selfie photo is required to punch attendance.")
+        validate_and_decode_selfie(value)
         return value
 
 
@@ -219,6 +299,25 @@ class AttendanceAppealSerializer(serializers.ModelSerializer):
     employee_name = serializers.CharField(source="employee.name", read_only=True)
     department_name = serializers.CharField(source="employee.department.name", read_only=True)
     branch_name = serializers.CharField(source="branch.name", read_only=True)
+
+    def to_internal_value(self, data):
+        data = data.copy() if hasattr(data, "copy") else dict(data)
+        selfie_val = data.get("selfie")
+        if isinstance(selfie_val, str):
+            try:
+                decoded_file = validate_and_decode_selfie(selfie_val, filename_prefix="appeal_selfie")
+            except serializers.ValidationError as exc:
+                raise serializers.ValidationError({"selfie": exc.detail}) from exc
+            if decoded_file is None:
+                data.pop("selfie", None)
+            else:
+                data["selfie"] = decoded_file
+        return super().to_internal_value(data)
+
+    def validate_selfie(self, value):
+        if value:
+            validate_and_decode_selfie(value, filename_prefix="appeal_selfie")
+        return value
 
     class Meta:
         model = AttendanceAppeal
@@ -342,6 +441,7 @@ class PayrollSlipSerializer(serializers.ModelSerializer):
 
     employee_code = serializers.CharField(source="employee.code", read_only=True)
     employee_name = serializers.CharField(source="employee.name", read_only=True)
+    payroll_run_status = serializers.CharField(source="payroll_run.status", read_only=True)
 
     class Meta:
         model = PayrollSlip
@@ -350,6 +450,7 @@ class PayrollSlipSerializer(serializers.ModelSerializer):
             "uuid",
             "code",
             "payroll_run",
+            "payroll_run_status",
             "employee",
             "employee_code",
             "employee_name",
@@ -381,6 +482,9 @@ class PayrollRunSerializer(serializers.ModelSerializer):
     """Monthly payroll run serializer."""
 
     slips = PayrollSlipSerializer(many=True, read_only=True)
+    payment_account_code = serializers.CharField(source="payment_account.code", read_only=True)
+    payment_account_name = serializers.CharField(source="payment_account.name", read_only=True)
+    journal_entry_number = serializers.CharField(source="journal_entry.entry_number", read_only=True)
 
     class Meta:
         model = PayrollRun
@@ -396,7 +500,38 @@ class PayrollRunSerializer(serializers.ModelSerializer):
             "net_amount",
             "processed_date",
             "processed_by",
+            "payment_account",
+            "payment_account_code",
+            "payment_account_name",
+            "journal_entry",
+            "journal_entry_number",
             "slips",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = ["id", "uuid", "created_at", "updated_at"]
+
+
+class SalaryRevisionSerializer(serializers.ModelSerializer):
+    """Serializes historical salary increment & revision log rows."""
+
+    employee_code = serializers.CharField(source="employee.code", read_only=True)
+    employee_name = serializers.CharField(source="employee.name", read_only=True)
+
+    class Meta:
+        model = SalaryRevision
+        fields = [
+            "id",
+            "uuid",
+            "employee",
+            "employee_code",
+            "employee_name",
+            "effective_date",
+            "change_type",
+            "previous_gross",
+            "new_gross",
+            "reason",
+            "approved_by",
             "created_at",
             "updated_at",
         ]
@@ -453,23 +588,30 @@ class TravelClaimSerializer(serializers.ModelSerializer):
             emp_obj = (
                 Employee.objects.filter(code__iexact=clean_str).first()
                 or Employee.objects.filter(name__iexact=clean_str).first()
-                or Employee.objects.filter(user__username__iexact=clean_str).first()
-                or Employee.objects.filter(user__email__iexact=clean_str).first()
+                or Employee.objects.filter(email__iexact=clean_str).first()
                 or Employee.objects.filter(name__icontains=slug_part).first()
-                or Employee.objects.filter(user__username__icontains=slug_part).first()
             )
             if not emp_obj:
-                request = self.context.get("request")
-                if request and request.user and request.user.is_authenticated:
-                    emp_obj = (
-                        Employee.objects.filter(user=request.user).first()
-                        or Employee.objects.filter(name__iexact=request.user.get_full_name() or request.user.username).first()
-                    )
-            if not emp_obj and Employee.objects.exists():
-                emp_obj = Employee.objects.first()
-
-            if emp_obj:
-                data["employee"] = emp_obj.pk
+                raise serializers.ValidationError(
+                    {"detail": f"No active employee profile found matching '{clean_str}'."}
+                )
+            data["employee"] = emp_obj.pk
+        elif not emp_val:
+            request = self.context.get("request")
+            user = getattr(request, "user", None)
+            emp_obj = None
+            if user and getattr(user, "is_authenticated", False):
+                u_email = str(getattr(user, "email", "") or "").strip()
+                u_name = str(getattr(user, "name", "") or "").strip()
+                if u_email:
+                    emp_obj = Employee.objects.filter(email__iexact=u_email, is_active=True).first()
+                if not emp_obj and u_name:
+                    emp_obj = Employee.objects.filter(name__iexact=u_name, is_active=True).first()
+            if not emp_obj:
+                raise serializers.ValidationError(
+                    {"detail": "No active employee profile is linked to your user account."}
+                )
+            data["employee"] = emp_obj.pk
 
         # Sanitize coordinate fields to max 6 decimal places to prevent DecimalField max_digits overflow
         for f in ["start_latitude", "start_longitude", "end_latitude", "end_longitude"]:

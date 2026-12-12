@@ -14,6 +14,8 @@ from apps.finance.views import (
     BankAccountViewSet,
     CashAccountViewSet,
     FiscalYearViewSet,
+    GstrExportView,
+    GstrSendEmailView,
     JournalEntryViewSet,
     PaymentBatchViewSet,
     SystemReconciliationView,
@@ -30,4 +32,6 @@ router.register(r"payment-batches", PaymentBatchViewSet, basename="payment-batch
 
 urlpatterns = [
     path("system-reconciliation/", SystemReconciliationView.as_view(), name="system_reconciliation"),
+    path("gstr/export/", GstrExportView.as_view(), name="gstr_export"),
+    path("gstr/send-email/", GstrSendEmailView.as_view(), name="gstr_send_email"),
 ] + router.urls

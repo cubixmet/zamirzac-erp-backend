@@ -101,6 +101,8 @@ class Employee(BaseERPModel):
     conveyance = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal("0.00"))
     special_allowance = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal("0.00"))
     gross_salary = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal("0.00"))
+    pf_applicable = models.BooleanField(default=True, help_text="Whether 12% Provident Fund deduction applies")
+    esi_applicable = models.BooleanField(default=True, help_text="Whether 0.75% ESI deduction applies when eligible")
 
     manager_name = models.CharField(max_length=150, blank=True)
     employment_type = models.CharField(max_length=20, choices=TYPE_CHOICES, default="Full-time")
@@ -278,6 +280,22 @@ class PayrollRun(BaseERPModel):
     net_amount = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal("0.00"))
     processed_date = models.DateField(null=True, blank=True)
     processed_by = models.CharField(max_length=150, blank=True)
+    payment_account = models.ForeignKey(
+        "finance.Account",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="payroll_runs",
+        help_text="Bank or Cash GL account used to disburse net payroll",
+    )
+    journal_entry = models.ForeignKey(
+        "finance.JournalEntry",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="payroll_runs",
+        help_text="Auto-posted payroll voucher upon processing",
+    )
 
     class Meta:
         ordering = ["-id"]
@@ -368,3 +386,29 @@ class TravelClaim(BaseERPModel):
 
     def __str__(self):
         return f"{self.code} - {self.employee.name} (₹{self.allowance})"
+
+
+class SalaryRevision(BaseERPModel):
+    """Historical audit trail of employee salary revisions, increments, and adjustments."""
+
+    employee = models.ForeignKey(
+        Employee, on_delete=models.CASCADE, related_name="salary_revisions"
+    )
+    effective_date = models.DateField(default=timezone.localdate, db_index=True)
+    change_type = models.CharField(max_length=60, default="Salary revision")
+    previous_gross = models.DecimalField(
+        max_digits=12, decimal_places=2, default=Decimal("0.00")
+    )
+    new_gross = models.DecimalField(
+        max_digits=12, decimal_places=2, default=Decimal("0.00")
+    )
+    reason = models.CharField(max_length=255, blank=True)
+    approved_by = models.CharField(max_length=150, blank=True)
+
+    class Meta:
+        ordering = ["-effective_date", "-id"]
+        verbose_name = "Salary Revision"
+        verbose_name_plural = "Salary Revisions"
+
+    def __str__(self):
+        return f"{self.employee.code}: {self.previous_gross} -> {self.new_gross}"

@@ -13,6 +13,7 @@ DEBUG = False
 
 # 2. Secret Key Validation
 SECRET_KEY = env_str("DJANGO_SECRET_KEY", "SECRET_KEY")
+TEST_EMAIL_RECIPIENT = None
 
 # 3. Allowed Hosts Validation
 hosts = env_str("DJANGO_ALLOWED_HOSTS", "ALLOWED_HOSTS").split(",")
@@ -69,7 +70,17 @@ if not csrf_origins or any("*" in o for o in csrf_origins):
     )
 CSRF_TRUSTED_ORIGINS = csrf_origins
 
-# 7. Celery & Redis Security in Production
+# 7. WhatsApp Webhook Security in Production
+_wa_enabled = bool(
+    os.getenv("WHATSAPP_API_TOKEN", "").strip()
+    or os.getenv("WHATSAPP_PHONE_NUMBER_ID", "").strip()
+)
+if _wa_enabled and not os.getenv("WHATSAPP_APP_SECRET", "").strip():
+    raise ImproperlyConfigured(
+        "WHATSAPP_APP_SECRET is required in production when WhatsApp integration is enabled."
+    )
+
+# 8. Celery & Redis Security in Production
 if CELERY_BROKER_URL.startswith("rediss://"):
     import ssl
     if not isinstance(CELERY_BROKER_USE_SSL, dict) or CELERY_BROKER_USE_SSL.get("ssl_cert_reqs") != ssl.CERT_REQUIRED:

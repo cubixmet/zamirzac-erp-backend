@@ -1,0 +1,8 @@
+# Pyrefly type-checker configuration for the Django backend.
+# Sets the backend root as the import search path so `apps.*` imports resolve
+# cleanly in IDE LSP sessions (even when the parent workspace is opened).
+
+preset = "basic"
+search-path = ["."]
+project-includes = ["apps", "config", "manage.py"]
+project-excludes = ["**/.venv/**", "**/__pycache__/**", "**/migrations/**"]

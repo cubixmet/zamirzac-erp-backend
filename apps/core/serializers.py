@@ -3,6 +3,8 @@ Serializers for authentication, users, roles, branches, and company configuratio
 Conforms strictly to frontend contracts in src/data/admin.ts and src/lib/access.tsx.
 """
 
+import os
+import uuid
 from rest_framework import serializers
 from rest_framework_simplejwt.serializers import TokenObtainPairSerializer, TokenRefreshSerializer
 from rest_framework_simplejwt.tokens import RefreshToken
@@ -29,6 +31,11 @@ class RoleSerializer(serializers.ModelSerializer):
             "updated_at",
         ]
         read_only_fields = ["id", "created_at", "updated_at"]
+
+    def validate_matrix(self, value):
+        if not isinstance(value, dict):
+            raise serializers.ValidationError("Permission matrix must be a JSON object.")
+        return value
 
 
 class BranchSerializer(serializers.ModelSerializer):
@@ -82,6 +89,18 @@ class BranchSerializer(serializers.ModelSerializer):
         return super().create(validated_data)
 
 
+class UserProfileUpdateSerializer(serializers.ModelSerializer):
+    """Validates self-service profile updates via /api/v1/auth/me/."""
+
+    name = serializers.CharField(max_length=150, min_length=1)
+    phone = serializers.CharField(max_length=25, required=False, allow_blank=True)
+    department = serializers.CharField(max_length=100, required=False, allow_blank=True)
+
+    class Meta:
+        model = User
+        fields = ["name", "phone", "department"]
+
+
 class UserSerializer(serializers.ModelSerializer):
     """
     Serializes user accounts, nesting role and branch summaries
@@ -118,12 +137,12 @@ class UserSerializer(serializers.ModelSerializer):
     def to_internal_value(self, data):
         data = data.copy() if hasattr(data, "copy") else dict(data)
         role_val = data.get("role")
-        if role_val and not str(role_val).isdigit():
-            role_obj = Role.objects.filter(name__iexact=role_val).first()
+        if role_val is not None and role_val != "" and not str(role_val).isdigit():
+            role_obj = Role.objects.filter(name__iexact=str(role_val)).first()
             if role_obj:
                 data["role"] = role_obj.pk
             else:
-                data.pop("role", None)
+                raise serializers.ValidationError({"role": f"Role '{role_val}' does not exist."})
         return super().to_internal_value(data)
 
 
@@ -149,12 +168,12 @@ class UserCreateSerializer(serializers.ModelSerializer):
     def to_internal_value(self, data):
         data = data.copy() if hasattr(data, "copy") else dict(data)
         role_val = data.get("role")
-        if role_val and not str(role_val).isdigit():
-            role_obj = Role.objects.filter(name__iexact=role_val).first()
+        if role_val is not None and role_val != "" and not str(role_val).isdigit():
+            role_obj = Role.objects.filter(name__iexact=str(role_val)).first()
             if role_obj:
                 data["role"] = role_obj.pk
             else:
-                data.pop("role", None)
+                raise serializers.ValidationError({"role": f"Role '{role_val}' does not exist."})
         return super().to_internal_value(data)
 
     def create(self, validated_data):
@@ -337,6 +356,7 @@ class NotificationSerializer(serializers.ModelSerializer):
     cat = serializers.CharField(source="category")
     read = serializers.BooleanField(source="is_read")
     when = serializers.SerializerMethodField()
+    is_broadcast = serializers.SerializerMethodField()
 
     class Meta:
         model = Notification
@@ -349,10 +369,14 @@ class NotificationSerializer(serializers.ModelSerializer):
             "link",
             "read",
             "is_read",
+            "is_broadcast",
             "when",
             "created_at",
         ]
-        read_only_fields = ["id", "created_at", "when"]
+        read_only_fields = ["id", "created_at", "when", "is_broadcast"]
+
+    def get_is_broadcast(self, obj):
+        return obj.user_id is None
 
     def get_when(self, obj):
         from django.utils import timezone
@@ -372,6 +396,23 @@ class NotificationSerializer(serializers.ModelSerializer):
         else:
             days = seconds // 86400
             return f"{days} days ago"
+
+
+ALLOWED_DOCUMENT_EXTENSIONS = {
+    ".pdf",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".webp",
+    ".docx",
+    ".doc",
+    ".xlsx",
+    ".xls",
+    ".csv",
+    ".txt",
+    ".zip",
+}
+MAX_DOCUMENT_BYTES = 20 * 1024 * 1024
 
 
 class CompanyDocumentSerializer(serializers.ModelSerializer):
@@ -430,16 +471,36 @@ class CompanyDocumentSerializer(serializers.ModelSerializer):
             return ""
         return obj.created_at.strftime("%Y-%m-%d")
 
+    def validate_file(self, file_obj):
+        if not file_obj:
+            return file_obj
+        filename = (getattr(file_obj, "name", "") or "").strip()
+        _, ext = os.path.splitext(filename.lower())
+        if ext not in ALLOWED_DOCUMENT_EXTENSIONS:
+            raise serializers.ValidationError(
+                f"File extension '{ext or 'none'}' is not allowed. Allowed types: {', '.join(sorted(ALLOWED_DOCUMENT_EXTENSIONS))}."
+            )
+        if getattr(file_obj, "size", 0) and file_obj.size > MAX_DOCUMENT_BYTES:
+            raise serializers.ValidationError("Uploaded document exceeds maximum size of 20 MB.")
+        return file_obj
+
     def create(self, validated_data):
-        from apps.core.models import CompanyDocument
+        from django.utils import timezone
+
         file_obj = validated_data.get("file")
         if file_obj:
             validated_data["size_bytes"] = file_obj.size
             if not validated_data.get("name"):
                 validated_data["name"] = file_obj.name
-        code_count = CompanyDocument.objects.count() + 1
-        validated_data["code"] = f"DOC-{3500 + code_count}"
-        user = self.context["request"].user if self.context.get("request") and self.context["request"].user.is_authenticated else None
+        if not validated_data.get("code"):
+            validated_data["code"] = (
+                f"DOC-{timezone.now().strftime('%Y%m')}-{uuid.uuid4().hex[:8].upper()}"
+            )
+        user = (
+            self.context["request"].user
+            if self.context.get("request") and self.context["request"].user.is_authenticated
+            else None
+        )
         validated_data["uploaded_by"] = user
         return super().create(validated_data)
 

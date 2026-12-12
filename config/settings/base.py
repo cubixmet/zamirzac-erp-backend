@@ -426,6 +426,7 @@ REDIS_URL = os.getenv("REDIS_URL", "").strip()
 CACHES = build_cache_config(REDIS_URL)
 
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
+SECURE_CONTENT_TYPE_NOSNIFF = True
 
 # Django REST Framework Configuration
 REST_FRAMEWORK = {
@@ -502,7 +503,26 @@ EMAIL_HOST_PASSWORD = os.getenv("EMAIL_HOST_PASSWORD", "")
 DEFAULT_FROM_EMAIL = os.getenv(
     "DEFAULT_FROM_EMAIL", EMAIL_HOST_USER or "no-reply@zamirzac.com"
 )
-TEST_EMAIL_RECIPIENT = os.getenv("TEST_EMAIL_RECIPIENT", "")
+def resolve_test_email_recipient(
+    environment: str | None = None,
+    raw_recipient: str | None = None,
+) -> str | None:
+    """
+    Fail-closed resolver for TEST_EMAIL_RECIPIENT.
+    A missing, blank, or non-'development' ENVIRONMENT is treated as production (returns None).
+    """
+    env_name = (
+        os.getenv("ENVIRONMENT", "") if environment is None else environment
+    ).strip().lower()
+    recipient = (
+        os.getenv("TEST_EMAIL_RECIPIENT", "") if raw_recipient is None else raw_recipient
+    ).strip()
+    if env_name != "development" or not recipient:
+        return None
+    return recipient
+
+
+TEST_EMAIL_RECIPIENT = resolve_test_email_recipient()
 
 # Celery & Redis Configuration
 CELERY_BROKER_URL = os.getenv("CELERY_BROKER_URL", "redis://127.0.0.1:6379/0")
