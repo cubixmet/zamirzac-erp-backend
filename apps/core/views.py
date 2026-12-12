@@ -7,6 +7,7 @@ import secrets
 import string
 import uuid
 from django.conf import settings
+from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.signing import BadSignature, SignatureExpired, TimestampSigner
 from django.core.validators import validate_email
@@ -17,6 +18,7 @@ from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
+from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 from rest_framework_simplejwt.tokens import RefreshToken
 from rest_framework_simplejwt.views import TokenObtainPairView
@@ -82,6 +84,8 @@ class CustomTokenObtainPairView(TokenObtainPairView):
 
     serializer_class = CustomTokenObtainPairSerializer
     permission_classes = [AllowAny]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "auth"
 
 
 class MagicLoginView(APIView):
@@ -310,6 +314,12 @@ class ChangePasswordView(APIView):
         old_password = request.data.get("old_password") or request.data.get("current_password")
         new_password = request.data.get("new_password")
 
+        if not isinstance(old_password, str) or not isinstance(new_password, str):
+            return Response(
+                {"error": "Passwords must be strings."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         if not old_password or not new_password:
             return Response(
                 {"error": "Both current password and new password are required."},
@@ -322,9 +332,17 @@ class ChangePasswordView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        if len(new_password) < 8:
+        if new_password == old_password:
             return Response(
-                {"error": "New password must be at least 8 characters long."},
+                {"error": "New password must be different from the current password."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            validate_password(new_password, user)
+        except DjangoValidationError as exc:
+            return Response(
+                {"error": " ".join(exc.messages)},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
