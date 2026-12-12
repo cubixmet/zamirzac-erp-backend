@@ -459,13 +459,20 @@ class EmployeeViewSet(TabularExportMixin, HRModelViewSet):
         )
         if not res or not res.get("success"):
             release_welcome_email_slot(email)
+            return Response(
+                {
+                    "success": False,
+                    "error": (res or {}).get("error") or "Failed to send welcome email.",
+                },
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+        safe_details = {k: v for k, v in (res or {}).items() if k != "password"}
         return Response(
             {
                 "success": True,
                 "message": f"Welcome credentials email sent to {email}.",
                 "recipient": email,
-                "password": raw_password,
-                "details": res,
+                "details": safe_details,
             },
             status=status.HTTP_200_OK,
         )

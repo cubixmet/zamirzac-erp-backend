@@ -244,7 +244,6 @@ This is an automated transactional message. Please do not reply directly.
     return {
         "success": sent,
         "recipient": recipient_email,
-        "password": raw_password,
         "error": err_msg if not sent else None,
         "message": f"Welcome email sent to {recipient_email}" if sent else f"Email queued (SMTP unavailable): {err_msg}",
     }
