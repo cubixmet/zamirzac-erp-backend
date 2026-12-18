@@ -163,7 +163,7 @@ class QuotationViewSet(TabularExportMixin, viewsets.ModelViewSet):
 
         with transaction.atomic():
             quotation = (
-                Quotation.objects.select_for_update()
+                Quotation.objects.select_for_update(of=("self",))
                 .select_related("customer", "branch", "assigned_owner")
                 .prefetch_related("lines__item")
                 .get(pk=target.pk)
@@ -255,7 +255,7 @@ class QuotationViewSet(TabularExportMixin, viewsets.ModelViewSet):
         target = self.get_object()
         with transaction.atomic():
             quotation = (
-                Quotation.objects.select_for_update()
+                Quotation.objects.select_for_update(of=("self",))
                 .select_related("customer", "branch", "assigned_owner")
                 .prefetch_related("lines__item")
                 .get(pk=target.pk)

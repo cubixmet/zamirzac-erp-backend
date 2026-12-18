@@ -39,7 +39,7 @@ def post_purchase_bill(
         # Lock bill row
         bill_id = bill.id if hasattr(bill, "id") else bill
         locked_bill = (
-            PurchaseBill.objects.select_for_update()
+            PurchaseBill.objects.select_for_update(of=("self",))
             .select_related("supplier", "branch")
             .prefetch_related("lines__item")
             .get(id=bill_id)

@@ -389,7 +389,7 @@ class PurchaseBillViewSet(TabularExportMixin, viewsets.ModelViewSet):
 
         with transaction.atomic():
             locked_bill = (
-                PurchaseBill.objects.select_for_update()
+                PurchaseBill.objects.select_for_update(of=("self",))
                 .select_related("supplier", "branch")
                 .prefetch_related("lines")
                 .get(pk=bill.pk)
@@ -471,7 +471,7 @@ class PurchaseBillViewSet(TabularExportMixin, viewsets.ModelViewSet):
 
         with transaction.atomic():
             locked_bill = (
-                PurchaseBill.objects.select_for_update()
+                PurchaseBill.objects.select_for_update(of=("self",))
                 .select_related("supplier", "branch")
                 .prefetch_related("lines")
                 .get(pk=bill.pk)
@@ -557,7 +557,7 @@ class PurchaseBillViewSet(TabularExportMixin, viewsets.ModelViewSet):
 
         with transaction.atomic():
             locked_bill = (
-                PurchaseBill.objects.select_for_update()
+                PurchaseBill.objects.select_for_update(of=("self",))
                 .select_related("supplier", "branch")
                 .prefetch_related("lines__item")
                 .get(pk=bill.pk)

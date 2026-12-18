@@ -9,9 +9,11 @@ Requires Accounting module permissions via HasERPModulePermission.
 import csv
 import io
 from decimal import Decimal, InvalidOperation
+from django.db import transaction
 from django.db.models import Exists, OuterRef, Q
 from django.http import HttpResponse
 from rest_framework import serializers, status, viewsets
+from rest_framework.exceptions import ValidationError
 from rest_framework.decorators import action
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
@@ -460,7 +462,16 @@ class JournalEntryViewSet(TabularExportMixin, viewsets.ModelViewSet):
         return qs
 
     def perform_create(self, serializer):
-        serializer.save(created_by=self.request.user)
+        # The UI (journal form, cash/bank transfers) sends status="Posted" when the voucher
+        # should hit the ledger immediately; status is read-only on the serializer, so post here.
+        wants_posted = str(self.request.data.get("status", "")).strip().lower() == "posted"
+        with transaction.atomic():
+            entry = serializer.save(created_by=self.request.user)
+            if wants_posted:
+                try:
+                    entry.post(user=self.request.user)
+                except Exception as exc:
+                    raise ValidationError({"status": str(exc)}) from exc
 
     def destroy(self, request, *args, **kwargs):
         instance = self.get_object()

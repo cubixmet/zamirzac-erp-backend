@@ -1508,7 +1508,7 @@ class TravelClaimViewSet(TabularExportMixin, HRModelViewSet):
             )
 
         with transaction.atomic():
-            instance = TravelClaim.objects.select_for_update().select_related("employee").get(pk=instance.pk)
+            instance = TravelClaim.objects.select_for_update(of=("self",)).select_related("employee").get(pk=instance.pk)
             instance.status = "Approved"
             instance.save(update_fields=["status", "updated_at"])
 

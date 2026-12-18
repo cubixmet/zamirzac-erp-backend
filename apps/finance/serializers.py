@@ -657,6 +657,13 @@ class JournalEntrySerializer(serializers.ModelSerializer):
             fy = FiscalYear.objects.filter(
                 start_date__lte=date, end_date__gte=date, is_closed=False
             ).first()
+            if not fy and not FiscalYear.objects.exists():
+                # Fresh books: open the fiscal year and period for this date, the same way
+                # auto-posted sales/purchase vouchers do, instead of failing on a NULL period.
+                from apps.finance.services import get_or_create_financial_period
+
+                fy, period = get_or_create_financial_period(date)
+                attrs["accounting_period"] = period
             if not fy:
                 fy = FiscalYear.objects.filter(is_closed=False).order_by("-start_date").first()
             if fy:
