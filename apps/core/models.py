@@ -280,7 +280,7 @@ class AuditLog(models.Model):
     user_name = models.CharField(max_length=150, blank=True)
     action = models.CharField(max_length=100, db_index=True)
     module = models.CharField(max_length=100, db_index=True)
-    record = models.CharField(max_length=100, blank=True)
+    record = models.CharField(max_length=100, blank=True, db_index=True)
     timestamp = models.DateTimeField(auto_now_add=True, db_index=True)
     ip_address = models.GenericIPAddressField(null=True, blank=True)
     device = models.CharField(max_length=255, blank=True)
@@ -339,6 +339,9 @@ class Notification(models.Model):
         ordering = ["-created_at"]
         verbose_name = "Notification"
         verbose_name_plural = "Notifications"
+        indexes = [
+            models.Index(fields=["user", "is_read", "-created_at"], name="idx_notif_user_read_time"),
+        ]
 
     def __str__(self):
         return f"[{self.category}] {self.title}"
@@ -380,7 +383,7 @@ class CompanyDocument(BaseERPModel):
     file = models.FileField(upload_to="documents/%Y/%m/", blank=True, null=True)
     file_type = models.CharField(max_length=20, choices=DOC_TYPES, default="PDF")
     category = models.CharField(max_length=50, choices=CATEGORY_CHOICES, default="Other", db_index=True)
-    related_record = models.CharField(max_length=100, blank=True, default="—")
+    related_record = models.CharField(max_length=100, blank=True, default="—", db_index=True)
     related_description = models.CharField(max_length=255, blank=True, default="")
     size_bytes = models.PositiveBigIntegerField(default=0)
     status = models.CharField(max_length=30, choices=STATUS_CHOICES, default="Pending review", db_index=True)

@@ -832,13 +832,37 @@ def get_default_setting_data(section: str) -> dict:
             "return_filing": "Monthly (GSTR-1 & 3B)",
             "einvoicing": "Enabled",
             "eway_bill": "Above ₹50,000",
-            "invoice_template": "Classic — navy header",
+            "invoice_template": "Classic — blue structured",
+            "billing_address": "",
+            "shipping_address": "",
             "bank_details": "Federal Bank · A/c 102100004821 · FDRL0001021",
-            "footer_note": f"Thank you for choosing {company_name}. Goods once printed cannot be returned except for printing defects.",
+            "bank_name": "",
+            "bank_account_number": "",
+            "bank_ifsc": "",
+            "bank_branch": "",
+            "upi_id": "",
+            "authorized_signatory_label": "Authorized Signatory",
+            "transport_field_5_label": "Field 5",
+            "default_paper_size": "A4",
+            "show_previous_balance_default": True,
+            "footer_note": f"Thanks for doing business with us!",
             "financial_year": "FY 2026-27 (Apr–Mar)",
             "books_begin_from": "2026-04-01",
             "currency": "INR — Indian Rupee (₹)",
             "number_format": "Indian (12,34,567.00)",
+        },
+        "hr": {
+            "late_deduction_enabled": True,
+            "late_grace_minutes": 5,
+            "late_deduction_mode": "per_minute",
+            "late_fixed_rate_per_minute": "5.00",
+            "sandwich_leave_enabled": False,
+            "sandwich_apply_weekly_off": True,
+            "sandwich_apply_holidays": True,
+            "weekly_off_days": ["Sunday"],
+            "own_vehicle_rate_per_km": "6.00",
+            "company_vehicle_rate_per_km": "0.00",
+            "role_salary_splits": {},
         },
         "sales": {
             "invoice_prefix": "INV-",
@@ -1228,7 +1252,7 @@ class AuditLogViewSet(TabularExportMixin, viewsets.ReadOnlyModelViewSet):
     def get_export_rows(self, queryset):
         return [
             [
-                log.created_at.strftime("%Y-%m-%d %H:%M") if log.created_at else "",
+                log.timestamp.strftime("%Y-%m-%d %H:%M") if log.timestamp else "",
                 log.user_name,
                 log.module,
                 log.action,
@@ -1343,7 +1367,7 @@ class NotificationViewSet(mixins.DestroyModelMixin, viewsets.ReadOnlyModelViewSe
                         user=None,
                         category="Low stock",
                         title=title,
-                        body=f"{ws.item.code} · {float(ws.quantity)} {ws.item.unit_of_measure} left at {ws.branch.name if ws.branch else 'Kalamassery'} (min {float(ws.item.min_stock_alert or 10)})",
+                        body=f"{ws.item.code} · {float(ws.quantity)} {ws.item.uom.code if getattr(ws.item, 'uom', None) else 'Nos'} left at {ws.branch.name if ws.branch else 'Warehouse'} (min {float(ws.item.min_stock_alert or 10)})",
                         link="/inventory/alerts",
                     )
                     created += 1
@@ -1432,7 +1456,7 @@ class NotificationViewSet(mixins.DestroyModelMixin, viewsets.ReadOnlyModelViewSe
         try:
             from apps.hr.models import LeaveRequest
 
-            pending_leaves = LeaveRequest.objects.filter(status="Pending").count()
+            pending_leaves = LeaveRequest.objects.filter(status__in=["Requested", "Pending"]).count()
             if pending_leaves > 0:
                 title = f"{pending_leaves} leave request{'s' if pending_leaves > 1 else ''} pending approval"
                 if not Notification.objects.filter(title=title, is_read=False).exists():
@@ -1442,6 +1466,30 @@ class NotificationViewSet(mixins.DestroyModelMixin, viewsets.ReadOnlyModelViewSe
                         title=title,
                         body="Employee leave applications awaiting manager approval",
                         link="/attendance/leave",
+                    )
+                    created += 1
+        except Exception:
+            pass
+
+        # 7. Due CRM Meetings & Follow-ups (today or overdue)
+        try:
+            from apps.sales.models import SalesFollowUp
+
+            today = timezone.localdate()
+            due_meetings = SalesFollowUp.objects.filter(
+                status="Scheduled",
+                scheduled_date__lte=today,
+            ).order_by("scheduled_date", "scheduled_time")[:5]
+            for fu in due_meetings:
+                time_part = f" at {fu.scheduled_time.strftime('%H:%M')}" if fu.scheduled_time else ""
+                title = f"{fu.follow_up_type} due: {fu.customer}"
+                if not Notification.objects.filter(title=title, is_read=False).exists():
+                    Notification.objects.create(
+                        user=None,
+                        category="Automation",
+                        title=title,
+                        body=f"{fu.code} scheduled on {fu.scheduled_date}{time_part} ({fu.assigned})",
+                        link="/crm/follow-ups",
                     )
                     created += 1
         except Exception:
@@ -1851,6 +1899,7 @@ class TabularExportView(APIView):
         rows = data.get("rows") or []
         totals = data.get("totals")
         landscape_mode = data.get("landscape")
+        paper_size = str(data.get("paper") or "A4").strip().upper()
 
         if not isinstance(headers, list) or not headers or len(headers) > 40:
             return Response(
@@ -1878,6 +1927,7 @@ class TabularExportView(APIView):
                 filename_stem=filename,
                 totals=clean_totals,
                 landscape_mode=landscape_mode if isinstance(landscape_mode, bool) else None,
+                paper_size=paper_size,
             )
         except ValueError as exc:
             return Response({"error": {"message": str(exc)}}, status=status.HTTP_400_BAD_REQUEST)

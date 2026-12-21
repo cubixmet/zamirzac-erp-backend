@@ -201,6 +201,12 @@ class Item(BaseERPModel):
         related_name="supplied_items",
         help_text="Preferred supplier for procurement",
     )
+    image = models.ImageField(
+        upload_to="catalog/items/%Y/%m/",
+        null=True,
+        blank=True,
+        help_text="Optional product or raw material image",
+    )
 
     status = models.CharField(
         max_length=20, choices=STATUS_CHOICES, default="Active", db_index=True
@@ -329,6 +335,9 @@ class StockMovement(TimeStampedModel):
         ("Stock Adjustment", "Stock Adjustment"),
         ("Transfer In", "Transfer In"),
         ("Transfer Out", "Transfer Out"),
+        ("Loan Out", "Loan Out"),
+        ("Loan In", "Loan In"),
+        ("Loan Return", "Loan Return"),
     ]
 
     DIRECTIONS = [
@@ -438,9 +447,16 @@ class WarehouseStock(TimeStampedModel):
 
 class StockTransfer(BaseERPModel):
     """
-    Inter-branch stock transfer document.
-    Executes an atomic transfer OUT of source branch and transfer IN to destination branch.
+    Inter-branch stock transfer and external company stock loan/returnable challan document.
+    Executes atomic stock movements with optional loan challan bill metadata.
     """
+
+    TRANSFER_TYPES = [
+        ("Internal", "Internal"),
+        ("Loan Out", "Loan Out"),
+        ("Loan In", "Loan In"),
+        ("Loan Return", "Loan Return"),
+    ]
 
     TRANSFER_STATUSES = [
         ("Draft", "Draft"),
@@ -455,6 +471,12 @@ class StockTransfer(BaseERPModel):
         db_index=True,
         help_text="Unique transfer reference, e.g. TRF-2026-0001",
     )
+    transfer_type = models.CharField(
+        max_length=20,
+        choices=TRANSFER_TYPES,
+        default="Internal",
+        db_index=True,
+    )
     item = models.ForeignKey(
         Item,
         on_delete=models.PROTECT,
@@ -464,14 +486,40 @@ class StockTransfer(BaseERPModel):
     from_branch = models.ForeignKey(
         "core.Branch",
         on_delete=models.PROTECT,
+        null=True,
+        blank=True,
         related_name="transfers_out",
         help_text="Source warehouse",
     )
     to_branch = models.ForeignKey(
         "core.Branch",
         on_delete=models.PROTECT,
+        null=True,
+        blank=True,
         related_name="transfers_in",
         help_text="Destination warehouse",
+    )
+    party_name = models.CharField(
+        max_length=200,
+        blank=True,
+        help_text="External company / party name for loan or returnable challans",
+    )
+    party_phone = models.CharField(max_length=30, blank=True)
+    party_gstin = models.CharField(max_length=15, blank=True)
+    party_address = models.TextField(blank=True)
+    expected_return_date = models.DateField(null=True, blank=True)
+    unit_value = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        default=Decimal("0.00"),
+        validators=[MinValueValidator(Decimal("0.00"))],
+        help_text="Declared unit value for loan challan/bill",
+    )
+    returned_quantity = models.DecimalField(
+        max_digits=12,
+        decimal_places=4,
+        default=Decimal("0.0000"),
+        validators=[MinValueValidator(Decimal("0.0000"))],
     )
     quantity = models.DecimalField(
         max_digits=12,
@@ -504,5 +552,7 @@ class StockTransfer(BaseERPModel):
         verbose_name_plural = "Stock Transfers"
 
     def __str__(self):
-        return f"{self.code}: {self.quantity} of {self.item.code} from {self.from_branch.code} to {self.to_branch.code} ({self.status})"
+        src = self.from_branch.code if self.from_branch else (self.party_name or "External")
+        dst = self.to_branch.code if self.to_branch else (self.party_name or "External")
+        return f"{self.code} ({self.transfer_type}): {self.quantity} of {self.item.code} from {src} to {dst} ({self.status})"
 

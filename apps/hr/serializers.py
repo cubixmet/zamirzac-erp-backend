@@ -4,6 +4,7 @@ Matches frontend types in src/data/hr.ts and enforces validation.
 """
 
 import base64
+from decimal import Decimal
 from django.core.files.base import ContentFile
 from rest_framework import serializers
 
@@ -13,6 +14,7 @@ from apps.hr.models import (
     Department,
     Designation,
     Employee,
+    Holiday,
     LeaveRequest,
     LeaveType,
     PayrollRun,
@@ -80,6 +82,86 @@ def validate_and_decode_selfie(raw_value, filename_prefix: str = "selfie") -> Co
     return ContentFile(decoded, name=f"{filename_prefix}.{detected_ext}")
 
 
+def get_hr_policy_data() -> dict:
+    """Return merged HR/Payroll/Attendance/Travel settings from SystemSetting('hr')."""
+    from apps.core.models import SystemSetting
+    from apps.core.views import get_default_setting_data
+
+    defaults = get_default_setting_data("hr")
+    setting = SystemSetting.objects.filter(section="hr").first()
+    if setting and isinstance(setting.data, dict):
+        return {**defaults, **setting.data}
+    return defaults
+
+
+def compute_role_salary_split(
+    gross: Decimal,
+    designation: Designation | None = None,
+    hr_policy: dict | None = None,
+) -> tuple[Decimal, Decimal, Decimal]:
+    """
+    Splits gross salary into (basic_salary, role_allowance, resolved_gross)
+    using configured role/designation split rules when available.
+    """
+    policy = hr_policy if hr_policy is not None else get_hr_policy_data()
+    splits = policy.get("role_salary_splits") or {}
+    base_cfg = Decimal("0.00")
+    role_cfg = Decimal("0.00")
+
+    if designation is not None:
+        title_key = (designation.title or "").strip().lower()
+        for k, v in splits.items():
+            if str(k).strip().lower() == title_key and isinstance(v, dict):
+                base_cfg = Decimal(str(v.get("base_salary", 0) or 0))
+                role_cfg = Decimal(str(v.get("role_allowance", 0) or 0))
+                break
+        if base_cfg == Decimal("0.00") and role_cfg == Decimal("0.00"):
+            base_cfg = Decimal(str(designation.default_base_salary or 0))
+            role_cfg = Decimal(str(designation.default_role_allowance or 0))
+
+    gross = Decimal(str(gross or 0)).quantize(Decimal("0.01"))
+    if base_cfg > Decimal("0.00") or role_cfg > Decimal("0.00"):
+        if gross <= Decimal("0.00"):
+            basic = base_cfg.quantize(Decimal("0.01"))
+            role_alw = role_cfg.quantize(Decimal("0.01"))
+            return basic, role_alw, (basic + role_alw).quantize(Decimal("0.01"))
+        if base_cfg > Decimal("0.00"):
+            basic = min(gross, base_cfg).quantize(Decimal("0.01"))
+            role_alw = max(Decimal("0.00"), gross - basic).quantize(Decimal("0.01"))
+            return basic, role_alw, gross
+        role_alw = min(gross, role_cfg).quantize(Decimal("0.01"))
+        basic = max(Decimal("0.00"), gross - role_alw).quantize(Decimal("0.01"))
+        return basic, role_alw, gross
+
+    if gross > Decimal("0.00"):
+        basic = (gross * Decimal("0.50")).quantize(Decimal("0.01"))
+        return basic, Decimal("0.00"), gross
+    return Decimal("0.00"), Decimal("0.00"), Decimal("0.00")
+
+
+class HolidaySerializer(serializers.ModelSerializer):
+    """Holiday calendar serializer."""
+
+    branch_name = serializers.CharField(source="branch.name", read_only=True, default="All Branches")
+
+    class Meta:
+        model = Holiday
+        fields = [
+            "id",
+            "uuid",
+            "date",
+            "name",
+            "holiday_type",
+            "branch",
+            "branch_name",
+            "description",
+            "is_active",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = ["id", "uuid", "created_at", "updated_at"]
+
+
 class DepartmentSerializer(serializers.ModelSerializer):
     """Department serializer."""
 
@@ -117,6 +199,8 @@ class DesignationSerializer(serializers.ModelSerializer):
             "grade",
             "min_salary",
             "max_salary",
+            "default_base_salary",
+            "default_role_allowance",
             "is_active",
             "created_at",
             "updated_at",
@@ -169,6 +253,7 @@ class EmployeeSerializer(serializers.ModelSerializer):
             "account_number",
             "account_number_masked",
             "basic_salary",
+            "role_allowance",
             "hra",
             "conveyance",
             "special_allowance",
@@ -218,6 +303,23 @@ class EmployeeSerializer(serializers.ModelSerializer):
                 count += 1
                 code = f"EMP-{count:02d}"
             validated_data["code"] = code
+
+        # Auto-split Basic + Role Allowance when gross is provided without explicit breakdown
+        gross = Decimal(str(validated_data.get("gross_salary") or 0))
+        basic = Decimal(str(validated_data.get("basic_salary") or 0))
+        role_alw = Decimal(str(validated_data.get("role_allowance") or 0))
+        hra = Decimal(str(validated_data.get("hra") or 0))
+        conv = Decimal(str(validated_data.get("conveyance") or 0))
+        spec = Decimal(str(validated_data.get("special_allowance") or 0))
+        desig = validated_data.get("designation")
+        if (gross > Decimal("0") and basic == Decimal("0") and role_alw == Decimal("0")) or (
+            desig and gross == Decimal("0") and basic == Decimal("0") and role_alw == Decimal("0")
+        ):
+            calc_basic, calc_role, calc_gross = compute_role_salary_split(gross, designation=desig)
+            if calc_gross > Decimal("0"):
+                validated_data["basic_salary"] = calc_basic
+                validated_data["role_allowance"] = calc_role
+                validated_data["gross_salary"] = (calc_gross + hra + conv + spec).quantize(Decimal("0.01"))
         return super().create(validated_data)
 
 
@@ -239,12 +341,14 @@ class AttendanceRecordSerializer(serializers.ModelSerializer):
             "status",
             "check_in",
             "check_out",
+            "late_minutes",
             "hours_worked",
             "location",
             "latitude",
             "longitude",
             "accuracy_meters",
             "selfie",
+            "check_out_selfie",
             "created_at",
             "updated_at",
         ]
@@ -458,12 +562,16 @@ class PayrollSlipSerializer(serializers.ModelSerializer):
             "working_days",
             "lop_days",
             "basic",
+            "role_allowance",
             "hra",
             "conveyance",
             "special",
             "overtime",
             "ta",
             "adjust",
+            "late_minutes",
+            "late_deduction",
+            "sandwich_lop_days",
             "pf",
             "esi",
             "pt",
@@ -632,4 +740,22 @@ class TravelClaimSerializer(serializers.ModelSerializer):
                 count += 1
                 code = f"TRV-{count:03d}"
             validated_data["code"] = code
+
+        raw_vehicle = (validated_data.get("vehicle") or "").strip()
+        if raw_vehicle in ("Two-wheeler", "Car", ""):
+            raw_vehicle = "Own Vehicle"
+        validated_data["vehicle"] = raw_vehicle
+
+        policy = get_hr_policy_data()
+        km = Decimal(str(validated_data.get("km") or 0))
+        if raw_vehicle == "Company Vehicle":
+            cfg_rate = Decimal(str(policy.get("company_vehicle_rate_per_km") or "0.00"))
+        else:
+            cfg_rate = Decimal(str(policy.get("own_vehicle_rate_per_km") or "6.00"))
+
+        if not validated_data.get("rate_per_km"):
+            validated_data["rate_per_km"] = cfg_rate.quantize(Decimal("0.01"))
+        if km > Decimal("0") and not validated_data.get("allowance"):
+            validated_data["allowance"] = (km * Decimal(str(validated_data["rate_per_km"]))).quantize(Decimal("0.01"))
+
         return super().create(validated_data)

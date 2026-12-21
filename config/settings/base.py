@@ -559,6 +559,14 @@ CELERY_BEAT_SCHEDULE = {
         "task": "apps.catalog.tasks.dispatch_inventory_stock_alerts_task",
         "schedule": 86400.0 * 7,  # Evaluates weekly for low stock and 6-month dead stock
     },
+    "dispatch-daily-crm-meeting-reminders": {
+        "task": "apps.communication.tasks.dispatch_crm_meeting_reminders",
+        "schedule": 86400.0,
+    },
+    "cleanup-old-audit-and-log-records": {
+        "task": "apps.communication.tasks.cleanup_old_audit_and_log_records",
+        "schedule": 86400.0 * 7,
+    },
 }
 
 # SSL support for cloud Redis providers (rediss://)

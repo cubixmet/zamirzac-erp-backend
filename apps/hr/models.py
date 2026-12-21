@@ -40,6 +40,8 @@ class Designation(BaseERPModel):
     grade = models.CharField(max_length=20, blank=True)
     min_salary = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal("0.00"))
     max_salary = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal("0.00"))
+    default_base_salary = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal("0.00"))
+    default_role_allowance = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal("0.00"))
 
     class Meta:
         ordering = ["code"]
@@ -69,8 +71,8 @@ class Employee(BaseERPModel):
         ("Contract", "Contract"),
     ]
     VEHICLE_CHOICES = [
-        ("Two-wheeler", "Two-wheeler"),
-        ("Car", "Car"),
+        ("Own Vehicle", "Own Vehicle"),
+        ("Company Vehicle", "Company Vehicle"),
         ("None", "None"),
     ]
 
@@ -97,6 +99,7 @@ class Employee(BaseERPModel):
     account_number = models.CharField(max_length=50, blank=True)
 
     basic_salary = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal("0.00"))
+    role_allowance = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal("0.00"))
     hra = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal("0.00"))
     conveyance = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal("0.00"))
     special_allowance = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal("0.00"))
@@ -106,7 +109,7 @@ class Employee(BaseERPModel):
 
     manager_name = models.CharField(max_length=150, blank=True)
     employment_type = models.CharField(max_length=20, choices=TYPE_CHOICES, default="Full-time")
-    vehicle_type = models.CharField(max_length=20, choices=VEHICLE_CHOICES, default="None")
+    vehicle_type = models.CharField(max_length=30, choices=VEHICLE_CHOICES, default="None")
 
     # Shift schedule — stored as "HH:MM" strings (e.g. "09:30", "18:00").
     # Default mirrors the original hardcoded frontend values so existing employees
@@ -141,15 +144,17 @@ class AttendanceRecord(BaseERPModel):
 
     employee = models.ForeignKey(Employee, on_delete=models.CASCADE, related_name="attendance_records")
     date = models.DateField(db_index=True)
-    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default="Present")
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default="Present", db_index=True)
     check_in = models.CharField(max_length=20, blank=True)
     check_out = models.CharField(max_length=20, blank=True)
+    late_minutes = models.PositiveIntegerField(default=0)
     hours_worked = models.DecimalField(max_digits=5, decimal_places=2, default=Decimal("0.00"))
     location = models.CharField(max_length=150, blank=True)
     latitude = models.DecimalField(max_digits=9, decimal_places=6, null=True, blank=True)
     longitude = models.DecimalField(max_digits=9, decimal_places=6, null=True, blank=True)
     accuracy_meters = models.DecimalField(max_digits=6, decimal_places=2, null=True, blank=True)
     selfie = models.FileField(upload_to="attendance/selfies/%Y/%m/", null=True, blank=True)
+    check_out_selfie = models.FileField(upload_to="attendance/selfies/%Y/%m/", null=True, blank=True)
 
     class Meta:
         ordering = ["-date", "employee"]
@@ -319,6 +324,7 @@ class PayrollSlip(BaseERPModel):
     lop_days = models.PositiveIntegerField(default=0)
 
     basic = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal("0.00"))
+    role_allowance = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal("0.00"))
     hra = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal("0.00"))
     conveyance = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal("0.00"))
     special = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal("0.00"))
@@ -326,6 +332,9 @@ class PayrollSlip(BaseERPModel):
     ta = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal("0.00"))
     adjust = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal("0.00"))
 
+    late_minutes = models.PositiveIntegerField(default=0)
+    late_deduction = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal("0.00"))
+    sandwich_lop_days = models.DecimalField(max_digits=5, decimal_places=1, default=Decimal("0.0"))
     pf = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal("0.00"))
     esi = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal("0.00"))
     pt = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal("0.00"))
@@ -412,3 +421,36 @@ class SalaryRevision(BaseERPModel):
 
     def __str__(self):
         return f"{self.employee.code}: {self.previous_gross} -> {self.new_gross}"
+
+
+class Holiday(BaseERPModel):
+    """Company, public, and weekly holidays used for attendance calendar & sandwich-leave payroll."""
+
+    TYPE_CHOICES = [
+        ("Public", "Public"),
+        ("Company", "Company"),
+        ("Optional", "Optional"),
+        ("Weekly Off", "Weekly Off"),
+    ]
+
+    date = models.DateField(db_index=True)
+    name = models.CharField(max_length=150)
+    holiday_type = models.CharField(max_length=30, choices=TYPE_CHOICES, default="Public")
+    branch = models.ForeignKey(
+        "core.Branch",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="holidays",
+        help_text="Null means holiday applies to all branches",
+    )
+    description = models.TextField(blank=True)
+
+    class Meta:
+        ordering = ["date", "id"]
+        verbose_name = "Holiday"
+        verbose_name_plural = "Holidays"
+        unique_together = ("date", "branch")
+
+    def __str__(self):
+        return f"{self.date} - {self.name}"

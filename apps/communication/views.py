@@ -92,14 +92,30 @@ class WhatsAppWebhookView(APIView):
         except Exception:
             return HttpResponse("Malformed JSON", status=400)
 
-        # Log webhook for audit & idempotency
-        event_id = f"wh_{uuid.uuid4().hex[:16]}"
+        # Log webhook compactly & idempotently to prevent duplicate storage bloat
+        body_hash = hashlib.sha256(raw_body or b"{}").hexdigest()[:24]
+        event_id = f"wh_{body_hash}"
+        compact_summary = {
+            "entries": len(payload.get("entry", []) or []),
+            "statuses": [
+                {
+                    "id": s.get("id"),
+                    "status": s.get("status"),
+                    "timestamp": s.get("timestamp"),
+                }
+                for e in (payload.get("entry", []) or [])
+                for c in (e.get("changes", []) or [])
+                for s in ((c.get("value", {}) or {}).get("statuses", []) or [])
+            ][:20],
+        }
         try:
-            WebhookEventLog.objects.create(
+            WebhookEventLog.objects.get_or_create(
                 event_id=event_id,
-                event_type="meta_whatsapp_status",
-                payload=payload,
-                processed=True,
+                defaults={
+                    "event_type": "meta_whatsapp_status",
+                    "payload": compact_summary,
+                    "processed": True,
+                },
             )
         except Exception:
             pass

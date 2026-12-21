@@ -123,6 +123,7 @@ class CustomerViewSet(TabularExportMixin, viewsets.ModelViewSet):
                 ("Outstanding Balance", fmt_inr_pdf(tot_balance), True),
             ],
             filename=f"{cust.code}_statement.pdf",
+            paper_size=(request.query_params.get("paper") or "A4").upper(),
         )
 
     def get_object(self):
@@ -386,13 +387,13 @@ class SupplierViewSet(TabularExportMixin, viewsets.ModelViewSet):
 
 class TransporterViewSet(viewsets.ModelViewSet):
     """
-    CRUD ViewSet for managing transporters.
+    CRUD ViewSet for managing transporters and courier agencies.
     """
 
     queryset = Transporter.objects.all()
     serializer_class = TransporterSerializer
     permission_classes = [IsAuthenticated, HasERPModulePermission]
-    erp_module = "Settings"
+    erp_modules = ["Settings", "Sales", "Purchase", "Inventory"]
 
 
 class SupplierBankAccountViewSet(viewsets.ModelViewSet):

@@ -16,19 +16,100 @@ from django.http import HttpResponse
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
+from reportlab.graphics.barcode.qr import QrCodeWidget
+from reportlab.graphics.shapes import Drawing
 from reportlab.lib import colors
-from reportlab.lib.pagesizes import A4, landscape
+from reportlab.lib.pagesizes import A4, A5, landscape
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.lib.units import mm
-from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+from reportlab.platypus import Image as RLImage, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
 from apps.common.utils import sanitize_csv_cell, sanitize_csv_filename
 
 _NAVY = colors.HexColor("#13213F")
+_BLUE = colors.HexColor("#1E40AF")
 _SLATE = colors.HexColor("#475569")
 _MUTED_BG = colors.HexColor("#F8FAFC")
 _ALT_ROW = colors.HexColor("#F1F5F9")
 _BORDER = colors.HexColor("#CBD5E1")
+
+
+def _resolve_pagesize(paper_size: str = "A4", use_landscape: bool = False):
+    base = A5 if (paper_size or "A4").strip().upper() == "A5" else A4
+    return landscape(base) if use_landscape else base
+
+
+def _inr_to_words(amount: Decimal | float | int) -> str:
+    """Convert numeric INR amount into Indian numbering words (Crore, Lakh, Thousand)."""
+    try:
+        amt = int(round(float(amount or 0)))
+    except Exception:
+        return "Zero Rupees only"
+    if amt == 0:
+        return "Zero Rupees only"
+    ones = [
+        "", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine",
+        "Ten", "Eleven", "Twelve", "Thirteen", "Fourteen", "Fifteen", "Sixteen",
+        "Seventeen", "Eighteen", "Nineteen",
+    ]
+    tens = ["", "", "Twenty", "Thirty", "Forty", "Fifty", "Sixty", "Seventy", "Eighty", "Ninety"]
+
+    def _two(n: int) -> str:
+        if n < 20:
+            return ones[n]
+        return f"{tens[n // 10]} {ones[n % 10]}".strip()
+
+    def _three(n: int) -> str:
+        if n >= 100:
+            rest = n % 100
+            return f"{ones[n // 100]} Hundred" + (f" {_two(rest)}" if rest else "")
+        return _two(n)
+
+    parts = []
+    if amt >= 10000000:
+        parts.append(f"{_two(amt // 10000000)} Crore")
+        amt %= 10000000
+    if amt >= 100000:
+        parts.append(f"{_two(amt // 100000)} Lakh")
+        amt %= 100000
+    if amt >= 1000:
+        parts.append(f"{_two(amt // 1000)} Thousand")
+        amt %= 1000
+    if amt > 0:
+        parts.append(_three(amt))
+    return " ".join(p for p in parts if p).strip() + " Rupees only"
+
+
+def get_business_template_settings() -> dict[str, Any]:
+    """Fetch Company + SystemSetting('business') template details for invoice PDFs."""
+    from apps.core.models import Company, SystemSetting
+
+    meta = get_company_export_meta()
+    company = Company.objects.first()
+    setting = SystemSetting.objects.filter(section="business").first()
+    sdata = setting.data if setting and isinstance(setting.data, dict) else {}
+    logo_path = ""
+    if company and getattr(company, "logo", None):
+        try:
+            logo_path = company.logo.path
+        except Exception:
+            logo_path = ""
+    return {
+        **meta,
+        "logo_path": logo_path,
+        "billing_address": sdata.get("billing_address") or meta.get("location", ""),
+        "shipping_address": sdata.get("shipping_address") or meta.get("location", ""),
+        "bank_name": sdata.get("bank_name") or "",
+        "bank_account_number": sdata.get("bank_account_number") or "",
+        "bank_ifsc": sdata.get("bank_ifsc") or "",
+        "bank_details": sdata.get("bank_details") or "",
+        "upi_id": sdata.get("upi_id") or "",
+        "footer_note": sdata.get("footer_note") or "Thanks for doing business with us!",
+        "authorized_signatory_label": sdata.get("authorized_signatory_label") or "Authorized Signatory",
+        "transport_field_5_label": sdata.get("transport_field_5_label") or "Tracking / Ref",
+        "default_paper_size": sdata.get("default_paper_size") or "A4",
+        "show_previous_balance_default": sdata.get("show_previous_balance_default", True),
+    }
 
 
 def get_company_export_meta() -> dict[str, str]:
@@ -237,20 +318,23 @@ def build_table_pdf_response(
     totals: Sequence[Any] | None = None,
     company_info: dict[str, str] | None = None,
     landscape_mode: bool | None = None,
+    paper_size: str = "A4",
 ) -> HttpResponse:
-    """Render an A4 tabular report/export PDF via ReportLab."""
+    """Render an A4 or A5 tabular report/export PDF via ReportLab."""
     meta = company_info or get_company_export_meta()
     use_landscape = landscape_mode if landscape_mode is not None else len(headers) > 6
-    pagesize = landscape(A4) if use_landscape else A4
+    pagesize = _resolve_pagesize(paper_size, use_landscape)
+    is_a5 = (paper_size or "A4").strip().upper() == "A5"
+    margin_lr = (8 if is_a5 else 12) * mm
 
     buf = io.BytesIO()
     doc = SimpleDocTemplate(
         buf,
         pagesize=pagesize,
-        leftMargin=12 * mm,
-        rightMargin=12 * mm,
-        topMargin=14 * mm,
-        bottomMargin=16 * mm,
+        leftMargin=margin_lr,
+        rightMargin=margin_lr,
+        topMargin=(10 if is_a5 else 14) * mm,
+        bottomMargin=(12 if is_a5 else 16) * mm,
         title=str(title),
     )
 
@@ -346,36 +430,41 @@ def build_document_pdf_response(
     filename: str,
     company_info: dict[str, str] | None = None,
     notes: str = "",
+    paper_size: str = "A4",
 ) -> HttpResponse:
     """
-    Render a standardized A4 business voucher PDF (Invoice, Quotation, PO, Bill, Receipt, etc.).
-    columns: list of (header_text, relative_width_weight, align['left'|'right'])
-    totals_rows: list of (label, formatted_value, is_grand_total)
+    Render a standardized A4 or A5 business voucher PDF (Quotation, PO, Bill, Receipt, etc.).
     """
     meta = company_info or get_company_export_meta()
+    is_a5 = (paper_size or "A4").strip().upper() == "A5"
+    pagesize = _resolve_pagesize(paper_size, False)
+    m_lr = (8 if is_a5 else 14) * mm
+    m_t = (9 if is_a5 else 14) * mm
+    m_b = (12 if is_a5 else 18) * mm
     buf = io.BytesIO()
     doc = SimpleDocTemplate(
         buf,
-        pagesize=A4,
-        leftMargin=14 * mm,
-        rightMargin=14 * mm,
-        topMargin=14 * mm,
-        bottomMargin=18 * mm,
+        pagesize=pagesize,
+        leftMargin=m_lr,
+        rightMargin=m_lr,
+        topMargin=m_t,
+        bottomMargin=m_b,
         title=f"{doc_title} {doc_number}",
     )
-    avail = A4[0] - doc.leftMargin - doc.rightMargin
+    avail = pagesize[0] - doc.leftMargin - doc.rightMargin
     styles = getSampleStyleSheet()
+    f_base = 7.0 if is_a5 else 8.5
 
-    h_co = ParagraphStyle("DocCo", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=14, textColor=_NAVY, leading=17)
-    h_doc = ParagraphStyle("DocType", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=15, textColor=_NAVY, alignment=2, leading=18)
-    s_small = ParagraphStyle("DocSmall", parent=styles["Normal"], fontName="Helvetica", fontSize=8.5, textColor=_SLATE, leading=11)
+    h_co = ParagraphStyle("DocCo", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=11 if is_a5 else 14, textColor=_NAVY, leading=13 if is_a5 else 17)
+    h_doc = ParagraphStyle("DocType", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=11.5 if is_a5 else 15, textColor=_NAVY, alignment=2, leading=14 if is_a5 else 18)
+    s_small = ParagraphStyle("DocSmall", parent=styles["Normal"], fontName="Helvetica", fontSize=f_base, textColor=_SLATE, leading=f_base + 2.5)
     s_small_r = ParagraphStyle("DocSmallR", parent=s_small, alignment=2)
-    s_lbl = ParagraphStyle("DocLbl", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=8, textColor=_SLATE, leading=10)
-    s_val = ParagraphStyle("DocVal", parent=styles["Normal"], fontName="Helvetica", fontSize=9, textColor=colors.HexColor("#0F172A"), leading=12)
+    s_lbl = ParagraphStyle("DocLbl", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=6.5 if is_a5 else 8, textColor=_SLATE, leading=9 if is_a5 else 10)
+    s_val = ParagraphStyle("DocVal", parent=styles["Normal"], fontName="Helvetica", fontSize=7.2 if is_a5 else 9, textColor=colors.HexColor("#0F172A"), leading=9.5 if is_a5 else 12)
     s_val_b = ParagraphStyle("DocValB", parent=s_val, fontName="Helvetica-Bold")
-    s_th = ParagraphStyle("DocTh", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=8.5, textColor=colors.white, leading=11)
+    s_th = ParagraphStyle("DocTh", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=f_base, textColor=colors.white, leading=f_base + 2.5)
     s_th_r = ParagraphStyle("DocThR", parent=s_th, alignment=2)
-    s_td = ParagraphStyle("DocTd", parent=styles["Normal"], fontName="Helvetica", fontSize=8.5, textColor=colors.HexColor("#0F172A"), leading=11)
+    s_td = ParagraphStyle("DocTd", parent=styles["Normal"], fontName="Helvetica", fontSize=f_base, textColor=colors.HexColor("#0F172A"), leading=f_base + 2.5)
     s_td_r = ParagraphStyle("DocTdR", parent=s_td, alignment=2)
 
     story = []
@@ -519,6 +608,7 @@ def render_gst_voucher_pdf(
     meta_pairs: Sequence[tuple[str, str]],
     filename: str,
     extra_totals: Sequence[tuple[str, str, bool]] | None = None,
+    paper_size: str = "A4",
 ) -> HttpResponse:
     """Shared PDF builder for line-based GST vouchers (Quotations, SOs, Invoices, POs, Bills)."""
     party_lines = []
@@ -599,7 +689,424 @@ def render_gst_voucher_pdf(
         totals_rows=totals_rows,
         filename=filename,
         notes=getattr(doc_obj, "notes", "") or "",
+        paper_size=paper_size,
     )
+
+
+def render_reference_sales_invoice_pdf(
+    inv,
+    *,
+    filename: str,
+    paper_size: str = "A4",
+    show_previous_balance: bool | None = None,
+) -> HttpResponse:
+    """
+    Renders the structured Tax Invoice / Invoice PDF matching the client reference layout
+    in Zamirzac Blue theme (without the Acknowledgement section), supporting A4 & A5.
+    """
+    import os
+
+    tpl = get_business_template_settings()
+    is_a5 = (paper_size or tpl.get("default_paper_size") or "A4").strip().upper() == "A5"
+    pagesize = _resolve_pagesize("A5" if is_a5 else "A4", False)
+    m_lr = (7 if is_a5 else 10) * mm
+    m_tb = (8 if is_a5 else 10) * mm
+
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buf,
+        pagesize=pagesize,
+        leftMargin=m_lr,
+        rightMargin=m_lr,
+        topMargin=m_tb,
+        bottomMargin=(11 if is_a5 else 14) * mm,
+        title=f"Invoice {inv.code}",
+    )
+    avail = pagesize[0] - doc.leftMargin - doc.rightMargin
+    styles = getSampleStyleSheet()
+    blue_hdr = _BLUE
+    dark = colors.HexColor("#0F172A")
+
+    fs = 6.2 if is_a5 else 7.6
+    fs_sm = 5.8 if is_a5 else 7.0
+    pad_v = 2.2 if is_a5 else 3.5
+    pad_h = 2.5 if is_a5 else 4.0
+
+    s_title = ParagraphStyle("InvTitle", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=10 if is_a5 else 12, alignment=1, textColor=dark)
+    s_co_h = ParagraphStyle("InvCoH", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=8.5 if is_a5 else 10.5, alignment=2, textColor=dark, leading=11 if is_a5 else 13)
+    s_co_sub = ParagraphStyle("InvCoSub", parent=styles["Normal"], fontName="Helvetica", fontSize=fs_sm, alignment=2, textColor=dark, leading=fs_sm + 2)
+    s_th = ParagraphStyle("InvTh", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=fs_sm, textColor=colors.white, leading=fs_sm + 2)
+    s_th_r = ParagraphStyle("InvThR", parent=s_th, alignment=2)
+    s_td = ParagraphStyle("InvTd", parent=styles["Normal"], fontName="Helvetica", fontSize=fs, textColor=dark, leading=fs + 2)
+    s_td_b = ParagraphStyle("InvTdB", parent=s_td, fontName="Helvetica-Bold")
+    s_td_r = ParagraphStyle("InvTdR", parent=s_td, alignment=2)
+    s_td_rb = ParagraphStyle("InvTdRB", parent=s_td_b, alignment=2)
+
+    story = []
+    doc_heading = "Invoice" if inv.is_non_gst else "Tax Invoice"
+    story.append(Paragraph(xml_escape(doc_heading), s_title))
+    story.append(Spacer(1, 2 * mm))
+
+    # Header block: Logo left + Company Details right
+    logo_cell: Any = Paragraph(f"<b>{xml_escape(tpl['name'])}</b>", ParagraphStyle("LAlt", parent=s_td_b, fontSize=9 if is_a5 else 11, textColor=blue_hdr))
+    if tpl.get("logo_path") and os.path.exists(tpl["logo_path"]):
+        try:
+            img_size = (16 if is_a5 else 24) * mm
+            logo_cell = RLImage(tpl["logo_path"], width=img_size, height=img_size, kind="proportional")
+        except Exception:
+            pass
+
+    co_lines = [
+        f"Billing Address:- {tpl['billing_address']}" if tpl.get("billing_address") else "",
+        f"Shipping Address:- {tpl['shipping_address']}" if tpl.get("shipping_address") and tpl["shipping_address"] != tpl.get("billing_address") else "",
+        " ".join(x for x in [f"Phone no.: {tpl['phone']}" if tpl.get("phone") else "", f"Email: {tpl['email']}" if tpl.get("email") else ""] if x),
+        " ".join(x for x in [f"GSTIN: {tpl['gstin']}," if tpl.get("gstin") else "", f"State: {tpl['state_code']}-{tpl['state']}" if tpl.get("state") else ""] if x),
+    ]
+    co_right_html = f"<b>{xml_escape(tpl['name'].upper())}</b><br/>" + "<br/>".join(xml_escape(l) for l in co_lines if l)
+    hdr_tbl = Table([[logo_cell, Paragraph(co_right_html, s_co_sub)]], colWidths=[avail * 0.24, avail * 0.76])
+    hdr_tbl.setStyle(TableStyle([
+        ("BOX", (0, 0), (-1, -1), 0.6, _BORDER),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("TOPPADDING", (0, 0), (-1, -1), 4),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+        ("LEFTPADDING", (0, 0), (-1, -1), 6),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+    ]))
+    story.append(hdr_tbl)
+
+    # 4-Column grid: Bill To | Ship To | Transportation Details | Invoice Details
+    cust = inv.customer
+    cust_addr = ", ".join(p for p in [getattr(cust, "address", ""), getattr(cust, "city", ""), getattr(cust, "state", "")] if p)
+    bill_to_lines = [f"<b>{xml_escape(getattr(cust, 'name', '') or '-')}</b>"]
+    if cust_addr:
+        bill_to_lines.append(xml_escape(cust_addr))
+    if getattr(cust, "phone", None):
+        bill_to_lines.append(f"Contact No. : {xml_escape(cust.phone)}")
+    if getattr(cust, "gstin", None):
+        bill_to_lines.append(f"GSTIN : {xml_escape(cust.gstin)}")
+    if getattr(cust, "state", None):
+        sc = getattr(cust, "state_code", "") or ""
+        bill_to_lines.append(f"State: {xml_escape(f'{sc}-{cust.state}'.strip('-'))}")
+
+    ship_addr = (getattr(inv, "ship_to_address", "") or "").strip() or cust_addr or "-"
+    t_name = (getattr(getattr(inv, "transporter", None), "name", "") or getattr(inv, "transport_name", "") or "").strip()
+    del_mode = (getattr(inv, "delivery_mode", "") or "").strip()
+    del_person = (getattr(inv, "delivery_person", "") or "").strip()
+    f5_label = tpl.get("transport_field_5_label") or "Field 5"
+    f5_val = (getattr(inv, "extra_field_5", "") or getattr(inv, "tracking_ref", "") or getattr(inv, "order_source", "") or "").strip()
+    trans_lines = [
+        f"Transport Name: {xml_escape(t_name or del_mode or '-')}",
+        f"Vehicle / Ref: {xml_escape((getattr(inv, 'vehicle_number', '') or getattr(inv, 'tracking_ref', '') or '-'))}",
+        f"Delivery Date: {xml_escape(str(getattr(inv, 'delivery_date', '') or '-'))}",
+        f"Delivery Location: {xml_escape(getattr(inv, 'delivery_location', '') or '-')}",
+        f"{xml_escape(f5_label)}: {xml_escape(f5_val or del_person or '-')}",
+    ]
+    place_supply = f"{getattr(cust, 'state_code', '') or '32'}-{getattr(cust, 'state', '') or 'Kerala'}"
+    inv_det_lines = [
+        f"Invoice No. : <b>{xml_escape(inv.code)}</b>",
+        f"Date : {xml_escape(str(inv.invoice_date))}",
+        f"Place of supply: {xml_escape(place_supply)}",
+    ]
+    if inv.customer_po_ref:
+        inv_det_lines.append(f"PO Ref: {xml_escape(inv.customer_po_ref)}")
+
+    meta_grid = Table(
+        [
+            [
+                Paragraph("Bill To", s_th),
+                Paragraph("Ship To", s_th),
+                Paragraph("Transportation Details", s_th),
+                Paragraph("Invoice Details", s_th),
+            ],
+            [
+                Paragraph("<br/>".join(bill_to_lines), s_td),
+                Paragraph(xml_escape(ship_addr), s_td),
+                Paragraph("<br/>".join(trans_lines), s_td),
+                Paragraph("<br/>".join(inv_det_lines), s_td),
+            ],
+        ],
+        colWidths=[avail * 0.28, avail * 0.24, avail * 0.26, avail * 0.22],
+    )
+    meta_grid.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), blue_hdr),
+        ("GRID", (0, 0), (-1, -1), 0.5, _BORDER),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("TOPPADDING", (0, 0), (-1, -1), pad_v),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), pad_v),
+        ("LEFTPADDING", (0, 0), (-1, -1), pad_h),
+        ("RIGHTPADDING", (0, 0), (-1, -1), pad_h),
+    ]))
+    story.append(meta_grid)
+
+    # Line items table
+    is_interstate = (inv.igst_amount or Decimal("0.00")) > Decimal("0.00")
+    if inv.is_non_gst:
+        item_cols = [
+            ("#", 0.35, "right"),
+            ("Item name", 3.4, "left"),
+            ("Quantity", 0.8, "right"),
+            ("Unit", 0.65, "left"),
+            ("Price/unit", 1.1, "right"),
+            ("Amount", 1.3, "right"),
+        ]
+    elif is_interstate:
+        item_cols = [
+            ("#", 0.35, "right"),
+            ("Item name", 2.4, "left"),
+            ("HSN/SAC", 0.9, "left"),
+            ("Quantity", 0.7, "right"),
+            ("Unit", 0.6, "left"),
+            ("Price/unit", 0.95, "right"),
+            ("Taxable Price/unit", 1.0, "right"),
+            ("Taxable amount", 1.1, "right"),
+            ("IGST", 1.05, "right"),
+            ("Amount", 1.15, "right"),
+        ]
+    else:
+        item_cols = [
+            ("#", 0.32, "right"),
+            ("Item name", 2.1, "left"),
+            ("HSN/SAC", 0.82, "left"),
+            ("Quantity", 0.65, "right"),
+            ("Unit", 0.55, "left"),
+            ("Price/unit", 0.9, "right"),
+            ("Taxable Price/unit", 0.95, "right"),
+            ("Taxable amount", 1.05, "right"),
+            ("CGST", 0.95, "right"),
+            ("SGST", 0.95, "right"),
+            ("Amount", 1.1, "right"),
+        ]
+
+    t_weight = sum(w for _, w, _ in item_cols)
+    col_w = [avail * (w / t_weight) for _, w, _ in item_cols]
+    it_rows: list[list[Any]] = [[Paragraph(xml_escape(h), s_th_r if al == "right" else s_th) for h, _, al in item_cols]]
+    total_qty = Decimal("0.00")
+    tax_by_rate: dict[Decimal, dict[str, Decimal]] = {}
+
+    for idx, ln in enumerate(inv.lines.select_related("item", "item__uom").all(), start=1):
+        iname = (getattr(getattr(ln, "item", None), "name", "") or "").strip()
+        desc = (getattr(ln, "description", "") or "").strip()
+        label_html = f"<b>{xml_escape(iname or desc or 'Item')}</b>" + (f"<br/><font size='{max(5, fs_sm - 0.5)}'>({xml_escape(desc)})</font>" if desc and desc != iname else "")
+        hsn = getattr(getattr(ln, "item", None), "hsn_code", "") if hasattr(getattr(ln, "item", None), "hsn_code") else ""
+        uom = getattr(getattr(getattr(ln, "item", None), "uom", None), "code", "") or "NOS"
+        qty_val = ln.quantity or Decimal("0.00")
+        total_qty += qty_val
+        unit_p = ln.unit_price or Decimal("0.00")
+        taxable_amt = ln.taxable_amount or Decimal("0.00")
+        taxable_unit = (taxable_amt / qty_val).quantize(Decimal("0.01")) if qty_val > 0 else unit_p
+        rate = ln.tax_rate or Decimal("0.00")
+        cgst_v = ln.cgst_amount or Decimal("0.00")
+        sgst_v = ln.sgst_amount or Decimal("0.00")
+        igst_v = ln.igst_amount or Decimal("0.00")
+        ltot = ln.line_total or Decimal("0.00")
+
+        bucket = tax_by_rate.setdefault(rate, {"taxable": Decimal("0.00"), "cgst": Decimal("0.00"), "sgst": Decimal("0.00"), "igst": Decimal("0.00")})
+        bucket["taxable"] += taxable_amt
+        bucket["cgst"] += cgst_v
+        bucket["sgst"] += sgst_v
+        bucket["igst"] += igst_v
+
+        if inv.is_non_gst:
+            row_cells = [
+                Paragraph(str(idx), s_td_r),
+                Paragraph(label_html, s_td),
+                Paragraph(f"{qty_val:g}", s_td_r),
+                Paragraph(xml_escape(uom.upper()), s_td),
+                Paragraph(fmt_inr_pdf(unit_p), s_td_r),
+                Paragraph(fmt_inr_pdf(ltot), s_td_r),
+            ]
+        elif is_interstate:
+            row_cells = [
+                Paragraph(str(idx), s_td_r),
+                Paragraph(label_html, s_td),
+                Paragraph(xml_escape(hsn or "-"), s_td),
+                Paragraph(f"{qty_val:g}", s_td_r),
+                Paragraph(xml_escape(uom.upper()), s_td),
+                Paragraph(fmt_inr_pdf(unit_p), s_td_r),
+                Paragraph(fmt_inr_pdf(taxable_unit), s_td_r),
+                Paragraph(fmt_inr_pdf(taxable_amt), s_td_r),
+                Paragraph(f"{fmt_inr_pdf(igst_v)}<br/>({rate:g}%)", s_td_r),
+                Paragraph(fmt_inr_pdf(ltot), s_td_r),
+            ]
+        else:
+            half_rate = rate / Decimal("2")
+            row_cells = [
+                Paragraph(str(idx), s_td_r),
+                Paragraph(label_html, s_td),
+                Paragraph(xml_escape(hsn or "-"), s_td),
+                Paragraph(f"{qty_val:g}", s_td_r),
+                Paragraph(xml_escape(uom.upper()), s_td),
+                Paragraph(fmt_inr_pdf(unit_p), s_td_r),
+                Paragraph(fmt_inr_pdf(taxable_unit), s_td_r),
+                Paragraph(fmt_inr_pdf(taxable_amt), s_td_r),
+                Paragraph(f"{fmt_inr_pdf(cgst_v)}<br/>({half_rate:g}%)", s_td_r),
+                Paragraph(f"{fmt_inr_pdf(sgst_v)}<br/>({half_rate:g}%)", s_td_r),
+                Paragraph(fmt_inr_pdf(ltot), s_td_r),
+            ]
+        it_rows.append(row_cells)
+
+    taxable_tot = inv.taxable_amount or Decimal("0.00")
+    cgst_tot = inv.cgst_amount or Decimal("0.00")
+    sgst_tot = inv.sgst_amount or Decimal("0.00")
+    igst_tot = inv.igst_amount or Decimal("0.00")
+    tax_tot = inv.tax_amount or (cgst_tot + sgst_tot + igst_tot)
+    grand_tot = inv.total_amount or Decimal("0.00")
+    exact_sub = taxable_tot + tax_tot
+    round_off = grand_tot - exact_sub
+
+    if inv.is_non_gst:
+        it_rows.append([Paragraph("", s_td), Paragraph("<b>Total</b>", s_td_b), Paragraph(f"<b>{total_qty:g}</b>", s_td_rb), Paragraph("", s_td), Paragraph("", s_td), Paragraph(f"<b>{fmt_inr_pdf(grand_tot)}</b>", s_td_rb)])
+    elif is_interstate:
+        it_rows.append([Paragraph("", s_td), Paragraph("<b>Total</b>", s_td_b), Paragraph("", s_td), Paragraph(f"<b>{total_qty:g}</b>", s_td_rb), Paragraph("", s_td), Paragraph("", s_td), Paragraph("", s_td), Paragraph(f"<b>{fmt_inr_pdf(taxable_tot)}</b>", s_td_rb), Paragraph(f"<b>{fmt_inr_pdf(igst_tot)}</b>", s_td_rb), Paragraph(f"<b>{fmt_inr_pdf(grand_tot)}</b>", s_td_rb)])
+    else:
+        it_rows.append([Paragraph("", s_td), Paragraph("<b>Total</b>", s_td_b), Paragraph("", s_td), Paragraph(f"<b>{total_qty:g}</b>", s_td_rb), Paragraph("", s_td), Paragraph("", s_td), Paragraph("", s_td), Paragraph(f"<b>{fmt_inr_pdf(taxable_tot)}</b>", s_td_rb), Paragraph(f"<b>{fmt_inr_pdf(cgst_tot)}</b>", s_td_rb), Paragraph(f"<b>{fmt_inr_pdf(sgst_tot)}</b>", s_td_rb), Paragraph(f"<b>{fmt_inr_pdf(grand_tot)}</b>", s_td_rb)])
+
+    items_tbl = Table(it_rows, colWidths=col_w, repeatRows=1)
+    items_tbl.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), blue_hdr),
+        ("BACKGROUND", (0, -1), (-1, -1), _MUTED_BG),
+        ("GRID", (0, 0), (-1, -1), 0.5, _BORDER),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("TOPPADDING", (0, 0), (-1, -1), pad_v),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), pad_v),
+        ("LEFTPADDING", (0, 0), (-1, -1), pad_h),
+        ("RIGHTPADDING", (0, 0), (-1, -1), pad_h),
+    ]))
+    story.append(items_tbl)
+
+    # Bottom Split: Left (Tax Type breakdown + Amount in Words + Payment Mode) & Right (Amounts)
+    tax_rows: list[list[Any]] = [[Paragraph("Tax type", s_th), Paragraph("Taxable amount", s_th_r), Paragraph("Rate", s_th_r), Paragraph("Tax amount", s_th_r)]]
+    if not inv.is_non_gst:
+        for r_val, vals in sorted(tax_by_rate.items()):
+            if is_interstate and vals["igst"] > 0:
+                tax_rows.append([Paragraph("IGST", s_td), Paragraph(fmt_inr_pdf(vals["taxable"]), s_td_r), Paragraph(f"{r_val:g}%", s_td_r), Paragraph(fmt_inr_pdf(vals["igst"]), s_td_r)])
+            else:
+                half_r = r_val / Decimal("2")
+                if vals["sgst"] > 0:
+                    tax_rows.append([Paragraph("SGST", s_td), Paragraph(fmt_inr_pdf(vals["taxable"]), s_td_r), Paragraph(f"{half_r:g}%", s_td_r), Paragraph(fmt_inr_pdf(vals["sgst"]), s_td_r)])
+                if vals["cgst"] > 0:
+                    tax_rows.append([Paragraph("CGST", s_td), Paragraph(fmt_inr_pdf(vals["taxable"]), s_td_r), Paragraph(f"{half_r:g}%", s_td_r), Paragraph(fmt_inr_pdf(vals["cgst"]), s_td_r)])
+    if len(tax_rows) == 1:
+        tax_rows.append([Paragraph("Exempt / Nil", s_td), Paragraph(fmt_inr_pdf(taxable_tot), s_td_r), Paragraph("0%", s_td_r), Paragraph(fmt_inr_pdf(Decimal("0.00")), s_td_r)])
+
+    left_w = avail * 0.54
+    right_w = avail * 0.46
+    tax_tbl = Table(tax_rows, colWidths=[left_w * 0.22, left_w * 0.32, left_w * 0.16, left_w * 0.30])
+    tax_tbl.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), blue_hdr),
+        ("GRID", (0, 0), (-1, -1), 0.5, _BORDER),
+        ("TOPPADDING", (0, 0), (-1, -1), pad_v),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), pad_v),
+        ("LEFTPADDING", (0, 0), (-1, -1), pad_h),
+        ("RIGHTPADDING", (0, 0), (-1, -1), pad_h),
+    ]))
+    words_tbl = Table([
+        [Paragraph("Invoice Amount In Words", ParagraphStyle("WT", parent=s_th, alignment=1))],
+        [Paragraph(xml_escape(_inr_to_words(grand_tot)), ParagraphStyle("WV", parent=s_td, alignment=1))],
+        [Paragraph("Payment mode", ParagraphStyle("PT", parent=s_th, alignment=1))],
+        [Paragraph(xml_escape(getattr(inv, "payment_mode", "") or "Credit"), ParagraphStyle("PV", parent=s_td, alignment=1))],
+    ], colWidths=[left_w])
+    words_tbl.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (0, 0), blue_hdr),
+        ("BACKGROUND", (0, 2), (0, 2), blue_hdr),
+        ("GRID", (0, 0), (-1, -1), 0.5, _BORDER),
+        ("TOPPADDING", (0, 0), (-1, -1), pad_v),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), pad_v),
+    ]))
+    left_stack = Table([[tax_tbl], [words_tbl]], colWidths=[left_w])
+    left_stack.setStyle(TableStyle([("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0), ("TOPPADDING", (0, 0), (-1, -1), 0), ("BOTTOMPADDING", (0, 0), (-1, -1), 0)]))
+
+    rec_amt = inv.received_amount or Decimal("0.00")
+    bal_amt = inv.balance_amount or Decimal("0.00")
+    show_prev = inv.show_previous_balance if show_previous_balance is None else show_previous_balance
+    amt_rows: list[list[Any]] = [
+        [Paragraph("Amounts", s_th), Paragraph("", s_th_r)],
+        [Paragraph("Sub Total", s_td), Paragraph(fmt_inr_pdf(exact_sub), s_td_r)],
+        [Paragraph("Round off", s_td), Paragraph(fmt_inr_pdf(round_off), s_td_r)],
+        [Paragraph("<b>Total</b>", s_td_b), Paragraph(f"<b>{fmt_inr_pdf(grand_tot)}</b>", s_td_rb)],
+        [Paragraph("Received", s_td), Paragraph(fmt_inr_pdf(rec_amt), s_td_r)],
+        [Paragraph("Balance", s_td), Paragraph(fmt_inr_pdf(bal_amt), s_td_r)],
+    ]
+    if show_prev:
+        prev_bal = inv.previous_balance_snapshot or Decimal("0.00")
+        curr_bal = prev_bal + bal_amt
+        amt_rows.append([Paragraph("Previous Balance", s_td), Paragraph(fmt_inr_pdf(prev_bal), s_td_r)])
+        amt_rows.append([Paragraph("<b>Current Balance</b>", s_td_b), Paragraph(f"<b>{fmt_inr_pdf(curr_bal)}</b>", s_td_rb)])
+
+    amt_tbl = Table(amt_rows, colWidths=[right_w * 0.55, right_w * 0.45])
+    amt_tbl.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), blue_hdr),
+        ("GRID", (0, 0), (-1, -1), 0.5, _BORDER),
+        ("SPAN", (0, 0), (1, 0)),
+        ("TOPPADDING", (0, 0), (-1, -1), pad_v),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), pad_v),
+        ("LEFTPADDING", (0, 0), (-1, -1), pad_h),
+        ("RIGHTPADDING", (0, 0), (-1, -1), pad_h),
+    ]))
+    mid_split = Table([[left_stack, amt_tbl]], colWidths=[left_w, right_w])
+    mid_split.setStyle(TableStyle([
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 0),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+        ("TOPPADDING", (0, 0), (-1, -1), 0),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
+    ]))
+    story.append(mid_split)
+
+    # Footer: Bank Details + UPI QR | Terms & Conditions | Authorized Signatory (NO Acknowledgement)
+    bank_lines = []
+    if tpl.get("bank_name"):
+        bank_lines.append(f"Name : {tpl['bank_name']}")
+    if tpl.get("bank_account_number"):
+        bank_lines.append(f"Account No. : {tpl['bank_account_number']}")
+    if tpl.get("bank_ifsc"):
+        bank_lines.append(f"IFSC code : {tpl['bank_ifsc']}")
+    if not bank_lines and tpl.get("bank_details"):
+        bank_lines.append(tpl["bank_details"])
+
+    bank_text = Paragraph("<br/>".join(xml_escape(l) for l in bank_lines) or "-", s_td)
+    if tpl.get("upi_id"):
+        upi_uri = f"upi://pay?pa={tpl['upi_id']}&pn={tpl['name']}&am={bal_amt if bal_amt > 0 else grand_tot}&cu=INR&tn={inv.code}"
+        qr_size = (14 if is_a5 else 19) * mm
+        qr_widget = QrCodeWidget(upi_uri)
+        b_box = qr_widget.getBounds()
+        bw = max(1, b_box[2] - b_box[0])
+        bh = max(1, b_box[3] - b_box[1])
+        d_qr = Drawing(qr_size, qr_size, transform=[qr_size / bw, 0, 0, qr_size / bh, 0, 0])
+        d_qr.add(qr_widget)
+        bank_cell: Any = Table([[d_qr, bank_text], [Paragraph("<b>UPI SCAN TO PAY</b>", ParagraphStyle("UPI", parent=s_td, fontSize=5.2, textColor=blue_hdr)), ""]], colWidths=[qr_size + 3 * mm, avail * 0.36 - qr_size - 5 * mm])
+        bank_cell.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("LEFTPADDING", (0, 0), (-1, -1), 1), ("RIGHTPADDING", (0, 0), (-1, -1), 1), ("TOPPADDING", (0, 0), (-1, -1), 1), ("BOTTOMPADDING", (0, 0), (-1, -1), 1)]))
+    else:
+        bank_cell = bank_text
+
+    terms_text = (tpl.get("footer_note") or "Thanks for doing business with us!") + (f"\n{inv.notes}" if inv.notes else "")
+    sig_label = tpl.get("authorized_signatory_label") or "Authorized Signatory"
+    sig_cell = Paragraph(
+        f"<font size='{fs_sm}'>For : <b>{xml_escape(tpl['name'].upper())}</b></font><br/><br/><br/><b>{xml_escape(sig_label)}</b>",
+        ParagraphStyle("SigC", parent=s_td, alignment=1),
+    )
+
+    ftr_tbl = Table(
+        [
+            [Paragraph("Bank Details", s_th), Paragraph("Terms and Conditions", s_th), Paragraph("Signatory", s_th)],
+            [bank_cell, Paragraph(xml_escape(terms_text).replace("\n", "<br/>"), s_td), sig_cell],
+        ],
+        colWidths=[avail * 0.36, avail * 0.34, avail * 0.30],
+    )
+    ftr_tbl.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), blue_hdr),
+        ("GRID", (0, 0), (-1, -1), 0.5, _BORDER),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("TOPPADDING", (0, 0), (-1, -1), pad_v),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), pad_v),
+        ("LEFTPADDING", (0, 0), (-1, -1), pad_h),
+        ("RIGHTPADDING", (0, 0), (-1, -1), pad_h),
+    ]))
+    story.append(ftr_tbl)
+
+    doc.build(story)
+    response = HttpResponse(buf.getvalue(), content_type="application/pdf")
+    return _apply_download_headers(response, filename, "pdf")
 
 
 def export_tabular_response(
@@ -614,6 +1121,7 @@ def export_tabular_response(
     totals: Sequence[Any] | None = None,
     company_info: dict[str, str] | None = None,
     landscape_mode: bool | None = None,
+    paper_size: str = "A4",
 ) -> HttpResponse:
     """Unified tabular exporter for format in ('csv', 'xlsx', 'pdf')."""
     normalized = (fmt or "csv").strip().lower()
@@ -633,6 +1141,7 @@ def export_tabular_response(
             totals=totals,
             company_info=company_info,
             landscape_mode=landscape_mode,
+            paper_size=paper_size,
         )
     raise ValueError(f"Unsupported export format '{fmt}'. Expected csv, xlsx, or pdf.")
 
@@ -668,6 +1177,7 @@ class TabularExportMixin:
         from rest_framework.response import Response
 
         fmt = (request.query_params.get("format") or "csv").strip().lower()
+        paper = (request.query_params.get("paper") or "A4").strip().upper()
         qs = self.filter_queryset(self.get_queryset())
         rows = self.get_export_rows(qs)
         totals = self.get_export_totals(qs, rows)
@@ -682,6 +1192,7 @@ class TabularExportMixin:
                 filename_stem=self.export_filename,
                 totals=totals,
                 landscape_mode=self.export_landscape,
+                paper_size=paper,
             )
         except ValueError as exc:
             return Response({"error": {"message": str(exc)}}, status=400)

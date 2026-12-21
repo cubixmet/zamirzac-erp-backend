@@ -109,6 +109,7 @@ class PurchaseOrderViewSet(TabularExportMixin, viewsets.ModelViewSet):
     @action(detail=True, methods=["get"], url_path="pdf")
     def pdf(self, request, pk=None):
         po = self.get_object()
+        paper_size = (request.query_params.get("paper") or "A4").upper()
         return render_gst_voucher_pdf(
             po,
             doc_title="Purchase Order",
@@ -122,6 +123,7 @@ class PurchaseOrderViewSet(TabularExportMixin, viewsets.ModelViewSet):
                 ("Prepared By", po.created_by.name if po.created_by else "-"),
             ],
             filename=f"{po.code}.pdf",
+            paper_size=paper_size,
         )
 
     def perform_create(self, serializer):
@@ -226,6 +228,7 @@ class PurchaseBillViewSet(TabularExportMixin, viewsets.ModelViewSet):
     @action(detail=True, methods=["get"], url_path="pdf")
     def pdf(self, request, pk=None):
         b = self.get_object()
+        paper_size = (request.query_params.get("paper") or "A4").upper()
         return render_gst_voucher_pdf(
             b,
             doc_title="Purchase Bill",
@@ -244,6 +247,7 @@ class PurchaseBillViewSet(TabularExportMixin, viewsets.ModelViewSet):
                 ("Paid", fmt_inr_pdf(b.paid_amount or Decimal("0.00")), False),
                 ("Balance Due", fmt_inr_pdf(b.balance_amount or Decimal("0.00")), False),
             ],
+            paper_size=paper_size,
         )
 
     def get_object(self):

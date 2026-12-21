@@ -411,6 +411,7 @@ class JournalEntryViewSet(TabularExportMixin, viewsets.ModelViewSet):
             ],
             filename=f"{je.entry_number}.pdf",
             notes=je.narration or "",
+            paper_size=(request.query_params.get("paper") or "A4").upper(),
         )
 
     def get_queryset(self):

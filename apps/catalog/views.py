@@ -6,6 +6,7 @@ Conforms strictly to frontend contracts in src/data/ops.ts.
 from django.db.models import Count, Max, Prefetch, ProtectedError, Q, Sum
 from django.utils import timezone
 from rest_framework import status, viewsets
+from rest_framework.decorators import action
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -379,15 +380,77 @@ class StockMovementViewSet(TabularExportMixin, viewsets.ModelViewSet):
 
 class StockTransferViewSet(viewsets.ModelViewSet):
     """
-    ViewSet for inter-warehouse stock transfers.
+    ViewSet for inter-warehouse stock transfers and external stock loan challans.
     Atomic ledger postings are coordinated on create.
     """
 
-    queryset = StockTransfer.objects.select_related("item", "from_branch", "to_branch", "created_by").all()
+    queryset = StockTransfer.objects.select_related("item", "item__uom", "from_branch", "to_branch", "created_by").all()
     serializer_class = StockTransferSerializer
     permission_classes = [IsAuthenticated, HasERPModulePermission]
     erp_module = "Inventory"
     http_method_names = ["get", "post", "head", "options"]
+
+    @action(detail=True, methods=["get"], url_path="pdf")
+    def pdf(self, request, pk=None):
+        from decimal import Decimal
+        from apps.common.exports import build_document_pdf_response, fmt_inr_pdf
+
+        trf = self.get_object()
+        paper = (request.query_params.get("paper") or "A4").upper()
+        unit_val = trf.unit_value or Decimal("0.00")
+        total_val = (trf.quantity or Decimal("0")) * unit_val
+        title_map = {
+            "Internal": "Stock Transfer Challan",
+            "Loan Out": "Stock Loan Issue Bill / Challan",
+            "Loan In": "Borrowed Stock Receipt Challan",
+            "Loan Return": "Stock Loan Return Challan",
+        }
+        party_lines = []
+        if trf.party_name:
+            party_lines.append(trf.party_name)
+            if trf.party_address:
+                party_lines.append(trf.party_address)
+            if trf.party_gstin:
+                party_lines.append(f"GSTIN: {trf.party_gstin}")
+            if trf.party_phone:
+                party_lines.append(f"Phone: {trf.party_phone}")
+        else:
+            party_lines.append(trf.to_branch.name if trf.to_branch else "Destination Warehouse")
+
+        return build_document_pdf_response(
+            doc_title=title_map.get(trf.transfer_type, "Stock Transfer Challan"),
+            doc_number=trf.code,
+            doc_date=str(trf.transfer_date or ""),
+            status_label=trf.transfer_type,
+            party_heading="External Company / Destination" if trf.party_name else "To Warehouse",
+            party_lines=party_lines,
+            meta_pairs=[
+                ("Type", trf.transfer_type),
+                ("From Warehouse", trf.from_branch.name if trf.from_branch else (trf.party_name or "-")),
+                ("To Warehouse", trf.to_branch.name if trf.to_branch else (trf.party_name or "-")),
+                ("Expected Return", str(trf.expected_return_date or "-")),
+            ],
+            columns=[
+                ("#", 0.5, "right"),
+                ("Item", 3.5, "left"),
+                ("Qty", 1.0, "right"),
+                ("Unit", 0.8, "left"),
+                ("Declared Value", 1.4, "right"),
+                ("Total Value", 1.5, "right"),
+            ],
+            line_rows=[[
+                "1",
+                f"{trf.item.name} ({trf.item.code})",
+                f"{trf.quantity:.2f}",
+                trf.item.uom.code if trf.item.uom else "Nos",
+                fmt_inr_pdf(unit_val),
+                fmt_inr_pdf(total_val),
+            ]],
+            totals_rows=[("Total Declared Value", fmt_inr_pdf(total_val), True)],
+            filename=f"{trf.code}.pdf",
+            notes=trf.notes or "Returnable stock transfer challan.",
+            paper_size=paper,
+        )
 
     def get_queryset(self):
         qs = super().get_queryset()

@@ -450,6 +450,7 @@ class SalesInvoiceLineSerializer(SalesLineValidationMixin, serializers.ModelSeri
 
     item_code = serializers.CharField(source="item.code", read_only=True)
     item_name = serializers.CharField(source="item.name", read_only=True)
+    uom_code = serializers.CharField(source="item.uom.code", read_only=True, default="NOS")
 
     class Meta:
         model = SalesInvoiceLine
@@ -458,6 +459,7 @@ class SalesInvoiceLineSerializer(SalesLineValidationMixin, serializers.ModelSeri
             "item",
             "item_code",
             "item_name",
+            "uom_code",
             "description",
             "quantity",
             "unit_price",
@@ -516,6 +518,12 @@ class SalesInvoiceSerializer(serializers.ModelSerializer):
     customer_address = serializers.CharField(
         source="customer.address", read_only=True
     )
+    transporter_name = serializers.CharField(
+        source="transporter.name", read_only=True, default=""
+    )
+    quotation_code = serializers.CharField(
+        source="quotation.code", read_only=True, default=""
+    )
     code = serializers.CharField(required=False, allow_blank=True)
     round_off = serializers.DecimalField(
         max_digits=5, decimal_places=2, required=False, write_only=True
@@ -540,12 +548,29 @@ class SalesInvoiceSerializer(serializers.ModelSerializer):
             "customer_address",
             "sales_order",
             "quotation",
+            "quotation_code",
             "branch",
             "customer_po_ref",
             "invoice_date",
             "due_date",
             "status",
             "salesperson",
+            "order_source",
+            "delivery_mode",
+            "transporter",
+            "transporter_name",
+            "transport_name",
+            "vehicle_number",
+            "delivery_person",
+            "delivery_person_phone",
+            "delivery_date",
+            "delivery_location",
+            "tracking_ref",
+            "ship_to_address",
+            "payment_mode",
+            "extra_field_5",
+            "show_previous_balance",
+            "previous_balance_snapshot",
             "gross_amount",
             "discount_amount",
             "taxable_amount",
@@ -720,6 +745,18 @@ class SalesInvoiceSerializer(serializers.ModelSerializer):
         branch_state, customer_state = self._resolve_states(branch, customer)
 
         with transaction.atomic():
+            if "previous_balance_snapshot" not in validated_data and customer is not None:
+                from django.db.models import Sum
+
+                prev_bal = (
+                    SalesInvoice.objects.filter(
+                        customer=customer,
+                        is_non_gst=is_non_gst,
+                        balance_amount__gt=Decimal("0.00"),
+                    ).aggregate(total=Sum("balance_amount"))["total"]
+                    or Decimal("0.00")
+                )
+                validated_data["previous_balance_snapshot"] = prev_bal
             invoice = SalesInvoice.objects.create(**validated_data)
             for line_data in lines_data:
                 prepared = self._prepare_line_data(line_data, is_non_gst=is_non_gst)
@@ -1271,6 +1308,7 @@ class SalesFollowUpSerializer(serializers.ModelSerializer):
     type = serializers.CharField(source="follow_up_type", required=False)
     iso = serializers.DateField(source="scheduled_date", required=False)
     date = serializers.SerializerMethodField()
+    quotation_code = serializers.CharField(source="quotation.code", read_only=True, default="")
 
     class Meta:
         model = SalesFollowUp
@@ -1280,8 +1318,12 @@ class SalesFollowUpSerializer(serializers.ModelSerializer):
             "code",
             "customer",
             "lead",
+            "quotation",
+            "quotation_code",
             "contact",
             "scheduled_date",
+            "scheduled_time",
+            "reminder_sent",
             "iso",
             "date",
             "type",

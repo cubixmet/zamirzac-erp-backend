@@ -673,6 +673,45 @@ class SalesInvoice(BaseERPModel):
         db_index=True,
         help_text="When True, this bill is excluded from GST returns, GST reports, and Normal Mode totals.",
     )
+    # Delivery, dispatch & invoice presentation fields
+    order_source = models.CharField(
+        max_length=60,
+        blank=True,
+        help_text="How the order came (Phone, WhatsApp, Walk-in, Email, Quotation, PO)",
+    )
+    delivery_mode = models.CharField(
+        max_length=60,
+        blank=True,
+        help_text="Delivery method (By Hand, Courier, Transport, Company Vehicle, Self Pickup)",
+    )
+    transporter = models.ForeignKey(
+        "parties.Transporter",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="sales_invoices",
+        help_text="Optional linked transporter or courier agency",
+    )
+    transport_name = models.CharField(max_length=150, blank=True)
+    vehicle_number = models.CharField(max_length=60, blank=True)
+    delivery_person = models.CharField(max_length=150, blank=True)
+    delivery_person_phone = models.CharField(max_length=30, blank=True)
+    delivery_date = models.DateField(null=True, blank=True)
+    delivery_location = models.CharField(max_length=255, blank=True)
+    tracking_ref = models.CharField(max_length=120, blank=True)
+    ship_to_address = models.TextField(blank=True)
+    payment_mode = models.CharField(max_length=50, blank=True, default="Credit")
+    extra_field_5 = models.CharField(max_length=150, blank=True)
+    show_previous_balance = models.BooleanField(
+        default=True,
+        help_text="Whether Previous/Current balance & previous price hints are visible on bill/print",
+    )
+    previous_balance_snapshot = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        default=Decimal("0.00"),
+        help_text="Customer balance prior to this invoice for print/PDF display",
+    )
 
     class Meta:
         ordering = ["-invoice_date", "-id"]
@@ -1120,6 +1159,15 @@ class SalesFollowUp(BaseERPModel):
     )
     contact = models.CharField(max_length=200, blank=True)
     scheduled_date = models.DateField(db_index=True)
+    scheduled_time = models.TimeField(null=True, blank=True)
+    quotation = models.ForeignKey(
+        Quotation,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="follow_ups",
+    )
+    reminder_sent = models.BooleanField(default=False, db_index=True)
     follow_up_type = models.CharField(max_length=50, choices=TYPE_CHOICES, default="Call")
     assigned = models.CharField(max_length=150, default="Sales Team")
     notes = models.TextField(blank=True)

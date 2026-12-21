@@ -229,3 +229,77 @@ def dispatch_overdue_reminders_whatsapp(min_balance="1.00"):
 
     logger.info("Queued %d WhatsApp payment reminders.", queued)
     return {"queued_count": queued, "eligible_invoices": invoices.count()}
+
+
+@shared_task(name="apps.communication.tasks.dispatch_crm_meeting_reminders")
+def dispatch_crm_meeting_reminders():
+    """
+    Daily task checking scheduled CRM follow-ups / meetings due today (or overdue)
+    and generating in-app notifications + optional reminder emails.
+    """
+    from apps.core.models import Notification
+    from apps.sales.models import SalesFollowUp
+
+    today = timezone.localdate()
+    due_items = SalesFollowUp.objects.filter(
+        status="Scheduled",
+        scheduled_date__lte=today,
+        reminder_sent=False,
+    ).select_related("lead", "quotation")
+
+    notified = 0
+    for fu in due_items:
+        time_part = f" at {fu.scheduled_time.strftime('%H:%M')}" if fu.scheduled_time else ""
+        q_part = f" · {fu.quotation.code}" if fu.quotation else ""
+        title = f"{fu.follow_up_type} reminder: {fu.customer}"
+        Notification.objects.create(
+            user=None,
+            category="Automation",
+            title=title,
+            body=f"{fu.code}{q_part} scheduled on {fu.scheduled_date}{time_part} (Assigned: {fu.assigned}). {fu.notes}".strip()[:400],
+            link="/crm/follow-ups",
+        )
+        fu.reminder_sent = True
+        fu.save(update_fields=["reminder_sent", "updated_at"])
+        notified += 1
+
+    return {"reminders_dispatched": notified}
+
+
+@shared_task(name="apps.communication.tasks.cleanup_old_audit_and_log_records")
+def cleanup_old_audit_and_log_records():
+    """
+    Database storage optimization task:
+    - Clears bulky raw payloads on processed WebhookEventLog older than 30 days.
+    - Deletes read in-app notifications older than 30 days.
+    - Prunes AuditLog rows older than configured retention window (default 365 days when audit_trail_years is enabled).
+    """
+    from datetime import timedelta
+    from apps.communication.models import WebhookEventLog
+    from apps.core.models import AuditLog, Notification, SystemSetting
+
+    now = timezone.now()
+    cutoff_30 = now - timedelta(days=30)
+
+    trimmed_webhooks = WebhookEventLog.objects.filter(
+        processed=True,
+        created_at__lt=cutoff_30,
+    ).exclude(payload={}).update(payload={})
+
+    deleted_notifs, _ = Notification.objects.filter(
+        is_read=True,
+        created_at__lt=cutoff_30,
+    ).delete()
+
+    sys_setting = SystemSetting.objects.filter(section="system").first()
+    sys_data = sys_setting.data if sys_setting and isinstance(sys_setting.data, dict) else {}
+    retention_days = int(sys_data.get("audit_retention_days") or (365 if sys_data.get("audit_trail_years", True) else 90))
+    cutoff_audit = now - timedelta(days=max(30, retention_days))
+
+    deleted_audits, _ = AuditLog.objects.filter(timestamp__lt=cutoff_audit).delete()
+
+    return {
+        "trimmed_webhook_payloads": trimmed_webhooks,
+        "deleted_read_notifications": deleted_notifs,
+        "deleted_expired_audits": deleted_audits,
+    }

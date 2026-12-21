@@ -4,8 +4,13 @@ Conforms strictly to frontend contracts in src/data/hr.ts and ERP RBAC matrix.
 """
 
 from decimal import Decimal
+import calendar
+import csv
+import datetime as dt
+import io
 from django.db import connection, transaction
 from django.db.models import Q, Sum
+from django.http import HttpResponse
 from django.utils import timezone
 from django.utils.dateparse import parse_date
 from typing import Any, cast
@@ -15,6 +20,7 @@ from rest_framework.exceptions import NotFound, ValidationError
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.request import Request
 from rest_framework.response import Response
+from rest_framework.views import APIView
 
 import hashlib
 import secrets
@@ -22,7 +28,7 @@ import string
 from apps.common.exports import TabularExportMixin, build_document_pdf_response, fmt_inr_pdf
 from apps.common.permissions import HasERPModulePermission
 from apps.common.utils import haversine_distance_meters
-from apps.core.models import Branch, Role, User, UserManager
+from apps.core.models import Branch, Role, SystemSetting, User, UserManager
 from apps.hr.services.email_notifications import (
     claim_welcome_email_slot,
     release_welcome_email_slot,
@@ -35,6 +41,7 @@ from apps.hr.models import (
     Department,
     Designation,
     Employee,
+    Holiday,
     LeaveRequest,
     LeaveType,
     PayrollRun,
@@ -49,12 +56,15 @@ from apps.hr.serializers import (
     DepartmentSerializer,
     DesignationSerializer,
     EmployeeSerializer,
+    HolidaySerializer,
     LeaveRequestSerializer,
     LeaveTypeSerializer,
     PayrollRunSerializer,
     PayrollSlipSerializer,
     SalaryRevisionSerializer,
     TravelClaimSerializer,
+    compute_role_salary_split,
+    get_hr_policy_data,
     validate_and_decode_selfie,
 )
 
@@ -349,10 +359,16 @@ class EmployeeViewSet(TabularExportMixin, HRModelViewSet):
             return val.quantize(Decimal("0.01"))
 
         basic = _parse_non_neg("basic_salary", employee.basic_salary)
+        role_alw = _parse_non_neg("role_allowance", employee.role_allowance)
         hra = _parse_non_neg("hra", employee.hra)
         conveyance = _parse_non_neg("conveyance", employee.conveyance)
         special = _parse_non_neg("special_allowance", employee.special_allowance)
-        gross = (basic + hra + conveyance + special).quantize(Decimal("0.01"))
+        if payload.get("auto_split") and payload.get("gross_salary") is not None:
+            target_gross = _parse_non_neg("gross_salary", employee.gross_salary)
+            other = hra + conveyance + special
+            base_pool = max(Decimal("0.00"), target_gross - other)
+            basic, role_alw, _ = compute_role_salary_split(base_pool, designation=employee.designation)
+        gross = (basic + role_alw + hra + conveyance + special).quantize(Decimal("0.01"))
 
         def _parse_bool(key, fallback):
             if key not in payload:
@@ -371,6 +387,7 @@ class EmployeeViewSet(TabularExportMixin, HRModelViewSet):
             old_gross = Decimal(str(locked.gross_salary or "0.00"))
             changed = (
                 basic != locked.basic_salary
+                or role_alw != locked.role_allowance
                 or hra != locked.hra
                 or conveyance != locked.conveyance
                 or special != locked.special_allowance
@@ -378,6 +395,7 @@ class EmployeeViewSet(TabularExportMixin, HRModelViewSet):
                 or esi_app != locked.esi_applicable
             )
             locked.basic_salary = basic
+            locked.role_allowance = role_alw
             locked.hra = hra
             locked.conveyance = conveyance
             locked.special_allowance = special
@@ -387,6 +405,7 @@ class EmployeeViewSet(TabularExportMixin, HRModelViewSet):
             locked.save(
                 update_fields=[
                     "basic_salary",
+                    "role_allowance",
                     "hra",
                     "conveyance",
                     "special_allowance",
@@ -671,6 +690,9 @@ class AttendanceRecordViewSet(TabularExportMixin, HRModelViewSet):
                 filename_prefix=f"selfie_{employee.code}_{today}_{now_time_str.replace(':', '')}",
             )
 
+        policy = get_hr_policy_data()
+        grace_mins = int(policy.get("late_grace_minutes") or 5)
+
         with transaction.atomic():
             record = (
                 AttendanceRecord.objects.select_for_update()
@@ -679,8 +701,18 @@ class AttendanceRecordViewSet(TabularExportMixin, HRModelViewSet):
             )
 
             if not record:
-                # Check-in
-                status_val = "Late" if now_time_str > "09:30" else "Present"
+                # Check-in: compute late_minutes against Employee.shift_start + configured grace
+                shift_start_str = (employee.shift_start or "09:30").strip()
+                late_mins = 0
+                try:
+                    sh_h, sh_m = [int(p) for p in shift_start_str.split(":")[:2]]
+                    nw_h, nw_m = [int(p) for p in now_time_str.split(":")[:2]]
+                    diff = (nw_h * 60 + nw_m) - (sh_h * 60 + sh_m)
+                    if diff > grace_mins:
+                        late_mins = diff
+                except Exception:
+                    late_mins = 0
+                status_val = "Late" if late_mins > 0 else "Present"
                 loc_label = f"{branch.name} (Verified GPS)" if dist is not None else branch.name
                 record = AttendanceRecord.objects.create(
                     employee=employee,
@@ -688,6 +720,7 @@ class AttendanceRecordViewSet(TabularExportMixin, HRModelViewSet):
                     status=status_val,
                     check_in=now_time_str,
                     check_out="—",
+                    late_minutes=late_mins,
                     location=loc_label,
                     latitude=data.get("latitude"),
                     longitude=data.get("longitude"),
@@ -697,7 +730,18 @@ class AttendanceRecordViewSet(TabularExportMixin, HRModelViewSet):
                     record.selfie.save(selfie_file.name or f"selfie_{record.pk}.jpg", selfie_file, save=True)
                 action_taken = "Check-in"
             else:
-                # Check-out or update check-out
+                # Check-out guard: block duplicate check-outs once checked out today
+                if record.check_out and record.check_out not in ("", "—"):
+                    return Response(
+                        {
+                            "success": False,
+                            "error": {
+                                "code": "ALREADY_CLOCKED_OUT",
+                                "message": f"You already clocked out today at {record.check_out}.",
+                            },
+                        },
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
                 record.check_out = now_time_str
                 record.latitude = data.get("latitude")
                 record.longitude = data.get("longitude")
@@ -714,9 +758,11 @@ class AttendanceRecordViewSet(TabularExportMixin, HRModelViewSet):
                     except Exception:
                         pass
                 record.location = f"{branch.name} (Verified GPS)" if dist is not None else branch.name
+                update_cols = ["check_out", "hours_worked", "location", "latitude", "longitude", "accuracy_meters", "updated_at"]
                 if selfie_file:
-                    record.selfie.save(selfie_file.name or f"selfie_{record.pk}.jpg", selfie_file, save=False)
-                record.save(update_fields=["check_out", "hours_worked", "location", "latitude", "longitude", "accuracy_meters", "selfie", "updated_at"])
+                    record.check_out_selfie.save(selfie_file.name or f"checkout_{record.pk}.jpg", selfie_file, save=False)
+                    update_cols.append("check_out_selfie")
+                record.save(update_fields=update_cols)
                 action_taken = "Check-out"
 
         return Response(
@@ -1123,6 +1169,23 @@ class PayrollRunViewSet(HRModelViewSet):
                 )
 
             active_emps = Employee.objects.filter(is_active=True).order_by("code")
+            hr_policy = get_hr_policy_data()
+            late_enabled = bool(hr_policy.get("late_deduction_enabled", True))
+            late_grace = int(hr_policy.get("late_grace_minutes") or 5)
+            late_mode = str(hr_policy.get("late_deduction_mode") or "per_minute")
+            late_fixed_rate = float(hr_policy.get("late_fixed_rate_per_minute") or 5.0)
+            sandwich_enabled = bool(hr_policy.get("sandwich_leave_enabled", False))
+            sandwich_weekly = bool(hr_policy.get("sandwich_apply_weekly_off", True))
+            sandwich_holidays = bool(hr_policy.get("sandwich_apply_holidays", True))
+            weekly_off_names = {str(w).strip().lower() for w in (hr_policy.get("weekly_off_days") or ["Sunday"])}
+
+            _, days_in_month = calendar.monthrange(year, month_num)
+            month_start = dt.date(year, month_num, 1)
+            month_end = dt.date(year, month_num, days_in_month)
+            holiday_dates = set(
+                Holiday.objects.filter(is_active=True, date__gte=month_start - dt.timedelta(days=3), date__lte=month_end + dt.timedelta(days=3))
+                .values_list("date", flat=True)
+            )
             # Pre-aggregate approved travel allowances in one query to avoid N+1 lookups
             travel_map = {
                 row["employee_id"]: float(row["total"] or 0)
@@ -1142,12 +1205,13 @@ class PayrollRunViewSet(HRModelViewSet):
 
             for emp in active_emps:
                 basic = float(emp.basic_salary or 0)
+                role_alw = float(emp.role_allowance or 0)
                 hra = float(emp.hra or 0)
                 conveyance = float(emp.conveyance or 0)
                 special = float(emp.special_allowance or 0)
-                gross = float(emp.gross_salary or (basic + hra + conveyance + special))
-                if gross <= 0 and (basic + hra + conveyance + special) > 0:
-                    gross = basic + hra + conveyance + special
+                gross = float(emp.gross_salary or (basic + role_alw + hra + conveyance + special))
+                if gross <= 0 and (basic + role_alw + hra + conveyance + special) > 0:
+                    gross = basic + role_alw + hra + conveyance + special
 
                 # Attendance records for month
                 att_qs = AttendanceRecord.objects.filter(
@@ -1159,22 +1223,84 @@ class PayrollRunViewSet(HRModelViewSet):
                 half_days = att_qs.filter(status="Half Day").count()
                 att_lop = float(absent_days) + (float(half_days) * 0.5)
 
+                # Late minutes sum (stored late_minutes or derived from check_in vs shift_start for status=Late)
+                emp_late_mins = 0
+                if late_enabled:
+                    shift_str = (emp.shift_start or "09:30").strip()
+                    try:
+                        sh_h, sh_m = [int(p) for p in shift_str.split(":")[:2]]
+                        shift_total_m = sh_h * 60 + sh_m
+                    except Exception:
+                        shift_total_m = 9 * 60 + 30
+                    for rec in att_qs:
+                        if rec.late_minutes and rec.late_minutes > 0:
+                            emp_late_mins += int(rec.late_minutes)
+                        elif rec.status == "Late" and rec.check_in and ":" in rec.check_in:
+                            try:
+                                ch, cm = [int(p) for p in rec.check_in.split(":")[:2]]
+                                diff = (ch * 60 + cm) - shift_total_m
+                                if diff > late_grace:
+                                    emp_late_mins += diff
+                            except Exception:
+                                pass
+
                 # Approved LOP leaves for month
                 leave_qs = LeaveRequest.objects.filter(
                     employee=emp,
-                    status="Approved",
+                    status__in=["Approved", "Completed"],
                     leave_type__in=["LOP", "Unpaid"],
                     from_date__year=year,
                     from_date__month=month_num
                 )
                 leave_lop = sum(float(leave_req.days) for leave_req in leave_qs)
 
-                total_lop = min(30.0, att_lop + leave_lop)
+                # Sandwich Leave rule: off-days/holidays sandwiched between leave/absent days count as LOP
+                sandwich_lop = 0.0
+                if sandwich_enabled and (sandwich_weekly or sandwich_holidays):
+                    non_working_absent_dates: set[dt.date] = set(
+                        att_qs.filter(status="Absent").values_list("date", flat=True)
+                    )
+                    all_emp_leaves = LeaveRequest.objects.filter(
+                        employee=emp,
+                        status__in=["Approved", "Completed"],
+                        to_date__gte=month_start - dt.timedelta(days=5),
+                        from_date__lte=month_end + dt.timedelta(days=5),
+                    )
+                    for lv in all_emp_leaves:
+                        cur = lv.from_date
+                        while cur <= lv.to_date:
+                            non_working_absent_dates.add(cur)
+                            cur += dt.timedelta(days=1)
+
+                    def _is_off_day(d: dt.date) -> bool:
+                        is_wk = sandwich_weekly and (d.strftime("%A").lower() in weekly_off_names)
+                        is_hol = sandwich_holidays and (d in holiday_dates)
+                        return is_wk or is_hol
+
+                    d_idx = 1
+                    while d_idx <= days_in_month:
+                        cur_d = dt.date(year, month_num, d_idx)
+                        if _is_off_day(cur_d) and cur_d not in non_working_absent_dates:
+                            block = [cur_d]
+                            nxt = d_idx + 1
+                            while nxt <= days_in_month and _is_off_day(dt.date(year, month_num, nxt)):
+                                block.append(dt.date(year, month_num, nxt))
+                                nxt += 1
+                            day_before = cur_d - dt.timedelta(days=1)
+                            day_after = block[-1] + dt.timedelta(days=1)
+                            if day_before in non_working_absent_dates and day_after in non_working_absent_dates:
+                                sandwich_lop += float(len(block))
+                            d_idx = nxt
+                        else:
+                            d_idx += 1
+
+                total_lop = min(30.0, att_lop + leave_lop + sandwich_lop)
                 paid_days = max(0.0, 30.0 - total_lop)
 
                 # Pro-rated earnings based on paid days + approved travel allowance
                 rate_ratio = paid_days / 30.0
                 earned_basic = round(basic * rate_ratio, 2)
+                earned_role = round(role_alw * rate_ratio, 2)
                 earned_hra = round(hra * rate_ratio, 2)
                 earned_conveyance = round(conveyance * rate_ratio, 2)
                 earned_special = round(special * rate_ratio, 2)
@@ -1182,6 +1308,15 @@ class PayrollRunViewSet(HRModelViewSet):
                 lop_deduction = round(gross * (total_lop / 30.0), 2)
                 earned_salary = round(gross - lop_deduction, 2)
                 earned_gross = round(earned_salary + approved_ta, 2)
+
+                # Minute-based late salary deduction
+                late_deduction = 0.0
+                if late_enabled and emp_late_mins > 0 and gross > 0:
+                    if late_mode == "fixed_per_minute":
+                        late_deduction = round(late_fixed_rate * emp_late_mins, 2)
+                    else:
+                        per_minute_rate = gross / (30.0 * 480.0)
+                        late_deduction = round(per_minute_rate * emp_late_mins, 2)
 
                 # Statutory deductions
                 pf = (
@@ -1196,7 +1331,7 @@ class PayrollRunViewSet(HRModelViewSet):
                 )
                 pt = 208.0 if (gross > 20000.0 and earned_salary > 10000.0) else 0.0
                 tds = round((earned_salary - 62500.0) * 0.1, 2) if earned_salary > 62500.0 else 0.0
-                emp_deductions = round(min(earned_gross, pf + esi + pt + tds), 2)
+                emp_deductions = round(min(earned_gross, pf + esi + pt + tds + late_deduction), 2)
                 net = max(0.0, round(earned_gross - emp_deductions, 2))
 
                 clean_emp_code = (emp.code or str(emp.pk)).replace("EMP-", "")
@@ -1208,13 +1343,17 @@ class PayrollRunViewSet(HRModelViewSet):
                     "month": payroll_run.month,
                     "working_days": round(paid_days),
                     "lop_days": round(total_lop),
+                    "sandwich_lop_days": Decimal(str(round(sandwich_lop, 1))),
                     "basic": Decimal(str(earned_basic)),
+                    "role_allowance": Decimal(str(earned_role)),
                     "hra": Decimal(str(earned_hra)),
                     "conveyance": Decimal(str(earned_conveyance)),
                     "special": Decimal(str(earned_special)),
                     "overtime": Decimal("0.00"),
                     "ta": Decimal(str(approved_ta)),
                     "adjust": Decimal("0.00"),
+                    "late_minutes": emp_late_mins,
+                    "late_deduction": Decimal(str(late_deduction)),
                     "pf": Decimal(str(pf)),
                     "esi": Decimal(str(esi)),
                     "pt": Decimal(str(pt)),
@@ -1301,6 +1440,7 @@ class PayrollSlipViewSet(TabularExportMixin, HRModelViewSet):
     @action(detail=True, methods=["get"], url_path="pdf")
     def pdf(self, request, pk=None):
         s = self.get_object()
+        paper = (request.query_params.get("paper") or "A4").upper()
         emp = s.employee
         party_lines = [emp.name] if emp else ["-"]
         if emp:
@@ -1311,9 +1451,20 @@ class PayrollSlipViewSet(TabularExportMixin, HRModelViewSet):
                 party_lines.append(" · ".join(p for p in [dept, desig] if p))
         earnings_deductions = [
             ["Basic Salary", fmt_inr_pdf(s.basic), "Provident Fund (PF)", fmt_inr_pdf(s.pf)],
-            ["House Rent Allowance (HRA)", fmt_inr_pdf(s.hra), "ESI", fmt_inr_pdf(s.esi)],
-            ["Conveyance", fmt_inr_pdf(s.conveyance), "Professional Tax (PT)", fmt_inr_pdf(s.pt)],
-            ["Special Allowance", fmt_inr_pdf(s.special), "Income Tax (TDS)", fmt_inr_pdf(s.tds)],
+            [
+                f"Role Allowance ({emp.designation.title})" if (emp and emp.designation) else "Role Allowance",
+                fmt_inr_pdf(s.role_allowance),
+                "ESI",
+                fmt_inr_pdf(s.esi),
+            ],
+            ["House Rent Allowance (HRA)", fmt_inr_pdf(s.hra), "Professional Tax (PT)", fmt_inr_pdf(s.pt)],
+            ["Conveyance", fmt_inr_pdf(s.conveyance), "Income Tax (TDS)", fmt_inr_pdf(s.tds)],
+            [
+                "Special Allowance",
+                fmt_inr_pdf(s.special),
+                f"Late Penalty ({s.late_minutes} min)" if s.late_minutes else "Late Penalty",
+                fmt_inr_pdf(s.late_deduction),
+            ],
             ["Overtime & Travel Allowance", fmt_inr_pdf((s.overtime or 0) + (s.ta or 0)), "Salary Advance", fmt_inr_pdf(s.advance)],
         ]
         if s.adjust:
@@ -1328,7 +1479,7 @@ class PayrollSlipViewSet(TabularExportMixin, HRModelViewSet):
             meta_pairs=[
                 ("Pay Period", s.month),
                 ("Working Days", str(s.working_days)),
-                ("LOP Days", str(s.lop_days)),
+                ("LOP Days", f"{s.lop_days} (Sandwich: {s.sandwich_lop_days})" if s.sandwich_lop_days else str(s.lop_days)),
                 ("Bank", emp.bank_name if emp and emp.bank_name else "-"),
             ],
             columns=[("Earnings", 2.8, "left"), ("Amount", 1.7, "right"), ("Deductions", 2.8, "left"), ("Amount", 1.7, "right")],
@@ -1339,6 +1490,7 @@ class PayrollSlipViewSet(TabularExportMixin, HRModelViewSet):
                 ("Net Take-Home Pay", fmt_inr_pdf(s.net), True),
             ],
             filename=f"{s.code}_payslip.pdf",
+            paper_size=paper,
         )
 
     @action(detail=True, methods=["post"], url_path="send-email")
@@ -1538,4 +1690,140 @@ class TravelClaimViewSet(TabularExportMixin, HRModelViewSet):
             instance.status = "Rejected"
             instance.save(update_fields=["status", "updated_at"])
         return Response(self.get_serializer(instance).data, status=status.HTTP_200_OK)
+
+
+class HolidayViewSet(viewsets.ModelViewSet):
+    """
+    CRUD ViewSet for Holiday Calendar with sample CSV download and bulk CSV upload.
+    """
+
+    queryset = Holiday.objects.select_related("branch").all()
+    serializer_class = HolidaySerializer
+    permission_classes = [IsAuthenticated, HasERPModulePermission]
+    erp_modules = ["Attendance", "Payroll", "Employees", "Settings"]
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        year = self.request.query_params.get("year")
+        month = self.request.query_params.get("month")
+        if year and str(year).isdigit():
+            qs = qs.filter(date__year=int(year))
+        if month and str(month).isdigit():
+            qs = qs.filter(date__month=int(month))
+        return qs
+
+    @action(detail=False, methods=["get"], url_path="sample-csv")
+    def sample_csv(self, request):
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(["date", "name", "holiday_type", "description"])
+        writer.writerow(["2026-01-26", "Republic Day", "Public", "National Holiday"])
+        writer.writerow(["2026-08-15", "Independence Day", "Public", "National Holiday"])
+        writer.writerow(["2026-10-02", "Gandhi Jayanti", "Public", "National Holiday"])
+        res = HttpResponse(buf.getvalue(), content_type="text/csv; charset=utf-8")
+        res["Content-Disposition"] = 'attachment; filename="holidays_sample.csv"'
+        return res
+
+    @action(detail=False, methods=["post"], url_path="import-csv")
+    def import_csv(self, request):
+        csv_text = None
+        if "file" in request.FILES:
+            raw_file = request.FILES["file"]
+            csv_text = raw_file.read().decode("utf-8-sig", errors="replace")
+        elif isinstance(request.data, dict) and request.data.get("csv_text"):
+            csv_text = str(request.data["csv_text"])
+
+        if not csv_text or not csv_text.strip():
+            return Response(
+                {"detail": "Upload a valid CSV file (columns: date, name, holiday_type, description)."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        reader = csv.DictReader(io.StringIO(csv_text))
+        created_count = 0
+        updated_count = 0
+        errors = []
+        valid_types = {c[0] for c in Holiday.TYPE_CHOICES}
+
+        def _parse_any_date(val: str):
+            s = (val or "").strip()
+            if not s:
+                return None
+            d = parse_date(s)
+            if d:
+                return d
+            for fmt in ("%d-%m-%Y", "%d/%m/%Y", "%Y/%m/%d"):
+                try:
+                    return dt.datetime.strptime(s, fmt).date()
+                except ValueError:
+                    continue
+            return None
+
+        with transaction.atomic():
+            for idx, row in enumerate(reader, start=2):
+                norm = {str(k or "").strip().lower(): str(v or "").strip() for k, v in row.items()}
+                date_val = _parse_any_date(norm.get("date", ""))
+                name_val = norm.get("name", "")
+                if not date_val or not name_val:
+                    errors.append(f"Row {idx}: valid 'date' (YYYY-MM-DD or DD-MM-YYYY) and 'name' are required.")
+                    continue
+                h_type = norm.get("holiday_type") or norm.get("type") or "Public"
+                if h_type not in valid_types:
+                    h_type = "Public"
+                desc = norm.get("description", "")
+                _, was_created = Holiday.objects.update_or_create(
+                    date=date_val,
+                    branch=None,
+                    defaults={"name": name_val[:150], "holiday_type": h_type, "description": desc, "is_active": True},
+                )
+                if was_created:
+                    created_count += 1
+                else:
+                    updated_count += 1
+
+        return Response(
+            {
+                "success": True,
+                "created": created_count,
+                "updated": updated_count,
+                "errors": errors,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class HRPolicyView(APIView):
+    """
+    Retrieves and updates HR/Payroll/Attendance/Travel policies stored in SystemSetting('hr').
+    GET is available to HR/Attendance/Payroll/Travel/Settings viewers; PUT/PATCH requires Edit access.
+    """
+
+    permission_classes = [IsAuthenticated, HasERPModulePermission]
+    erp_modules = ["Payroll", "Attendance", "Employees", "Travel", "Settings"]
+
+    def get(self, request):
+        return Response(get_hr_policy_data(), status=status.HTTP_200_OK)
+
+    def put(self, request):
+        payload = request.data.get("data", request.data) if isinstance(request.data, dict) else {}
+        if not isinstance(payload, dict):
+            return Response({"detail": "Expected JSON object."}, status=status.HTTP_400_BAD_REQUEST)
+        merged = {**get_hr_policy_data(), **payload}
+        setting, _ = SystemSetting.objects.update_or_create(
+            section="hr",
+            defaults={"data": merged},
+        )
+        splits = merged.get("role_salary_splits")
+        if isinstance(splits, dict):
+            for title_key, cfg in splits.items():
+                if isinstance(cfg, dict):
+                    desig = Designation.objects.filter(title__iexact=str(title_key).strip()).first()
+                    if desig:
+                        desig.default_base_salary = Decimal(str(cfg.get("base_salary", 0) or 0))
+                        desig.default_role_allowance = Decimal(str(cfg.get("role_allowance", 0) or 0))
+                        desig.save(update_fields=["default_base_salary", "default_role_allowance", "updated_at"])
+        return Response(setting.data, status=status.HTTP_200_OK)
+
+    def patch(self, request):
+        return self.put(request)
 

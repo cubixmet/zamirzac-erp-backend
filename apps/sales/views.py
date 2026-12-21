@@ -82,6 +82,7 @@ class QuotationViewSet(TabularExportMixin, viewsets.ModelViewSet):
     erp_module = "Quotations"
     action_permissions_map = {
         "pdf": "View",
+        "price_history": "View",
         "send_email": "Edit",
         "convert_to_invoice": "Create",
         "convert_to_order": "Create",
@@ -108,6 +109,7 @@ class QuotationViewSet(TabularExportMixin, viewsets.ModelViewSet):
     @action(detail=True, methods=["get"], url_path="pdf")
     def pdf(self, request, pk=None):
         q = self.get_object()
+        paper = (request.query_params.get("paper") or "A4").upper()
         return render_gst_voucher_pdf(
             q,
             doc_title="Quotation",
@@ -121,7 +123,69 @@ class QuotationViewSet(TabularExportMixin, viewsets.ModelViewSet):
                 ("Prepared By", q.assigned_owner.name if q.assigned_owner else "-"),
             ],
             filename=f"{q.code}.pdf",
+            paper_size=paper,
         )
+
+    @action(detail=False, methods=["get"], url_path="price-history")
+    def price_history(self, request):
+        """
+        Returns historical quoted (and optionally invoiced) unit prices per customer & item
+        so staff can see what rate was quoted previously.
+        """
+        from apps.sales.models import QuotationLine
+
+        qs = QuotationLine.objects.select_related(
+            "quotation", "quotation__customer", "item", "item__uom"
+        ).order_by("-quotation__quotation_date", "-id")
+
+        customer_id = request.query_params.get("customer")
+        item_id = request.query_params.get("item")
+        q_search = (request.query_params.get("q") or "").strip()
+
+        if customer_id and str(customer_id) != "all":
+            parsed_cust = safe_int_param(customer_id)
+            if parsed_cust is not None:
+                qs = qs.filter(quotation__customer_id=parsed_cust)
+        if item_id and str(item_id) != "all":
+            parsed_item = safe_int_param(item_id)
+            if parsed_item is not None:
+                qs = qs.filter(item_id=parsed_item)
+            else:
+                qs = qs.filter(item__code__iexact=item_id)
+        if q_search:
+            qs = qs.filter(
+                Q(quotation__code__icontains=q_search)
+                | Q(quotation__customer__name__icontains=q_search)
+                | Q(item__name__icontains=q_search)
+                | Q(item__code__icontains=q_search)
+                | Q(description__icontains=q_search)
+            )
+
+        rows = []
+        for ln in qs[:150]:
+            q_obj = ln.quotation
+            rows.append({
+                "id": ln.id,
+                "quotation_id": q_obj.id,
+                "quotation_code": q_obj.code,
+                "quotation_date": str(q_obj.quotation_date),
+                "status": q_obj.status,
+                "customer_id": q_obj.customer_id,
+                "customer_name": q_obj.customer.name if q_obj.customer else "",
+                "item_id": ln.item_id,
+                "item_code": ln.item.code if ln.item else "",
+                "item_name": (ln.item.name if ln.item else "") or ln.description,
+                "uom": ln.item.uom.code if (ln.item and ln.item.uom) else "Nos",
+                "quantity": float(ln.quantity or 0),
+                "unit_price": float(ln.unit_price or 0),
+                "discount_percentage": float(ln.discount_percentage or 0),
+                "net_unit_price": round(
+                    float(ln.unit_price or 0) * (1 - float(ln.discount_percentage or 0) / 100.0), 2
+                ),
+                "tax_rate": float(ln.tax_rate or 0),
+                "line_total": float(ln.line_total or 0),
+            })
+        return Response({"results": rows}, status=status.HTTP_200_OK)
 
     def get_queryset(self):
         qs = super().get_queryset()
@@ -195,31 +259,79 @@ class QuotationViewSet(TabularExportMixin, viewsets.ModelViewSet):
 
             branch_state = quotation.branch.state_code if quotation.branch else None
             customer_state = quotation.customer.state_code
+            payload = request.data if isinstance(request.data, dict) else {}
 
             inv_code = SalesSequence.next_code("INV")
+            from django.db.models import Sum
+
+            prev_bal = (
+                SalesInvoice.objects.filter(
+                    customer=quotation.customer,
+                    is_non_gst=False,
+                    balance_amount__gt=Decimal("0.00"),
+                ).aggregate(total=Sum("balance_amount"))["total"]
+                or Decimal("0.00")
+            )
             invoice = SalesInvoice.objects.create(
                 code=inv_code,
                 customer=quotation.customer,
                 branch=quotation.branch,
                 quotation=quotation,
-                invoice_date=timezone.now().date(),
+                invoice_date=payload.get("invoice_date") or timezone.now().date(),
+                due_date=payload.get("due_date") or None,
                 status="Pending",
                 salesperson=quotation.assigned_owner,
-                notes=f"Converted from quotation {quotation.code}. {quotation.notes}".strip(),
+                order_source=payload.get("order_source", "Quotation"),
+                delivery_mode=payload.get("delivery_mode", ""),
+                transport_name=payload.get("transport_name", ""),
+                vehicle_number=payload.get("vehicle_number", ""),
+                delivery_person=payload.get("delivery_person", ""),
+                delivery_person_phone=payload.get("delivery_person_phone", ""),
+                delivery_location=payload.get("delivery_location", ""),
+                tracking_ref=payload.get("tracking_ref", ""),
+                ship_to_address=payload.get("ship_to_address", ""),
+                payment_mode=payload.get("payment_mode", "Credit"),
+                extra_field_5=payload.get("extra_field_5", ""),
+                show_previous_balance=payload.get("show_previous_balance", True),
+                previous_balance_snapshot=prev_bal,
+                notes=payload.get("notes") or f"Converted from quotation {quotation.code}. {quotation.notes}".strip(),
             )
 
-            for q_line in quotation.lines.all():
-                inv_line = SalesInvoiceLine(
-                    invoice=invoice,
-                    item=q_line.item,
-                    description=q_line.description,
-                    quantity=q_line.quantity,
-                    unit_price=q_line.unit_price,
-                    discount_percentage=q_line.discount_percentage,
-                    tax_rate=q_line.tax_rate,
-                )
-                inv_line.compute_amounts(branch_state, customer_state)
-                inv_line.save()
+            custom_lines = payload.get("lines")
+            if isinstance(custom_lines, list) and len(custom_lines) > 0:
+                from apps.catalog.models import Item as CatItem
+
+                for raw_ln in custom_lines:
+                    item_ref = raw_ln.get("item")
+                    item_obj = None
+                    if item_ref and str(item_ref).isdigit():
+                        item_obj = CatItem.objects.filter(pk=int(item_ref)).first()
+                    elif item_ref:
+                        item_obj = CatItem.objects.filter(code__iexact=str(item_ref).strip()).first()
+                    inv_line = SalesInvoiceLine(
+                        invoice=invoice,
+                        item=item_obj,
+                        description=raw_ln.get("description") or (item_obj.name if item_obj else "Item"),
+                        quantity=Decimal(str(raw_ln.get("quantity", 1))),
+                        unit_price=Decimal(str(raw_ln.get("unit_price", 0))),
+                        discount_percentage=Decimal(str(raw_ln.get("discount_percentage", 0))),
+                        tax_rate=Decimal(str(raw_ln.get("tax_rate", 18))),
+                    )
+                    inv_line.compute_amounts(branch_state, customer_state)
+                    inv_line.save()
+            else:
+                for q_line in quotation.lines.all():
+                    inv_line = SalesInvoiceLine(
+                        invoice=invoice,
+                        item=q_line.item,
+                        description=q_line.description,
+                        quantity=q_line.quantity,
+                        unit_price=q_line.unit_price,
+                        discount_percentage=q_line.discount_percentage,
+                        tax_rate=q_line.tax_rate,
+                    )
+                    inv_line.compute_amounts(branch_state, customer_state)
+                    inv_line.save()
 
             invoice.recalculate_totals()
             invoice.save()
@@ -362,6 +474,7 @@ class SalesOrderViewSet(TabularExportMixin, viewsets.ModelViewSet):
     @action(detail=True, methods=["get"], url_path="pdf")
     def pdf(self, request, pk=None):
         order = self.get_object()
+        paper_size = (request.query_params.get("paper") or "A4").upper()
         return render_gst_voucher_pdf(
             order,
             doc_title="Sales Order",
@@ -375,6 +488,7 @@ class SalesOrderViewSet(TabularExportMixin, viewsets.ModelViewSet):
                 ("Branch", order.branch.name if order.branch else "-"),
             ],
             filename=f"{order.code}.pdf",
+            paper_size=paper_size,
         )
 
     def get_queryset(self):
@@ -506,26 +620,21 @@ class SalesInvoiceViewSet(TabularExportMixin, viewsets.ModelViewSet):
 
     @action(detail=True, methods=["get"], url_path="pdf")
     def pdf(self, request, pk=None):
+        from apps.common.exports import render_reference_sales_invoice_pdf
+
         inv = self.get_object()
-        doc_title = "Invoice" if inv.is_non_gst else "Tax Invoice"
-        extra_totals = [
-            ("Received", fmt_inr_pdf(inv.received_amount or Decimal("0.00")), False),
-            ("Balance Due", fmt_inr_pdf(inv.balance_amount or Decimal("0.00")), False),
-        ]
-        return render_gst_voucher_pdf(
+        paper = (request.query_params.get("paper") or "A4").upper()
+        show_prev_param = request.query_params.get("show_previous_balance")
+        show_prev = (
+            inv.show_previous_balance
+            if show_prev_param is None
+            else str(show_prev_param).lower() in ("1", "true", "yes")
+        )
+        return render_reference_sales_invoice_pdf(
             inv,
-            doc_title=doc_title,
-            doc_date=inv.invoice_date,
-            status_label=inv.status,
-            party=inv.customer,
-            party_heading="Bill To",
-            meta_pairs=[
-                ("Due Date", str(inv.due_date or "-")),
-                ("PO Ref", inv.customer_po_ref or "-"),
-                ("Branch", inv.branch.name if inv.branch else "-"),
-            ],
             filename=f"{inv.code}.pdf",
-            extra_totals=extra_totals,
+            paper_size=paper,
+            show_previous_balance=show_prev,
         )
 
     def get_object(self):
@@ -880,6 +989,7 @@ class CustomerPaymentViewSet(TabularExportMixin, viewsets.ModelViewSet):
     @action(detail=True, methods=["get"], url_path="pdf")
     def pdf(self, request, pk=None):
         p = self.get_object()
+        paper_size = (request.query_params.get("paper") or "A4").upper()
         party = p.customer
         party_lines = [party.name] if party else ["-"]
         if party and getattr(party, "gstin", None):
@@ -910,6 +1020,7 @@ class CustomerPaymentViewSet(TabularExportMixin, viewsets.ModelViewSet):
             totals_rows=[("Amount Received", fmt_inr_pdf(p.amount), True)],
             filename=f"{p.code}_receipt.pdf",
             notes=p.notes or "",
+            paper_size=paper_size,
         )
 
     @action(detail=True, methods=["post"], url_path="void")
@@ -1166,6 +1277,7 @@ class CreditNoteViewSet(TabularExportMixin, viewsets.ModelViewSet):
     @action(detail=True, methods=["get"], url_path="pdf")
     def pdf(self, request, pk=None):
         cn = self.get_object()
+        paper_size = (request.query_params.get("paper") or "A4").upper()
         party = cn.customer
         party_lines = [party.name] if party else ["-"]
         if party and getattr(party, "gstin", None):
@@ -1185,6 +1297,7 @@ class CreditNoteViewSet(TabularExportMixin, viewsets.ModelViewSet):
             line_rows=[[cn.reason or "Credit note adjustment", cn.status, fmt_inr_pdf(cn.amount)]],
             totals_rows=[("Total Credit", fmt_inr_pdf(cn.amount), True)],
             filename=f"{cn.code}.pdf",
+            paper_size=paper_size,
         )
 
     def get_object(self):
