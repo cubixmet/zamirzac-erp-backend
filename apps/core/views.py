@@ -1517,8 +1517,11 @@ class DashboardSummaryView(APIView):
         from apps.purchases.models import PurchaseBill
         from apps.sales.models import SalesInvoice
 
-        period = request.query_params.get("period", "month")
-        today = timezone.now().date()
+        period = (request.query_params.get("period") or "month").strip().lower()
+        month_param = (request.query_params.get("month") or "").strip()
+        from_param = (request.query_params.get("from_date") or "").strip()
+        to_param = (request.query_params.get("to_date") or "").strip()
+        today = timezone.localdate()
 
         user = request.user
         role_name = getattr(getattr(user, "role", None), "name", "")
@@ -1551,20 +1554,51 @@ class DashboardSummaryView(APIView):
                 }
             )
 
-        if period == "today":
+        import calendar as pycal
+        from django.utils.dateparse import parse_date
+
+        end_date = today
+        if month_param and len(month_param) == 7 and "-" in month_param:
+            try:
+                y_str, m_str = month_param.split("-", 1)
+                yr, mo = int(y_str), int(m_str)
+                _, last_d = pycal.monthrange(yr, mo)
+                start_date = date(yr, mo, 1)
+                end_date = date(yr, mo, last_d)
+                period = "month_pick"
+            except Exception:
+                start_date = today.replace(day=1)
+        elif period == "today":
             start_date = today
+            end_date = today
         elif period == "week":
-            start_date = today - timedelta(days=7)
+            start_date = today - timedelta(days=6)
+            end_date = today
+        elif period == "last_month":
+            first_this = today.replace(day=1)
+            last_prev = first_this - timedelta(days=1)
+            start_date = last_prev.replace(day=1)
+            end_date = last_prev
         elif period == "month":
             start_date = today.replace(day=1)
+            end_date = today
         elif period == "year":
             start_date = (
                 today.replace(month=4, day=1)
                 if today.month >= 4
                 else date(today.year - 1, 4, 1)
             )
+            end_date = today
+        elif period == "custom":
+            parsed_from = parse_date(from_param) if from_param else None
+            parsed_to = parse_date(to_param) if to_param else None
+            start_date = parsed_from or (today - timedelta(days=30))
+            end_date = parsed_to or today
+            if end_date < start_date:
+                start_date, end_date = end_date, start_date
         else:
             start_date = today - timedelta(days=30)
+            end_date = today
 
         # 1. Total Sales in period
         # Normal Mode never includes Non-GST bills in statutory / default KPIs.
@@ -1574,19 +1608,17 @@ class DashboardSummaryView(APIView):
             sales_qs = sales_qs.filter(is_non_gst=True)
         else:
             sales_qs = sales_qs.filter(is_non_gst=False)
+        period_sales_qs = sales_qs.filter(invoice_date__gte=start_date, invoice_date__lte=end_date)
         period_sales = (
-            sales_qs.filter(invoice_date__gte=start_date).aggregate(
-                total=Sum("total_amount")
-            )["total"]
+            period_sales_qs.aggregate(total=Sum("total_amount"))["total"]
             or Decimal("0.00")
         )
 
         # 2. Total Purchases in period
         purchases_qs = PurchaseBill.objects.exclude(stage__in=["Draft", "Cancelled"])
+        period_purchases_qs = purchases_qs.filter(bill_date__gte=start_date, bill_date__lte=end_date)
         period_purchases = (
-            purchases_qs.filter(bill_date__gte=start_date).aggregate(
-                total=Sum("total_amount")
-            )["total"]
+            period_purchases_qs.aggregate(total=Sum("total_amount"))["total"]
             or Decimal("0.00")
         )
 
@@ -1619,7 +1651,7 @@ class DashboardSummaryView(APIView):
         # 6. Net Profit
         net_profit = period_sales - period_purchases
 
-        # 7. Recent 5 Sales
+        # 7. Recent 5 Sales (within selected range)
         recent_sales = [
             {
                 "id": inv.code or f"INV-{inv.id}",
@@ -1628,12 +1660,12 @@ class DashboardSummaryView(APIView):
                 "total": float(inv.total_amount),
                 "status": inv.status,
             }
-            for inv in sales_qs.select_related("customer").order_by(
+            for inv in period_sales_qs.select_related("customer").order_by(
                 "-invoice_date", "-id"
             )[:5]
         ]
 
-        # 8. Recent 5 Purchases
+        # 8. Recent 5 Purchases (within selected range)
         recent_purchases = [
             {
                 "id": bill.code or bill.supplier_bill_no or f"BILL-{bill.id}",
@@ -1642,7 +1674,7 @@ class DashboardSummaryView(APIView):
                 "total": float(bill.total_amount),
                 "status": bill.payment_status,
             }
-            for bill in purchases_qs.select_related("supplier").order_by(
+            for bill in period_purchases_qs.select_related("supplier").order_by(
                 "-bill_date", "-id"
             )[:5]
         ]
@@ -1678,61 +1710,47 @@ class DashboardSummaryView(APIView):
                 for it in items_sample
             ]
 
-        # 10. Generate chart series for the requested period
-        if period == "today":
-            labels = [
-                "9am",
-                "10am",
-                "11am",
-                "12pm",
-                "1pm",
-                "2pm",
-                "3pm",
-                "4pm",
-                "5pm",
-                "6pm",
-            ]
-        elif period == "week":
-            labels = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
-        elif period == "year":
-            labels = [
-                "Apr",
-                "May",
-                "Jun",
-                "Jul",
-                "Aug",
-                "Sep",
-                "Oct",
-                "Nov",
-                "Dec",
-                "Jan",
-                "Feb",
-                "Mar",
-            ]
-        else:
-            labels = ["W1", "W2", "W3", "W4"]
-
-        count = len(labels)
-        base_sales = float(period_sales) / max(1, count)
-        base_purchases = float(period_purchases) / max(1, count)
+        # 10. Generate live chart series aggregated from actual Sales & Purchases in [start_date, end_date]
+        sales_rows_raw = list(period_sales_qs.values("invoice_date", "total_amount", "balance_amount"))
+        purch_rows_raw = list(period_purchases_qs.values("bill_date", "total_amount", "balance_amount"))
 
         series = []
-        for i, lbl in enumerate(labels):
-            s_val = round(base_sales * (0.85 + 0.3 * ((i % 3) / 3.0)))
-            p_val = round(base_purchases * (0.8 + 0.3 * (((i + 1) % 3) / 3.0)))
-            exp = round(p_val + s_val * 0.15)
-            series.append(
-                {
-                    "label": lbl,
-                    "sales": s_val,
-                    "purchase": p_val,
-                    "revenue": s_val,
-                    "expenses": exp,
-                    "profit": s_val - exp,
-                    "receivable": round(s_val * 0.25),
-                    "payable": round(p_val * 0.2),
-                }
-            )
+        if period == "year":
+            months_seq = []
+            cur_m = start_date.replace(day=1)
+            while cur_m <= end_date:
+                months_seq.append((cur_m.year, cur_m.month, cur_m.strftime("%b")))
+                next_m = cur_m.month + 1
+                cur_m = date(cur_m.year + (1 if next_m > 12 else 0), 1 if next_m > 12 else next_m, 1)
+            for yr, mo, lbl in months_seq:
+                s_val = sum(float(r["total_amount"] or 0) for r in sales_rows_raw if r["invoice_date"].year == yr and r["invoice_date"].month == mo)
+                p_val = sum(float(r["total_amount"] or 0) for r in purch_rows_raw if r["bill_date"].year == yr and r["bill_date"].month == mo)
+                rec_v = sum(float(r["balance_amount"] or 0) for r in sales_rows_raw if r["invoice_date"].year == yr and r["invoice_date"].month == mo)
+                pay_v = sum(float(r["balance_amount"] or 0) for r in purch_rows_raw if r["bill_date"].year == yr and r["bill_date"].month == mo)
+                series.append({"label": lbl, "sales": round(s_val), "purchase": round(p_val), "revenue": round(s_val), "expenses": round(p_val), "profit": round(s_val - p_val), "receivable": round(rec_v), "payable": round(pay_v)})
+        elif (end_date - start_date).days <= 14:
+            cur_d = start_date
+            while cur_d <= end_date:
+                s_val = sum(float(r["total_amount"] or 0) for r in sales_rows_raw if r["invoice_date"] == cur_d)
+                p_val = sum(float(r["total_amount"] or 0) for r in purch_rows_raw if r["bill_date"] == cur_d)
+                rec_v = sum(float(r["balance_amount"] or 0) for r in sales_rows_raw if r["invoice_date"] == cur_d)
+                pay_v = sum(float(r["balance_amount"] or 0) for r in purch_rows_raw if r["bill_date"] == cur_d)
+                series.append({"label": cur_d.strftime("%d %b"), "sales": round(s_val), "purchase": round(p_val), "revenue": round(s_val), "expenses": round(p_val), "profit": round(s_val - p_val), "receivable": round(rec_v), "payable": round(pay_v)})
+                cur_d += timedelta(days=1)
+        else:
+            # Split range into ~4-5 weekly buckets
+            cur_d = start_date
+            wk_idx = 1
+            while cur_d <= end_date:
+                wk_end = min(end_date, cur_d + timedelta(days=6))
+                lbl = f"{cur_d.day}-{wk_end.day} {wk_end.strftime('%b')}"
+                s_val = sum(float(r["total_amount"] or 0) for r in sales_rows_raw if cur_d <= r["invoice_date"] <= wk_end)
+                p_val = sum(float(r["total_amount"] or 0) for r in purch_rows_raw if cur_d <= r["bill_date"] <= wk_end)
+                rec_v = sum(float(r["balance_amount"] or 0) for r in sales_rows_raw if cur_d <= r["invoice_date"] <= wk_end)
+                pay_v = sum(float(r["balance_amount"] or 0) for r in purch_rows_raw if cur_d <= r["bill_date"] <= wk_end)
+                series.append({"label": lbl, "sales": round(s_val), "purchase": round(p_val), "revenue": round(s_val), "expenses": round(p_val), "profit": round(s_val - p_val), "receivable": round(rec_v), "payable": round(pay_v)})
+                cur_d = wk_end + timedelta(days=1)
+                wk_idx += 1
 
         # 10. Outstanding Invoices (Receivables ageing)
         outstanding_qs = sales_qs.filter(balance_amount__gt=0).select_related("customer").order_by("-invoice_date")[:5]

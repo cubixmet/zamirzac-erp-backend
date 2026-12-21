@@ -431,6 +431,7 @@ def build_document_pdf_response(
     company_info: dict[str, str] | None = None,
     notes: str = "",
     paper_size: str = "A4",
+    record_codes: Sequence[str] | None = None,
 ) -> HttpResponse:
     """
     Render a standardized A4 or A5 business voucher PDF (Quotation, PO, Bill, Receipt, etc.).
@@ -592,6 +593,9 @@ def build_document_pdf_response(
     sig_tbl.setStyle(TableStyle([("LINEABOVE", (1, 0), (1, 0), 0.6, _SLATE), ("TOPPADDING", (0, 0), (-1, -1), 6)]))
     story.append(sig_tbl)
 
+    codes_to_lookup = [c for c in [doc_number, *(record_codes or [])] if c]
+    _append_attached_images_to_story(story, codes_to_lookup, avail, s_small)
+
     doc.build(story, onFirstPage=_pdf_page_footer(meta["name"]), onLaterPages=_pdf_page_footer(meta["name"]))
     response = HttpResponse(buf.getvalue(), content_type="application/pdf")
     return _apply_download_headers(response, filename, "pdf")
@@ -676,6 +680,9 @@ def render_gst_voucher_pdf(
     if extra_totals:
         totals_rows.extend(extra_totals)
 
+    extra_refs = [
+        ref for ref in [getattr(doc_obj, "supplier_bill_no", None)] if ref
+    ]
     return build_document_pdf_response(
         doc_title=doc_title,
         doc_number=getattr(doc_obj, "code", str(doc_obj.pk)),
@@ -690,7 +697,71 @@ def render_gst_voucher_pdf(
         filename=filename,
         notes=getattr(doc_obj, "notes", "") or "",
         paper_size=paper_size,
+        record_codes=extra_refs,
     )
+
+
+def _append_attached_images_to_story(
+    story: list[Any],
+    record_codes: Sequence[str],
+    avail_width: float,
+    caption_style: ParagraphStyle,
+) -> None:
+    """Embed attached CompanyDocument image copies onto the voucher/invoice PDF when present."""
+    import os
+    from apps.core.models import CompanyDocument
+    from django.db.models import Q
+
+    clean_codes = [str(c).strip() for c in record_codes if str(c).strip()]
+    if not clean_codes:
+        return
+
+    q_filter = Q()
+    for code in clean_codes:
+        q_filter |= Q(related_record__iexact=code)
+
+    docs = list(
+        CompanyDocument.objects.filter(q_filter, file_type="Image")
+        .exclude(file="")
+        .order_by("id")[:4]
+    )
+    valid_imgs: list[tuple[str, str]] = []
+    for d in docs:
+        try:
+            fpath = d.file.path if d.file else ""
+            if fpath and os.path.exists(fpath):
+                valid_imgs.append((d.name, fpath))
+        except Exception:
+            continue
+
+    if not valid_imgs:
+        return
+
+    story.append(Spacer(1, 5 * mm))
+    story.append(Paragraph("<b>Attached Supporting Images:</b>", caption_style))
+    story.append(Spacer(1, 2 * mm))
+    max_w = min(avail_width * 0.48, 85 * mm)
+    max_h = 58 * mm
+    cells: list[Any] = []
+    for name, fpath in valid_imgs:
+        try:
+            rl_img = RLImage(fpath, width=max_w, height=max_h, kind="proportional")
+            cell_tbl = Table(
+                [[rl_img], [Paragraph(xml_escape(name), caption_style)]],
+                colWidths=[max_w + 4 * mm],
+            )
+            cell_tbl.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("ALIGN", (0, 0), (-1, -1), "CENTER")]))
+            cells.append(cell_tbl)
+        except Exception:
+            continue
+
+    for idx in range(0, len(cells), 2):
+        row = cells[idx : idx + 2]
+        if len(row) == 1:
+            row.append("")
+        grid = Table([row], colWidths=[avail_width * 0.5, avail_width * 0.5])
+        grid.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"), ("TOPPADDING", (0, 0), (-1, -1), 3), ("BOTTOMPADDING", (0, 0), (-1, -1), 3)]))
+        story.append(grid)
 
 
 def render_reference_sales_invoice_pdf(
@@ -1103,6 +1174,8 @@ def render_reference_sales_invoice_pdf(
         ("RIGHTPADDING", (0, 0), (-1, -1), pad_h),
     ]))
     story.append(ftr_tbl)
+
+    _append_attached_images_to_story(story, [inv.code], avail, s_td)
 
     doc.build(story)
     response = HttpResponse(buf.getvalue(), content_type="application/pdf")

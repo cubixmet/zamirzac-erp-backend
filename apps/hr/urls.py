@@ -9,6 +9,7 @@ from apps.hr.views import (
     DepartmentViewSet,
     DesignationViewSet,
     EmployeeViewSet,
+    ExpenseClaimViewSet,
     HolidayViewSet,
     HRPolicyView,
     LeaveRequestViewSet,
@@ -32,6 +33,7 @@ router.register(r"payroll-runs", PayrollRunViewSet, basename="payroll-run")
 router.register(r"payroll-slips", PayrollSlipViewSet, basename="payroll-slip")
 router.register(r"salary-revisions", SalaryRevisionViewSet, basename="salary-revision")
 router.register(r"travel-claims", TravelClaimViewSet, basename="travel-claim")
+router.register(r"expense-claims", ExpenseClaimViewSet, basename="expense-claim")
 
 urlpatterns = [
     path("policy/", HRPolicyView.as_view(), name="hr-policy"),

@@ -14,6 +14,7 @@ from apps.hr.models import (
     Department,
     Designation,
     Employee,
+    ExpenseClaim,
     Holiday,
     LeaveRequest,
     LeaveType,
@@ -568,6 +569,7 @@ class PayrollSlipSerializer(serializers.ModelSerializer):
             "special",
             "overtime",
             "ta",
+            "reimbursement",
             "adjust",
             "late_minutes",
             "late_deduction",
@@ -758,4 +760,106 @@ class TravelClaimSerializer(serializers.ModelSerializer):
         if km > Decimal("0") and not validated_data.get("allowance"):
             validated_data["allowance"] = (km * Decimal(str(validated_data["rate_per_km"]))).quantize(Decimal("0.01"))
 
+        return super().create(validated_data)
+
+
+class ExpenseClaimSerializer(serializers.ModelSerializer):
+    """Serializer for employee out-of-pocket company expense reimbursement claims."""
+
+    code = serializers.CharField(required=False, allow_blank=True)
+    employee = serializers.PrimaryKeyRelatedField(
+        queryset=Employee.objects.all(), required=False, allow_null=True
+    )
+    employee_code = serializers.CharField(source="employee.code", read_only=True)
+    employee_name = serializers.CharField(source="employee.name", read_only=True)
+    payroll_run_code = serializers.CharField(source="payroll_run.code", read_only=True, default=None)
+    payment_account_name = serializers.CharField(source="payment_account.name", read_only=True, default=None)
+    journal_entry_number = serializers.CharField(source="journal_entry.entry_number", read_only=True, default=None)
+    receipt_url = serializers.SerializerMethodField()
+
+    class Meta:
+        model = ExpenseClaim
+        fields = [
+            "id",
+            "uuid",
+            "code",
+            "employee",
+            "employee_code",
+            "employee_name",
+            "expense_date",
+            "expense_time",
+            "category",
+            "title",
+            "amount",
+            "receipt",
+            "receipt_url",
+            "notes",
+            "status",
+            "approved_by",
+            "approved_at",
+            "rejection_reason",
+            "payroll_run",
+            "payroll_run_code",
+            "payment_account",
+            "payment_account_name",
+            "journal_entry",
+            "journal_entry_number",
+            "paid_at",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = [
+            "id",
+            "uuid",
+            "status",
+            "approved_by",
+            "approved_at",
+            "rejection_reason",
+            "payroll_run",
+            "payment_account",
+            "journal_entry",
+            "paid_at",
+            "created_at",
+            "updated_at",
+        ]
+
+    def get_receipt_url(self, obj) -> str | None:
+        if not getattr(obj, "receipt", None):
+            return None
+        try:
+            url = obj.receipt.url
+            req = self.context.get("request")
+            return req.build_absolute_uri(url) if req else url
+        except Exception:
+            return None
+
+    def validate_receipt(self, value):
+        if value and getattr(value, "size", 0) > 10 * 1024 * 1024:
+            raise serializers.ValidationError("Receipt file cannot exceed 10 MB.")
+        return value
+
+    def create(self, validated_data):
+        req = self.context.get("request")
+        user = getattr(req, "user", None) if req else None
+        if validated_data.get("employee") is None and user and getattr(user, "is_authenticated", False):
+            emp_obj = None
+            if getattr(user, "email", None):
+                emp_obj = Employee.objects.filter(email__iexact=user.email, is_active=True).first()
+            if not emp_obj and getattr(user, "name", None):
+                emp_obj = Employee.objects.filter(name__iexact=user.name, is_active=True).first()
+            if not emp_obj and (getattr(user, "is_superuser", False) or getattr(user, "is_staff", False)):
+                emp_obj = Employee.objects.filter(is_active=True).first()
+            if not emp_obj:
+                raise serializers.ValidationError(
+                    {"detail": "No active employee profile is linked to your user account."}
+                )
+            validated_data["employee"] = emp_obj
+
+        if not validated_data.get("code"):
+            count = ExpenseClaim.objects.count() + 1
+            code = f"EXP-{count:04d}"
+            while ExpenseClaim.objects.filter(code=code).exists():
+                count += 1
+                code = f"EXP-{count:04d}"
+            validated_data["code"] = code
         return super().create(validated_data)

@@ -5,6 +5,7 @@ Conforms strictly to frontend contracts in src/data/hr.ts and AI_DEVELOPMENT_RUL
 """
 
 from decimal import Decimal
+from django.core.validators import MinValueValidator
 from django.db import models
 from django.utils import timezone
 
@@ -330,6 +331,12 @@ class PayrollSlip(BaseERPModel):
     special = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal("0.00"))
     overtime = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal("0.00"))
     ta = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal("0.00"))
+    reimbursement = models.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        default=Decimal("0.00"),
+        help_text="Approved employee company-expense claims reimbursed in this payslip",
+    )
     adjust = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal("0.00"))
 
     late_minutes = models.PositiveIntegerField(default=0)
@@ -454,3 +461,86 @@ class Holiday(BaseERPModel):
 
     def __str__(self):
         return f"{self.date} - {self.name}"
+
+
+class ExpenseClaim(BaseERPModel):
+    """
+    Company expense claims paid out-of-pocket by an employee (e.g., staff tea/snacks,
+    local delivery/auto charges, stationery, urgent petty bills) for approval and
+    reimbursement through monthly payroll.
+    """
+
+    CATEGORY_CHOICES = [
+        ("Tea & Refreshments", "Tea & Refreshments"),
+        ("Local Conveyance", "Local Conveyance"),
+        ("Courier & Delivery", "Courier & Delivery"),
+        ("Office Supplies", "Office Supplies"),
+        ("Repairs & Maintenance", "Repairs & Maintenance"),
+        ("Client Hospitality", "Client Hospitality"),
+        ("Other", "Other"),
+    ]
+
+    STATUS_CHOICES = [
+        ("Submitted", "Submitted"),
+        ("Approved", "Approved"),
+        ("Rejected", "Rejected"),
+        ("Paid", "Paid"),
+    ]
+
+    code = models.CharField(max_length=30, unique=True, db_index=True)
+    employee = models.ForeignKey(
+        Employee, on_delete=models.CASCADE, related_name="expense_claims"
+    )
+    expense_date = models.DateField(default=timezone.localdate, db_index=True)
+    expense_time = models.CharField(max_length=20, blank=True)
+    category = models.CharField(
+        max_length=50, choices=CATEGORY_CHOICES, default="Tea & Refreshments"
+    )
+    title = models.CharField(
+        max_length=200, help_text="What was purchased / paid for (e.g. Tea for staff)"
+    )
+    amount = models.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        validators=[MinValueValidator(Decimal("0.01"))],
+    )
+    receipt = models.FileField(
+        upload_to="expense_receipts/%Y/%m/", null=True, blank=True
+    )
+    notes = models.TextField(blank=True)
+    status = models.CharField(
+        max_length=20, choices=STATUS_CHOICES, default="Submitted", db_index=True
+    )
+    approved_by = models.CharField(max_length=150, blank=True)
+    approved_at = models.DateTimeField(null=True, blank=True)
+    rejection_reason = models.CharField(max_length=255, blank=True)
+    payroll_run = models.ForeignKey(
+        PayrollRun,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="expense_claims",
+    )
+    payment_account = models.ForeignKey(
+        "finance.Account",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="expense_claim_payments",
+    )
+    journal_entry = models.ForeignKey(
+        "finance.JournalEntry",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="expense_claims",
+    )
+    paid_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-expense_date", "-id"]
+        verbose_name = "Expense Claim"
+        verbose_name_plural = "Expense Claims"
+
+    def __str__(self):
+        return f"{self.code} - {self.employee.name} (₹{self.amount})"

@@ -381,6 +381,35 @@ class AuditedFeaturesTests(APITestCase):
         self.assertEqual(pdf_a5.status_code, status.HTTP_200_OK)
         self.assertEqual(pdf_a5["Content-Type"], "application/pdf")
 
+        # Converted invoice must auto-post GL JournalEntry
+        from apps.finance.models import JournalEntry
+        self.assertTrue(
+            JournalEntry.objects.filter(source_document_type="SalesInvoice", source_document_id=inv.id, status="Posted").exists()
+        )
+
+        # Draft invoice stays off GL until post-to-gl confirms it
+        draft_res = self.client.post(
+            "/api/v1/sales/invoices/",
+            {
+                "customer": cust.id,
+                "invoice_date": "2026-10-02",
+                "due_date": "2026-10-20",
+                "status": "Draft",
+                "lines": [{"item": item.id, "description": "Draft Card", "quantity": 10, "unit_price": 50, "discount_percentage": 0, "tax_rate": 18}],
+            },
+            format="json",
+        )
+        self.assertEqual(draft_res.status_code, status.HTTP_201_CREATED, draft_res.data)
+        draft_id = draft_res.data["id"]
+        self.assertFalse(JournalEntry.objects.filter(source_document_type="SalesInvoice", source_document_id=draft_id).exists())
+
+        post_res = self.client.post(f"/api/v1/sales/invoices/{draft_id}/post-to-gl/", {}, format="json")
+        self.assertEqual(post_res.status_code, status.HTTP_200_OK, post_res.data)
+        self.assertEqual(SalesInvoice.objects.get(pk=draft_id).status, "Pending")
+        self.assertTrue(
+            JournalEntry.objects.filter(source_document_type="SalesInvoice", source_document_id=draft_id, status="Posted").exists()
+        )
+
     def test_crm_meeting_reminder_and_retention_cleanup_tasks(self):
         today = timezone.localdate()
         fu = SalesFollowUp.objects.create(
@@ -400,3 +429,171 @@ class AuditedFeaturesTests(APITestCase):
 
         clean = cleanup_old_audit_and_log_records()
         self.assertIn("deleted_expired_audits", clean)
+
+    def test_direct_invoice_quotation_stock_void_and_returns_gl(self):
+        from apps.catalog.models import StockMovement, WarehouseStock
+        from apps.finance.gstr_service import compile_monthly_gst_data
+        from apps.finance.models import JournalEntry
+        from apps.parties.models import Supplier
+        from apps.purchases.models import PurchaseBill, PurchaseReturn
+        from apps.sales.models import CreditNote, SalesReturn
+
+        uom = UnitOfMeasure.objects.create(code="Nos2", name="Numbers2")
+        cat = Category.objects.create(name="CardsRet", slug="cards-ret")
+        item = Item.objects.create(
+            code="FG-RET-1",
+            name="Smart PVC Card",
+            item_type="Finished Good",
+            category=cat,
+            uom=uom,
+            purchase_price=Decimal("40.00"),
+            selling_price=Decimal("100.00"),
+            default_tax_rate=Decimal("18.00"),
+        )
+        WarehouseStock.objects.create(item=item, branch=self.branch, quantity=Decimal("100.0000"))
+
+        sup = Supplier.objects.create(code="SUP-RET-1", name="PVC Vendor", state="Kerala", state_code="32")
+        cust = Customer.objects.create(code="CUST-RET-1", name="School Ret", state="Kerala", state_code="32")
+        today = timezone.localdate()
+
+        # 1. Purchase Bill create (Confirmed) -> Post -> stock +50 = 150, GL PUR posted
+        bill_res = self.client.post(
+            "/api/v1/purchases/bills/",
+            {
+                "supplier": sup.id,
+                "branch": self.branch.id,
+                "bill_date": str(today),
+                "stage": "Confirmed",
+                "lines": [{"item": item.id, "quantity": 50, "unit_price": 40, "tax_rate": 18}],
+            },
+            format="json",
+        )
+        self.assertEqual(bill_res.status_code, status.HTTP_201_CREATED, bill_res.data)
+        bill_id = bill_res.data["id"]
+
+        # Purchase return approval blocked before bill is Posted
+        pr_res = self.client.post(
+            "/api/v1/purchases/returns/",
+            {
+                "bill": bill_id,
+                "return_date": str(today),
+                "reason": "Scratched cards",
+                "lines": [{"item": item.id, "quantity": 10, "unit_price": 40, "tax_rate": 18}],
+            },
+            format="json",
+        )
+        self.assertEqual(pr_res.status_code, status.HTTP_201_CREATED, pr_res.data)
+        pr_id = pr_res.data["id"]
+        bad_approve = self.client.post(f"/api/v1/purchases/returns/{pr_id}/approve/", {}, format="json")
+        self.assertEqual(bad_approve.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Post purchase bill -> stock 150
+        post_bill_res = self.client.post(f"/api/v1/purchases/bills/{bill_id}/post-bill/", {}, format="json")
+        self.assertEqual(post_bill_res.status_code, status.HTTP_200_OK, post_bill_res.data)
+        self.assertEqual(WarehouseStock.objects.get(item=item, branch=self.branch).quantity, Decimal("150.0000"))
+
+        # Approve purchase return (10 Nos x 40 + 18% GST = 472) -> stock 140, Debit Note GL posted, bill balance reduced
+        good_approve = self.client.post(f"/api/v1/purchases/returns/{pr_id}/approve/", {}, format="json")
+        self.assertEqual(good_approve.status_code, status.HTTP_200_OK, good_approve.data)
+        self.assertEqual(WarehouseStock.objects.get(item=item, branch=self.branch).quantity, Decimal("140.0000"))
+        self.assertEqual(PurchaseReturn.objects.get(pk=pr_id).status, "Debit note issued")
+        self.assertEqual(PurchaseBill.objects.get(pk=bill_id).balance_amount, Decimal("2360.00") - Decimal("472.00"))
+        pr_je = JournalEntry.objects.filter(source_document_type="PurchaseReturn", source_document_id=pr_id, status="Posted").first()
+        self.assertIsNotNone(pr_je)
+        self.assertEqual(pr_je.total_debit, Decimal("472.00"))
+        self.assertEqual(pr_je.total_credit, Decimal("472.00"))
+
+        # 2. Direct Sales Invoice (Pending): 20 Nos x 100 + 18% GST = 2360 -> stock 120, GL posted
+        inv_res = self.client.post(
+            "/api/v1/sales/invoices/",
+            {
+                "customer": cust.id,
+                "branch": self.branch.id,
+                "invoice_date": str(today),
+                "due_date": str(today),
+                "status": "Pending",
+                "lines": [{"item": item.id, "description": "PVC", "quantity": 20, "unit_price": 100, "tax_rate": 18}],
+            },
+            format="json",
+        )
+        self.assertEqual(inv_res.status_code, status.HTTP_201_CREATED, inv_res.data)
+        inv_id = inv_res.data["id"]
+        self.assertEqual(WarehouseStock.objects.get(item=item, branch=self.branch).quantity, Decimal("120.0000"))
+
+        # 3. Draft Invoice stays off stock until post-to-gl, then Void restores stock + reverses GL
+        draft_res = self.client.post(
+            "/api/v1/sales/invoices/",
+            {
+                "customer": cust.id,
+                "branch": self.branch.id,
+                "invoice_date": str(today),
+                "due_date": str(today),
+                "status": "Draft",
+                "lines": [{"item": item.id, "description": "Draft PVC", "quantity": 15, "unit_price": 100, "tax_rate": 18}],
+            },
+            format="json",
+        )
+        self.assertEqual(draft_res.status_code, status.HTTP_201_CREATED, draft_res.data)
+        draft_id = draft_res.data["id"]
+        self.assertEqual(WarehouseStock.objects.get(item=item, branch=self.branch).quantity, Decimal("120.0000"))
+
+        confirm_res = self.client.post(f"/api/v1/sales/invoices/{draft_id}/post-to-gl/", {}, format="json")
+        self.assertEqual(confirm_res.status_code, status.HTTP_200_OK, confirm_res.data)
+        self.assertEqual(WarehouseStock.objects.get(item=item, branch=self.branch).quantity, Decimal("105.0000"))
+
+        void_res = self.client.post(f"/api/v1/sales/invoices/{draft_id}/void/", {"reason": "Wrong entry"}, format="json")
+        self.assertEqual(void_res.status_code, status.HTTP_200_OK, void_res.data)
+        self.assertEqual(WarehouseStock.objects.get(item=item, branch=self.branch).quantity, Decimal("120.0000"))
+        self.assertTrue(StockMovement.objects.filter(reference_document=f"{draft_res.data['code']}-VOID", direction="IN").exists())
+
+        # 4. Sales Return (5 Nos x 100 + 18% GST = 590) -> Pending does nothing -> Approve restores stock (125),
+        #    posts Credit Note GL, creates CreditNote & reduces inv balance (2360 - 590 = 1770)
+        sr_res = self.client.post(
+            "/api/v1/sales/returns/",
+            {
+                "invoice": inv_id,
+                "return_date": str(today),
+                "reason": "Defective print",
+                "lines": [{"item": item.id, "quantity": 5, "unit_price": 100, "tax_rate": 18}],
+            },
+            format="json",
+        )
+        self.assertEqual(sr_res.status_code, status.HTTP_201_CREATED, sr_res.data)
+        sr_id = sr_res.data["id"]
+        self.assertEqual(WarehouseStock.objects.get(item=item, branch=self.branch).quantity, Decimal("120.0000"))
+
+        sr_app = self.client.post(f"/api/v1/sales/returns/{sr_id}/approve/", {}, format="json")
+        self.assertEqual(sr_app.status_code, status.HTTP_200_OK, sr_app.data)
+        self.assertEqual(WarehouseStock.objects.get(item=item, branch=self.branch).quantity, Decimal("125.0000"))
+        self.assertEqual(SalesReturn.objects.get(pk=sr_id).status, "Approved")
+        self.assertEqual(SalesInvoice.objects.get(pk=inv_id).balance_amount, Decimal("1770.00"))
+        sr_je = JournalEntry.objects.filter(source_document_type="SalesReturn", source_document_id=sr_id, status="Posted").first()
+        self.assertIsNotNone(sr_je)
+        self.assertEqual(sr_je.total_debit, Decimal("590.00"))
+        self.assertEqual(sr_je.total_credit, Decimal("590.00"))
+
+        # 5. Standalone Credit Note (Pending -> post-to-gl Adjusted 118) -> GL posted & inv balance 1652
+        cn_res = self.client.post(
+            "/api/v1/sales/credit-notes/",
+            {
+                "customer": cust.id,
+                "invoice": inv_id,
+                "note_date": str(today),
+                "amount": "118.00",
+                "reason": "Rate difference",
+                "status": "Pending",
+            },
+            format="json",
+        )
+        self.assertEqual(cn_res.status_code, status.HTTP_201_CREATED, cn_res.data)
+        cn_id = cn_res.data["id"]
+        cn_post = self.client.post(f"/api/v1/sales/credit-notes/{cn_id}/post-to-gl/", {"status": "Adjusted"}, format="json")
+        self.assertEqual(cn_post.status_code, status.HTTP_200_OK, cn_post.data)
+        self.assertEqual(CreditNote.objects.get(pk=cn_id).status, "Adjusted")
+        self.assertEqual(SalesInvoice.objects.get(pk=inv_id).balance_amount, Decimal("1652.00"))
+        self.assertTrue(JournalEntry.objects.filter(source_document_type="CreditNote", source_document_id=cn_id, status="Posted").exists())
+
+        # 6. GSTR net check: Outward tax (inv 360 - sr 90 - cn 18 = 252), Inward tax (bill 360 - pr 72 = 288)
+        gst = compile_monthly_gst_data(today.year, today.month)
+        self.assertEqual(gst["outward"]["tax"], Decimal("252.00"))
+        self.assertEqual(gst["inward"]["tax"], Decimal("288.00"))

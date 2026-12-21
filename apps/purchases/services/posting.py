@@ -18,10 +18,11 @@ from django.db import transaction
 from django.utils import timezone
 
 from apps.catalog.models import StockMovement, WarehouseStock
+from apps.catalog.services import record_stock_movement
 from apps.core.models import AuditLog, Branch
 from apps.finance.models import JournalEntry
-from apps.finance.services import post_purchase_bill_to_gl
-from apps.purchases.models import PurchaseBill
+from apps.finance.services import post_purchase_bill_to_gl, post_purchase_return_to_gl
+from apps.purchases.models import PurchaseBill, PurchaseReturn
 
 if TYPE_CHECKING:
     from django.contrib.auth.models import AbstractBaseUser
@@ -160,3 +161,92 @@ def post_purchase_bill(
         )
 
         return locked_bill, gl_entry
+
+
+def approve_purchase_return(
+    purchase_return: PurchaseReturn,
+    user: AbstractBaseUser | None = None,
+) -> tuple[PurchaseReturn, JournalEntry | None]:
+    """
+    Atomically approves a Pending PurchaseReturn and issues its Debit Note:
+      1. Validates original PurchaseBill is Posted (so stock & GL exist).
+      2. Dispatches StockMovement ('Purchase Return', OUT) from WarehouseStock (non-negative).
+      3. Posts balanced Debit Note GL JournalEntry (Dr Creditors / Cr Purchases + GST Input).
+      4. Transitions PurchaseReturn to 'Debit note issued' and syncs bill balance.
+    """
+    with transaction.atomic():
+        locked_pr = (
+            PurchaseReturn.objects.select_for_update()
+            .select_related("bill", "bill__supplier", "bill__branch")
+            .prefetch_related("lines__item")
+            .get(pk=purchase_return.pk)
+        )
+        if locked_pr.status == "Rejected":
+            raise ValidationError(
+                f"Rejected purchase return {locked_pr.code} cannot be approved."
+            )
+
+        if locked_pr.status in ("Approved", "Debit note issued"):
+            gl_entry = post_purchase_return_to_gl(locked_pr, user=user)
+            return locked_pr, gl_entry
+
+        locked_bill = PurchaseBill.objects.select_for_update().get(pk=locked_pr.bill_id)
+        if locked_bill.stage != "Posted":
+            raise ValidationError(
+                f"Purchase bill {locked_bill.code} must be Posted to Inventory & GL before approving purchase return {locked_pr.code}."
+            )
+
+        lines = list(locked_pr.lines.all())
+        if not lines:
+            raise ValidationError(f"Purchase return {locked_pr.code} has no line items.")
+
+        branch = locked_bill.branch
+        if not branch and user is not None:
+            user_branch = getattr(user, "branch", None)
+            if user_branch and getattr(user_branch, "is_active", False):
+                branch = user_branch
+        if not branch:
+            branch = Branch.objects.filter(is_active=True).order_by("id").first()
+        if not branch:
+            raise ValidationError(
+                f"Cannot approve purchase return {locked_pr.code}: no active branch/warehouse configured."
+            )
+
+        actor = user if getattr(user, "is_authenticated", False) else None
+        for ln in lines:
+            if ln.item and ln.item.item_type != "Service":
+                record_stock_movement(
+                    item=ln.item,
+                    branch=branch,
+                    movement_type="Purchase Return",
+                    direction="OUT",
+                    quantity=ln.quantity,
+                    unit_cost=ln.unit_price,
+                    reference_document=locked_pr.code,
+                    notes=f"Purchase Return {locked_pr.code} against {locked_bill.code}",
+                    user=actor,
+                    check_duplicate=True,
+                    allow_negative=False,
+                )
+
+        locked_pr.status = "Debit note issued"
+        locked_pr.save(update_fields=["status", "updated_at"])
+
+        gl_entry = post_purchase_return_to_gl(locked_pr, user=user)
+
+        locked_bill.recalculate_totals()
+        locked_bill.save(update_fields=["balance_amount", "payment_status", "updated_at"])
+
+        AuditLog.objects.create(
+            user=actor,
+            user_name=getattr(actor, "name", "System") if actor else "System",
+            action="ApprovePurchaseReturn",
+            module="Purchase",
+            record=locked_pr.code,
+            description=(
+                f"Approved purchase return {locked_pr.code} against {locked_bill.code}"
+                + (f" (Debit Note GL: {gl_entry.entry_number})" if gl_entry else "")
+            ),
+        )
+
+        return locked_pr, gl_entry

@@ -746,6 +746,13 @@ class SalesInvoice(BaseERPModel):
             igst += line.igst_amount
             total += line.line_total
 
+        adjusted_credits = (
+            self.credit_notes.filter(status="Adjusted").aggregate(
+                t=models.Sum("adjusted_amount")
+            )["t"]
+            or Decimal("0.00")
+        ) if self.pk else Decimal("0.00")
+
         self.gross_amount = gross
         self.discount_amount = disc
         self.taxable_amount = taxable
@@ -755,16 +762,17 @@ class SalesInvoice(BaseERPModel):
         self.igst_amount = igst
         self.total_amount = total
         self.balance_amount = max(
-            Decimal("0.00"), self.total_amount - self.received_amount
+            Decimal("0.00"),
+            self.total_amount - self.received_amount - adjusted_credits,
         )
-        if self.received_amount >= self.total_amount and self.total_amount > Decimal(
-            "0.00"
-        ):
+        settled_total = self.received_amount + adjusted_credits
+        if settled_total >= self.total_amount and self.total_amount > Decimal("0.00"):
             self.status = "Paid"
-        elif self.received_amount > Decimal("0.00"):
-            self.status = "Partial"
+        elif self.received_amount > Decimal("0.00") or adjusted_credits > Decimal("0.00"):
+            if self.status not in ["Cancelled"]:
+                self.status = "Partial"
         else:
-            if self.status not in ["Draft", "Overdue"]:
+            if self.status not in ["Draft", "Overdue", "Cancelled"]:
                 self.status = "Pending"
 
 

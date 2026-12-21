@@ -70,12 +70,17 @@ class ProductionOrderViewSet(TabularExportMixin, viewsets.ModelViewSet):
     def get_queryset(self):
         qs = super().get_queryset()
         status_filter = self.request.query_params.get("status")
+        status_in = self.request.query_params.get("status__in")
         product_id = self.request.query_params.get("product")
         customer_id = self.request.query_params.get("customer")
         q = self.request.query_params.get("q")
 
         if status_filter:
             qs = qs.filter(status=status_filter)
+        elif status_in:
+            statuses = [s.strip() for s in status_in.split(",") if s.strip()]
+            if statuses:
+                qs = qs.filter(status__in=statuses)
         if product_id:
             qs = qs.filter(product_id=product_id)
         if customer_id:

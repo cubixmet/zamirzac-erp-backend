@@ -1072,23 +1072,36 @@ class CustomerPaymentSerializer(serializers.ModelSerializer):
         return attrs
 
     @staticmethod
+    def _get_adjusted_credits(inv: SalesInvoice) -> Decimal:
+        return (
+            inv.credit_notes.filter(status="Adjusted").aggregate(
+                t=Sum("adjusted_amount")
+            )["t"]
+            or Decimal("0.00")
+        )
+
+    @staticmethod
     def sync_invoice_receipt_totals(inv: SalesInvoice, new_received: Decimal) -> None:
+        adjusted = CustomerPaymentSerializer._get_adjusted_credits(inv)
         inv.received_amount = max(Decimal("0.00"), new_received)
         inv.balance_amount = max(
-            Decimal("0.00"), (inv.total_amount or Decimal("0.00")) - inv.received_amount
+            Decimal("0.00"),
+            (inv.total_amount or Decimal("0.00")) - inv.received_amount - adjusted,
         )
+        settled = inv.received_amount + adjusted
         if inv.balance_amount == Decimal("0.00") and (inv.total_amount or Decimal("0.00")) > Decimal("0.00"):
             inv.status = "Paid"
-        elif inv.received_amount > Decimal("0.00"):
+        elif settled > Decimal("0.00"):
             inv.status = "Partial"
         elif inv.status in ("Paid", "Partial"):
             inv.status = "Pending"
         inv.save(update_fields=["received_amount", "balance_amount", "status", "updated_at"])
 
     def _apply_cleared_payment_to_invoice(self, inv: SalesInvoice, amount: Decimal) -> None:
+        adjusted = self._get_adjusted_credits(inv)
         outstanding = max(
             Decimal("0.00"),
-            (inv.total_amount or Decimal("0.00")) - (inv.received_amount or Decimal("0.00")),
+            (inv.total_amount or Decimal("0.00")) - (inv.received_amount or Decimal("0.00")) - adjusted,
         )
         if amount > outstanding:
             raise serializers.ValidationError(

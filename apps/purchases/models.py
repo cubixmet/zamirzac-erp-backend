@@ -416,6 +416,13 @@ class PurchaseBill(BaseERPModel):
             igst += line.igst_amount
             total += line.line_total
 
+        returned_credits = (
+            self.returns.filter(status__in=["Approved", "Debit note issued"]).aggregate(
+                t=models.Sum("total_amount")
+            )["t"]
+            or Decimal("0.00")
+        ) if self.pk else Decimal("0.00")
+
         self.gross_amount = gross
         self.discount_amount = disc
         self.taxable_amount = taxable
@@ -425,13 +432,14 @@ class PurchaseBill(BaseERPModel):
         self.igst_amount = igst
         self.total_amount = total
 
-        # Enforce consistent balance calculation
-        self.balance_amount = max(Decimal("0.00"), self.total_amount - self.paid_amount)
-        if self.paid_amount >= self.total_amount and self.total_amount > Decimal(
-            "0.00"
-        ):
+        # Enforce consistent balance calculation (respecting paid + approved debit notes)
+        self.balance_amount = max(
+            Decimal("0.00"), self.total_amount - self.paid_amount - returned_credits
+        )
+        settled_total = self.paid_amount + returned_credits
+        if settled_total >= self.total_amount and self.total_amount > Decimal("0.00"):
             self.payment_status = "Paid"
-        elif self.paid_amount > Decimal("0.00"):
+        elif self.paid_amount > Decimal("0.00") or returned_credits > Decimal("0.00"):
             self.payment_status = "Partial"
         else:
             if self.payment_status not in ["Overdue"]:

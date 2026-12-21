@@ -4,6 +4,7 @@ Requires appropriate Quotations or Sales module permissions.
 """
 
 from decimal import Decimal
+import logging
 
 from django.db import transaction
 from django.db.models import Q
@@ -35,8 +36,16 @@ from apps.sales.services.email_notifications import (
     send_quotation_email,
     send_sales_invoice_email,
 )
+
+logger = logging.getLogger(__name__)
 from apps.sales.tasks import async_send_sales_invoice_email
-from apps.sales.services.order_fulfillment import convert_sales_order_to_invoice
+from apps.sales.services.order_fulfillment import (
+    approve_sales_return,
+    convert_sales_order_to_invoice,
+    dispatch_sales_invoice_stock,
+    post_or_adjust_credit_note,
+    reverse_sales_invoice_stock,
+)
 from apps.sales.models import (
     CreditNote,
     CustomerPayment,
@@ -335,6 +344,19 @@ class QuotationViewSet(TabularExportMixin, viewsets.ModelViewSet):
 
             invoice.recalculate_totals()
             invoice.save()
+
+            if invoice.status in ["Pending", "Partial", "Paid"]:
+                dispatch_sales_invoice_stock(
+                    invoice,
+                    user=request.user,
+                    notes_prefix=f"Converted from {quotation.code} /",
+                )
+
+            if not invoice.is_non_gst and invoice.status in ["Pending", "Partial", "Paid"]:
+                try:
+                    post_sales_invoice_to_gl(invoice, request.user)
+                except Exception:
+                    logger.exception("GL auto-posting failed while converting quotation %s to %s", quotation.code, invoice.code)
 
             quotation.status = "Converted"
             quotation.converted_to = invoice.code
@@ -681,6 +703,8 @@ class SalesInvoiceViewSet(TabularExportMixin, viewsets.ModelViewSet):
 
     def perform_create(self, serializer):
         invoice = serializer.save()
+        if invoice.status in ["Pending", "Partial", "Paid"]:
+            dispatch_sales_invoice_stock(invoice, user=self.request.user)
         # Non-GST bills stay off the GST-oriented GL posting and customer GST notifications.
         if invoice.is_non_gst:
             return
@@ -688,24 +712,26 @@ class SalesInvoiceViewSet(TabularExportMixin, viewsets.ModelViewSet):
             try:
                 post_sales_invoice_to_gl(invoice, self.request.user)
             except Exception:
-                pass
+                logger.exception("GL auto-posting failed on invoice create for %s", invoice.code)
             invoice_id = invoice.id
             transaction.on_commit(lambda: async_send_sales_invoice_email.delay(invoice_id))
             try:
                 from apps.communication.tasks import dispatch_invoice_whatsapp
                 transaction.on_commit(lambda: dispatch_invoice_whatsapp.delay(invoice_id))
             except Exception:
-                pass
+                logger.exception("WhatsApp dispatch scheduling failed on invoice create for %s", invoice.code)
 
     def perform_update(self, serializer):
         invoice = serializer.save()
+        if invoice.status in ["Pending", "Partial", "Paid"]:
+            dispatch_sales_invoice_stock(invoice, user=self.request.user)
         if invoice.is_non_gst:
             return
         if invoice.status in ["Pending", "Partial", "Paid"]:
             try:
                 post_sales_invoice_to_gl(invoice, self.request.user)
             except Exception:
-                pass
+                logger.exception("GL auto-posting failed on invoice update for %s", invoice.code)
 
     def destroy(self, request, *args, **kwargs):
         instance = self.get_object()
@@ -780,6 +806,8 @@ class SalesInvoiceViewSet(TabularExportMixin, viewsets.ModelViewSet):
                         status=status.HTTP_400_BAD_REQUEST,
                     )
 
+            reverse_sales_invoice_stock(locked_inv, reason=reason, user=request.user)
+
             locked_inv.status = "Cancelled"
             locked_inv.balance_amount = Decimal("0.00")
             prefix_note = f"[VOID] {reason}"
@@ -810,7 +838,7 @@ class SalesInvoiceViewSet(TabularExportMixin, viewsets.ModelViewSet):
 
     @action(detail=True, methods=["post"], url_path="post-to-gl")
     def post_to_gl(self, request, pk=None):
-        """Manually posts this sales invoice to the General Ledger."""
+        """Confirms Draft invoice if needed and posts it to the General Ledger."""
         invoice = self.get_object()
         if invoice.is_non_gst:
             return Response(
@@ -821,12 +849,26 @@ class SalesInvoiceViewSet(TabularExportMixin, viewsets.ModelViewSet):
                 },
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        if invoice.status == "Cancelled":
+            return Response(
+                {"error": {"message": "Cancelled invoices cannot be posted to the General Ledger."}},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         try:
-            entry = post_sales_invoice_to_gl(invoice, request.user)
+            with transaction.atomic():
+                locked = SalesInvoice.objects.select_for_update().get(pk=invoice.pk)
+                if locked.status == "Draft":
+                    rec = locked.received_amount or Decimal("0.00")
+                    tot = locked.total_amount or Decimal("0.00")
+                    locked.status = "Paid" if (rec >= tot and tot > Decimal("0.00")) else ("Partial" if rec > Decimal("0.00") else "Pending")
+                    locked.save(update_fields=["status", "updated_at"])
+                dispatch_sales_invoice_stock(locked, user=request.user)
+                entry = post_sales_invoice_to_gl(locked, request.user)
             if entry:
                 return Response({
                     "success": True,
-                    "message": f"Successfully posted to General Ledger (Voucher: {entry.entry_number}).",
+                    "status": locked.status,
+                    "message": f"Invoice {locked.code} confirmed and posted to General Ledger (Voucher: {entry.entry_number}).",
                     "entry_number": entry.entry_number,
                 })
             return Response({
@@ -834,6 +876,7 @@ class SalesInvoiceViewSet(TabularExportMixin, viewsets.ModelViewSet):
                 "message": "Invoice total amount is zero or already posted.",
             }, status=status.HTTP_400_BAD_REQUEST)
         except Exception as e:
+            logger.exception("Manual GL posting failed for invoice %s", invoice.code)
             return Response({
                 "success": False,
                 "error": str(e),
@@ -900,6 +943,7 @@ class SalesReturnViewSet(TabularExportMixin, viewsets.ModelViewSet):
     serializer_class = SalesReturnSerializer
     permission_classes = [IsAuthenticated, HasERPModulePermission]
     erp_module = "Sales"
+    action_permissions_map = {"approve": "Edit"}
     export_title = "Sales Returns"
     export_filename = "sales_returns"
     export_headers = ["Code", "Return Date", "Invoice", "Customer", "Status", "Total Amount"]
@@ -950,6 +994,82 @@ class SalesReturnViewSet(TabularExportMixin, viewsets.ModelViewSet):
                 | Q(invoice__customer__name__icontains=q)
             )
         return qs
+
+    def perform_create(self, serializer):
+        from django.core.exceptions import ValidationError as DjangoValidationError
+        from rest_framework.exceptions import ValidationError as DRFValidationError
+
+        requested_status = serializer.validated_data.get("status", "Pending")
+        if requested_status == "Approved":
+            sr = serializer.save(status="Pending")
+            try:
+                approve_sales_return(sr, user=self.request.user)
+            except DjangoValidationError as exc:
+                raise DRFValidationError({"status": exc.message if hasattr(exc, "message") else str(exc)})
+        else:
+            serializer.save()
+
+    def perform_update(self, serializer):
+        from django.core.exceptions import ValidationError as DjangoValidationError
+        from rest_framework.exceptions import ValidationError as DRFValidationError
+
+        if serializer.instance.status == "Approved":
+            raise DRFValidationError(
+                {"status": "Approved sales returns are posted records and cannot be modified."}
+            )
+        requested_status = serializer.validated_data.get("status", serializer.instance.status)
+        if requested_status == "Approved":
+            sr = serializer.save(status="Pending")
+            try:
+                approve_sales_return(sr, user=self.request.user)
+            except DjangoValidationError as exc:
+                raise DRFValidationError({"status": exc.message if hasattr(exc, "message") else str(exc)})
+        else:
+            serializer.save()
+
+    def destroy(self, request, *args, **kwargs):
+        instance = self.get_object()
+        has_gl = JournalEntry.objects.filter(
+            source_document_type="SalesReturn", source_document_id=instance.id
+        ).exists()
+        if instance.status == "Approved" or has_gl:
+            return Response(
+                {
+                    "error": {
+                        "message": "Approved or GL-posted sales returns are immutable inventory/financial records and cannot be deleted."
+                    }
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        return super().destroy(request, *args, **kwargs)
+
+    @action(detail=True, methods=["post"], url_path="approve")
+    def approve(self, request, pk=None):
+        """Approves a Pending Sales Return: restores WarehouseStock, posts GL Credit Note & creates Credit Note."""
+        from django.core.exceptions import ValidationError as DjangoValidationError
+
+        sr = self.get_object()
+        try:
+            approved_sr, cn, gl_entry = approve_sales_return(sr, user=request.user)
+        except DjangoValidationError as exc:
+            return Response(
+                {"error": {"message": exc.message if hasattr(exc, "message") else str(exc)}},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        return Response(
+            {
+                "success": True,
+                "sales_return": self.get_serializer(approved_sr).data,
+                "credit_note": cn.code if cn else None,
+                "entry_number": gl_entry.entry_number if gl_entry else None,
+                "message": (
+                    f"Sales return {approved_sr.code} approved: stock restored"
+                    + (f", GL voucher {gl_entry.entry_number} posted" if gl_entry else "")
+                    + (f", Credit Note {cn.code} issued." if cn else ".")
+                ),
+            },
+            status=status.HTTP_200_OK,
+        )
 
 
 class CustomerPaymentViewSet(TabularExportMixin, viewsets.ModelViewSet):
@@ -1255,7 +1375,7 @@ class CreditNoteViewSet(TabularExportMixin, viewsets.ModelViewSet):
     serializer_class = CreditNoteSerializer
     permission_classes = [IsAuthenticated, HasERPModulePermission]
     erp_module = "Sales"
-    action_permissions_map = {"pdf": "View"}
+    action_permissions_map = {"pdf": "View", "post_to_gl": "Edit"}
     export_title = "Credit Notes"
     export_filename = "credit_notes"
     export_headers = ["Code", "Issue Date", "Customer", "Invoice", "Reason", "Status", "Amount"]
@@ -1340,6 +1460,83 @@ class CreditNoteViewSet(TabularExportMixin, viewsets.ModelViewSet):
                 | Q(reason__icontains=q)
             )
         return qs
+
+    def perform_create(self, serializer):
+        from django.core.exceptions import ValidationError as DjangoValidationError
+        from rest_framework.exceptions import ValidationError as DRFValidationError
+
+        requested_status = serializer.validated_data.get("status", "Pending")
+        if requested_status in ("Adjusted", "Refunded"):
+            cn = serializer.save(status="Pending")
+            try:
+                post_or_adjust_credit_note(cn, target_status=requested_status, user=self.request.user)
+            except DjangoValidationError as exc:
+                raise DRFValidationError({"status": exc.message if hasattr(exc, "message") else str(exc)})
+        else:
+            serializer.save()
+
+    def perform_update(self, serializer):
+        from django.core.exceptions import ValidationError as DjangoValidationError
+        from rest_framework.exceptions import ValidationError as DRFValidationError
+
+        if serializer.instance.status in ("Adjusted", "Refunded"):
+            raise DRFValidationError(
+                {"status": "Posted credit notes are immutable financial records and cannot be modified."}
+            )
+        requested_status = serializer.validated_data.get("status", serializer.instance.status)
+        if requested_status in ("Adjusted", "Refunded"):
+            cn = serializer.save(status="Pending")
+            try:
+                post_or_adjust_credit_note(cn, target_status=requested_status, user=self.request.user)
+            except DjangoValidationError as exc:
+                raise DRFValidationError({"status": exc.message if hasattr(exc, "message") else str(exc)})
+        else:
+            serializer.save()
+
+    def destroy(self, request, *args, **kwargs):
+        instance = self.get_object()
+        has_gl = JournalEntry.objects.filter(
+            source_document_type="CreditNote", source_document_id=instance.id
+        ).exists()
+        if instance.status in ("Adjusted", "Refunded") or has_gl:
+            return Response(
+                {
+                    "error": {
+                        "message": "Adjusted, refunded, or GL-posted credit notes cannot be deleted."
+                    }
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        return super().destroy(request, *args, **kwargs)
+
+    @action(detail=True, methods=["post"], url_path="post-to-gl")
+    def post_to_gl(self, request, pk=None):
+        """Confirms a Pending Credit Note as Adjusted/Refunded, updates invoice balance, and posts GL."""
+        from django.core.exceptions import ValidationError as DjangoValidationError
+
+        cn = self.get_object()
+        target_status = str(request.data.get("status") or "Adjusted").strip()
+        try:
+            posted_cn, gl_entry = post_or_adjust_credit_note(
+                cn, target_status=target_status, user=request.user
+            )
+        except DjangoValidationError as exc:
+            return Response(
+                {"error": {"message": exc.message if hasattr(exc, "message") else str(exc)}},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        return Response(
+            {
+                "success": True,
+                "credit_note": self.get_serializer(posted_cn).data,
+                "entry_number": gl_entry.entry_number if gl_entry else None,
+                "message": (
+                    f"Credit Note {posted_cn.code} marked {posted_cn.status}"
+                    + (f" and posted to General Ledger ({gl_entry.entry_number})." if gl_entry else ".")
+                ),
+            },
+            status=status.HTTP_200_OK,
+        )
 
 
 class SalesAttachmentViewSet(viewsets.ModelViewSet):

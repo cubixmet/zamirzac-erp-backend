@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any
 
 from django.core.exceptions import ValidationError
 from django.db import transaction
+from django.db.models import Sum
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 
@@ -1464,8 +1465,15 @@ def post_payroll_run_to_gl(
         fy, period = get_or_create_financial_period(t_date, None)
 
         salary_exp_acct = get_or_create_gl_account("5210", "Salaries & Wages", "Expenses")
+        reimb_exp_acct = get_or_create_gl_account("5310", "Staff & Office Expense Reimbursements", "Expenses")
         statutory_acct = get_or_create_gl_account("2140", "Statutory & Tax Payables", "Liabilities")
         credit_asset_acct = payment_account or get_or_create_gl_account("1120", "Bank Accounts", "Assets")
+
+        reimb_total = Decimal(
+            str(payroll_run.slips.aggregate(total=Sum("reimbursement"))["total"] or "0.00")
+        ).quantize(Decimal("0.01"))
+        reimb_total = min(gross_amt, max(Decimal("0.00"), reimb_total))
+        salary_part = (gross_amt - reimb_total).quantize(Decimal("0.01"))
 
         # Keep exact double-entry balance if clamping/rounding creates minor variance
         credit_total = net_amt + ded_amt
@@ -1493,15 +1501,27 @@ def post_payroll_run_to_gl(
             created_by=user if getattr(user, "is_authenticated", False) else None,
         )
 
-        JournalEntryLine.objects.create(
-            journal_entry=entry,
-            line_number=1,
-            account=salary_exp_acct,
-            debit_amount=gross_amt,
-            credit_amount=Decimal("0.00"),
-            description=f"Gross salaries for {payroll_run.month} ({payroll_run.total_employees} staff)",
-        )
-        line_no = 2
+        line_no = 1
+        if salary_part > Decimal("0.00"):
+            JournalEntryLine.objects.create(
+                journal_entry=entry,
+                line_number=line_no,
+                account=salary_exp_acct,
+                debit_amount=salary_part,
+                credit_amount=Decimal("0.00"),
+                description=f"Gross salaries for {payroll_run.month} ({payroll_run.total_employees} staff)",
+            )
+            line_no += 1
+        if reimb_total > Decimal("0.00"):
+            JournalEntryLine.objects.create(
+                journal_entry=entry,
+                line_number=line_no,
+                account=reimb_exp_acct,
+                debit_amount=reimb_total,
+                credit_amount=Decimal("0.00"),
+                description=f"Staff company expense bill reimbursements ({payroll_run.month})",
+            )
+            line_no += 1
         if net_amt > Decimal("0.00"):
             JournalEntryLine.objects.create(
                 journal_entry=entry,
@@ -1509,7 +1529,7 @@ def post_payroll_run_to_gl(
                 account=credit_asset_acct,
                 debit_amount=Decimal("0.00"),
                 credit_amount=net_amt,
-                description=f"Net salary payout via {credit_asset_acct.name}",
+                description=f"Net salary & reimbursement payout via {credit_asset_acct.name}",
             )
             line_no += 1
         if ded_amt > Decimal("0.00"):
@@ -1520,6 +1540,352 @@ def post_payroll_run_to_gl(
                 debit_amount=Decimal("0.00"),
                 credit_amount=ded_amt,
                 description=f"PF / ESI / PT / TDS statutory deductions ({payroll_run.month})",
+            )
+
+        entry.post(user=user)
+        return entry
+
+
+def post_expense_claim_to_gl(
+    claim,
+    *,
+    payment_account: Account | None = None,
+    user=None,
+) -> JournalEntry | None:
+    """
+    Posts an idempotent Payment JournalEntry when an Approved ExpenseClaim is settled
+    directly from Cash or Bank outside of Monthly Payroll:
+      Debit:  Staff & Office Expense Reimbursements (5310)  [amount]
+      Credit: Selected Cash / Bank GL Account                [amount]
+    """
+    amt = Decimal(str(claim.amount or "0.00")).quantize(Decimal("0.01"))
+    if amt <= Decimal("0.00"):
+        return None
+
+    idem_key = f"EXPENSE-CLAIM-{claim.id}"
+    with transaction.atomic():
+        existing = JournalEntry.objects.filter(idempotency_key=idem_key).first()
+        if existing:
+            return existing
+
+        t_date = timezone.localdate()
+        fy, period = get_or_create_financial_period(t_date, None)
+
+        exp_acct = get_or_create_gl_account("5310", "Staff & Office Expense Reimbursements", "Expenses")
+        credit_asset_acct = payment_account or get_or_create_gl_account("1110", "Cash in Hand", "Assets")
+
+        entry_number = FinanceSequence.next_code("PAY")
+        emp_name = claim.employee.name if getattr(claim, "employee", None) else "Staff"
+        entry = JournalEntry.objects.create(
+            entry_number=entry_number,
+            entry_type="Payment",
+            date=t_date,
+            fiscal_year=fy,
+            accounting_period=period,
+            status="Draft",
+            narration=f"Expense claim {claim.code} ({claim.category}: {claim.title}) reimbursed to {emp_name} via {credit_asset_acct.name}",
+            source_document_type="ExpenseClaim",
+            source_document_id=claim.id,
+            idempotency_key=idem_key,
+            created_by=user if getattr(user, "is_authenticated", False) else None,
+        )
+
+        JournalEntryLine.objects.create(
+            journal_entry=entry,
+            line_number=1,
+            account=exp_acct,
+            debit_amount=amt,
+            credit_amount=Decimal("0.00"),
+            description=f"{claim.code} — {claim.title}",
+        )
+        JournalEntryLine.objects.create(
+            journal_entry=entry,
+            line_number=2,
+            account=credit_asset_acct,
+            debit_amount=Decimal("0.00"),
+            credit_amount=amt,
+            description=f"Direct reimbursement to {emp_name} from {credit_asset_acct.name}",
+        )
+        entry.post(user=user)
+        return entry
+
+
+def post_sales_return_to_gl(sales_return, user=None) -> JournalEntry | None:
+    """
+    Posts an idempotent Credit Note JournalEntry for an Approved SalesReturn:
+      Debit:  Sales (4100 / 4110)          [taxable amount]
+      Debit:  GST Output Payable (2120)    [tax amount] (if > 0)
+      Credit: Sundry Debtors (1130)        [total_amount]
+    Guaranteed idempotent via idempotency_key = f"SALES-RET-{sales_return.id}".
+    """
+    total_amt = Decimal(str(sales_return.total_amount or "0.00")).quantize(Decimal("0.01"))
+    if sales_return.status != "Approved" or total_amt <= Decimal("0.00"):
+        return None
+    if getattr(sales_return.invoice, "is_non_gst", False):
+        return None
+
+    idem_key = f"SALES-RET-{sales_return.id}"
+    existing = JournalEntry.objects.filter(idempotency_key=idem_key).first()
+    if existing:
+        return existing
+
+    with transaction.atomic():
+        t_date = sales_return.return_date or timezone.localdate()
+        invoice = sales_return.invoice
+        branch = getattr(invoice, "branch", None)
+        fy, period = get_or_create_financial_period(t_date, branch)
+
+        debtors_acct = get_or_create_gl_account("1130", "Sundry Debtors", "Assets")
+        is_interstate = (getattr(invoice, "igst_amount", Decimal("0.00")) or Decimal("0.00")) > Decimal("0.00")
+        sales_acct = get_or_create_gl_account(
+            "4110" if is_interstate else "4100",
+            "Sales — Interstate" if is_interstate else "Sales — Kerala",
+            "Income",
+        )
+        gst_acct = get_or_create_gl_account("2120", "GST Output Payable", "Liabilities")
+
+        tax_total = sum(
+            (Decimal(str(ln.tax_amount or "0.00")) for ln in sales_return.lines.all()),
+            Decimal("0.00"),
+        ).quantize(Decimal("0.01"))
+        tax_total = min(tax_total, total_amt)
+        taxable_total = (total_amt - tax_total).quantize(Decimal("0.01"))
+
+        entry_number = FinanceSequence.next_code("CN")
+        entry = JournalEntry.objects.create(
+            entry_number=entry_number,
+            entry_type="Credit Note",
+            date=t_date,
+            fiscal_year=fy,
+            accounting_period=period,
+            status="Draft",
+            narration=f"Sales Return {sales_return.code} against {invoice.code} ({invoice.customer.name})",
+            source_document_type="SalesReturn",
+            source_document_id=sales_return.id,
+            idempotency_key=idem_key,
+            branch=branch,
+            created_by=user if getattr(user, "is_authenticated", False) else None,
+        )
+
+        line_no = 1
+        if taxable_total > Decimal("0.00"):
+            JournalEntryLine.objects.create(
+                journal_entry=entry,
+                line_number=line_no,
+                account=sales_acct,
+                debit_amount=taxable_total,
+                credit_amount=Decimal("0.00"),
+                description=f"Sales reversal for return {sales_return.code}",
+            )
+            line_no += 1
+        if tax_total > Decimal("0.00"):
+            JournalEntryLine.objects.create(
+                journal_entry=entry,
+                line_number=line_no,
+                account=gst_acct,
+                debit_amount=tax_total,
+                credit_amount=Decimal("0.00"),
+                description=f"Output GST reversal for return {sales_return.code}",
+            )
+            line_no += 1
+
+        JournalEntryLine.objects.create(
+            journal_entry=entry,
+            line_number=line_no,
+            account=debtors_acct,
+            debit_amount=Decimal("0.00"),
+            credit_amount=total_amt,
+            description=f"Customer receivable credit for {sales_return.code}",
+        )
+
+        entry.post(user=user)
+        return entry
+
+
+def post_credit_note_to_gl(credit_note, user=None) -> JournalEntry | None:
+    """
+    Posts an idempotent GL JournalEntry for an Adjusted/Refunded standalone CreditNote.
+    If linked to an already-posted SalesReturn, reuses SALES-RET-{id} to prevent double posting.
+      Debit:  Sales (4100 / 4110)          [taxable portion]
+      Debit:  GST Output Payable (2120)    [proportional GST if linked GST invoice]
+      Credit: Sundry Debtors (1130) [Adjusted] or Bank Accounts (1120) [Refunded]
+    """
+    if credit_note.sales_return_id:
+        ret_entry = JournalEntry.objects.filter(
+            idempotency_key=f"SALES-RET-{credit_note.sales_return_id}"
+        ).first()
+        if ret_entry:
+            return ret_entry
+
+    total_amt = Decimal(str(credit_note.amount or "0.00")).quantize(Decimal("0.01"))
+    if credit_note.status not in ("Adjusted", "Refunded") or total_amt <= Decimal("0.00"):
+        return None
+    if credit_note.invoice and getattr(credit_note.invoice, "is_non_gst", False):
+        return None
+
+    idem_key = f"CREDIT-NOTE-{credit_note.id}"
+    existing = JournalEntry.objects.filter(idempotency_key=idem_key).first()
+    if existing:
+        return existing
+
+    with transaction.atomic():
+        t_date = credit_note.note_date or timezone.localdate()
+        invoice = credit_note.invoice
+        branch = getattr(invoice, "branch", None) if invoice else None
+        fy, period = get_or_create_financial_period(t_date, branch)
+
+        is_interstate = (
+            getattr(invoice, "igst_amount", Decimal("0.00")) or Decimal("0.00")
+        ) > Decimal("0.00") if invoice else False
+        sales_acct = get_or_create_gl_account(
+            "4110" if is_interstate else "4100",
+            "Sales — Interstate" if is_interstate else "Sales — Kerala",
+            "Income",
+        )
+        gst_acct = get_or_create_gl_account("2120", "GST Output Payable", "Liabilities")
+        credit_acct = (
+            get_or_create_gl_account("1120", "Bank Accounts", "Assets")
+            if credit_note.status == "Refunded"
+            else get_or_create_gl_account("1130", "Sundry Debtors", "Assets")
+        )
+
+        tax_part = Decimal("0.00")
+        if invoice and (invoice.total_amount or Decimal("0.00")) > Decimal("0.00") and (invoice.tax_amount or Decimal("0.00")) > Decimal("0.00"):
+            tax_part = (total_amt * invoice.tax_amount / invoice.total_amount).quantize(Decimal("0.01"))
+            tax_part = min(tax_part, total_amt)
+        taxable_part = (total_amt - tax_part).quantize(Decimal("0.01"))
+
+        entry_number = FinanceSequence.next_code("CN")
+        entry = JournalEntry.objects.create(
+            entry_number=entry_number,
+            entry_type="Credit Note",
+            date=t_date,
+            fiscal_year=fy,
+            accounting_period=period,
+            status="Draft",
+            narration=f"Credit Note {credit_note.code} for {credit_note.customer.name}"
+            + (f" against {invoice.code}" if invoice else ""),
+            source_document_type="CreditNote",
+            source_document_id=credit_note.id,
+            idempotency_key=idem_key,
+            branch=branch,
+            created_by=user if getattr(user, "is_authenticated", False) else None,
+        )
+
+        line_no = 1
+        if taxable_part > Decimal("0.00"):
+            JournalEntryLine.objects.create(
+                journal_entry=entry,
+                line_number=line_no,
+                account=sales_acct,
+                debit_amount=taxable_part,
+                credit_amount=Decimal("0.00"),
+                description=f"Credit note revenue adjustment ({credit_note.code})",
+            )
+            line_no += 1
+        if tax_part > Decimal("0.00"):
+            JournalEntryLine.objects.create(
+                journal_entry=entry,
+                line_number=line_no,
+                account=gst_acct,
+                debit_amount=tax_part,
+                credit_amount=Decimal("0.00"),
+                description=f"Output GST adjustment ({credit_note.code})",
+            )
+            line_no += 1
+
+        JournalEntryLine.objects.create(
+            journal_entry=entry,
+            line_number=line_no,
+            account=credit_acct,
+            debit_amount=Decimal("0.00"),
+            credit_amount=total_amt,
+            description=f"{'Refund payout' if credit_note.status == 'Refunded' else 'Receivable credit'} ({credit_note.code})",
+        )
+
+        entry.post(user=user)
+        return entry
+
+
+def post_purchase_return_to_gl(purchase_return, user=None) -> JournalEntry | None:
+    """
+    Posts an idempotent Debit Note JournalEntry for an Approved/Debit-Note-Issued PurchaseReturn:
+      Debit:  Sundry Creditors (2110)      [total_amount]
+      Credit: Purchases (5100)             [taxable amount]
+      Credit: GST Input Tax (1150)         [tax amount] (if > 0)
+    Guaranteed idempotent via idempotency_key = f"PUR-RET-{purchase_return.id}".
+    """
+    total_amt = Decimal(str(purchase_return.total_amount or "0.00")).quantize(Decimal("0.01"))
+    if purchase_return.status not in ("Approved", "Debit note issued") or total_amt <= Decimal("0.00"):
+        return None
+    if purchase_return.bill.stage != "Posted":
+        return None
+
+    idem_key = f"PUR-RET-{purchase_return.id}"
+    existing = JournalEntry.objects.filter(idempotency_key=idem_key).first()
+    if existing:
+        return existing
+
+    with transaction.atomic():
+        t_date = purchase_return.return_date or timezone.localdate()
+        bill = purchase_return.bill
+        branch = getattr(bill, "branch", None)
+        fy, period = get_or_create_financial_period(t_date, branch)
+
+        creditors_acct = get_or_create_gl_account("2110", "Sundry Creditors", "Liabilities")
+        purchase_acct = get_or_create_gl_account("5100", "Purchases", "Expense")
+        gst_acct = get_or_create_gl_account("1150", "GST Input Tax", "Assets")
+
+        tax_total = sum(
+            (Decimal(str(ln.tax_amount or "0.00")) for ln in purchase_return.lines.all()),
+            Decimal("0.00"),
+        ).quantize(Decimal("0.01"))
+        tax_total = min(tax_total, total_amt)
+        taxable_total = (total_amt - tax_total).quantize(Decimal("0.01"))
+
+        entry_number = FinanceSequence.next_code("DN")
+        entry = JournalEntry.objects.create(
+            entry_number=entry_number,
+            entry_type="Debit Note",
+            date=t_date,
+            fiscal_year=fy,
+            accounting_period=period,
+            status="Draft",
+            narration=f"Purchase Return {purchase_return.code} against {bill.code} ({bill.supplier.name})",
+            source_document_type="PurchaseReturn",
+            source_document_id=purchase_return.id,
+            idempotency_key=idem_key,
+            branch=branch,
+            created_by=user if getattr(user, "is_authenticated", False) else None,
+        )
+
+        JournalEntryLine.objects.create(
+            journal_entry=entry,
+            line_number=1,
+            account=creditors_acct,
+            debit_amount=total_amt,
+            credit_amount=Decimal("0.00"),
+            description=f"Vendor payable debit note for {purchase_return.code}",
+        )
+        line_no = 2
+        if taxable_total > Decimal("0.00"):
+            JournalEntryLine.objects.create(
+                journal_entry=entry,
+                line_number=line_no,
+                account=purchase_acct,
+                debit_amount=Decimal("0.00"),
+                credit_amount=taxable_total,
+                description=f"Purchase return credit ({purchase_return.code})",
+            )
+            line_no += 1
+        if tax_total > Decimal("0.00"):
+            JournalEntryLine.objects.create(
+                journal_entry=entry,
+                line_number=line_no,
+                account=gst_acct,
+                debit_amount=Decimal("0.00"),
+                credit_amount=tax_total,
+                description=f"Input GST reversal ({purchase_return.code})",
             )
 
         entry.post(user=user)

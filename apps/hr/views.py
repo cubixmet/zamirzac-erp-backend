@@ -41,6 +41,7 @@ from apps.hr.models import (
     Department,
     Designation,
     Employee,
+    ExpenseClaim,
     Holiday,
     LeaveRequest,
     LeaveType,
@@ -56,6 +57,7 @@ from apps.hr.serializers import (
     DepartmentSerializer,
     DesignationSerializer,
     EmployeeSerializer,
+    ExpenseClaimSerializer,
     HolidaySerializer,
     LeaveRequestSerializer,
     LeaveTypeSerializer,
@@ -133,6 +135,94 @@ def _filter_by_safe_date(qs, date_val: Any):
     if not parsed_date:
         return qs.none()
     return qs.filter(date=parsed_date)
+
+
+def _parse_payroll_year_month(month_str: str | None) -> tuple[int, int]:
+    """Parse human-readable month strings like 'December 2026' or '2026-12' into (year, month)."""
+    month_names = {
+        "january": 1, "jan": 1, "february": 2, "feb": 2, "march": 3, "mar": 3,
+        "april": 4, "apr": 4, "may": 5, "june": 6, "jun": 6, "july": 7, "jul": 7,
+        "august": 8, "aug": 8, "september": 9, "sep": 9, "october": 10, "oct": 10,
+        "november": 11, "nov": 11, "december": 12, "dec": 12,
+    }
+    now = timezone.now()
+    year = now.year
+    month_num = now.month
+    if not month_str:
+        return year, month_num
+    text = str(month_str).strip().lower()
+    if "-" in text and len(text.split("-")) >= 2:
+        bits = text.split("-")
+        if bits[0].isdigit() and len(bits[0]) == 4 and bits[1].isdigit():
+            y, m = int(bits[0]), int(bits[1])
+            if 1 <= m <= 12:
+                return y, m
+    for p in text.split():
+        if p.isdigit() and len(p) == 4:
+            year = int(p)
+        elif p in month_names:
+            month_num = month_names[p]
+    return year, month_num
+
+
+def _sync_draft_slip_additions(employee: Employee, ref_date: dt.date) -> None:
+    """Recompute travel allowance & expense reimbursement on a matching Draft PayrollSlip."""
+    year, month_num = ref_date.year, ref_date.month
+    month_end = dt.date(year, month_num, calendar.monthrange(year, month_num)[1])
+    abbr = ref_date.strftime("%b %Y")
+    full = ref_date.strftime("%B %Y")
+    slip = (
+        PayrollSlip.objects.select_for_update()
+        .select_related("payroll_run")
+        .filter(
+            employee=employee,
+            payroll_run__status="Draft",
+        )
+        .filter(Q(month__icontains=abbr) | Q(month__icontains=full) | Q(payroll_run__code=f"PR-{year}-{month_num:02d}"))
+        .first()
+    )
+    if not slip:
+        return
+
+    total_ta = TravelClaim.objects.filter(
+        employee=employee,
+        claim_date__year=year,
+        claim_date__month=month_num,
+        status__in=["Approved", "Paid"],
+    ).aggregate(total=Sum("allowance"))["total"] or Decimal("0.00")
+
+    total_reimb = ExpenseClaim.objects.filter(
+        Q(employee=employee, status="Approved", payroll_run__isnull=True, expense_date__lte=month_end)
+        | Q(employee=employee, payroll_run=slip.payroll_run, status__in=["Approved", "Paid"])
+    ).aggregate(total=Sum("amount"))["total"] or Decimal("0.00")
+
+    slip.ta = total_ta
+    slip.reimbursement = total_reimb
+    slip.gross = (
+        (slip.basic or Decimal("0.00"))
+        + (slip.role_allowance or Decimal("0.00"))
+        + (slip.hra or Decimal("0.00"))
+        + (slip.conveyance or Decimal("0.00"))
+        + (slip.special or Decimal("0.00"))
+        + (slip.overtime or Decimal("0.00"))
+        + slip.ta
+        + slip.reimbursement
+        + (slip.adjust or Decimal("0.00"))
+    )
+    slip.net = max(Decimal("0.00"), slip.gross - (slip.deductions or Decimal("0.00")))
+    slip.save(update_fields=["ta", "reimbursement", "gross", "net", "updated_at"])
+
+    if slip.payroll_run_id:
+        agg = PayrollSlip.objects.filter(payroll_run_id=slip.payroll_run_id).aggregate(
+            g=Sum("gross"),
+            d=Sum("deductions"),
+            n=Sum("net"),
+        )
+        PayrollRun.objects.filter(pk=slip.payroll_run_id).update(
+            gross_amount=agg["g"] or Decimal("0.00"),
+            deductions_amount=agg["d"] or Decimal("0.00"),
+            net_amount=agg["n"] or Decimal("0.00"),
+        )
 
 
 class HRModelViewSet(viewsets.ModelViewSet):
@@ -280,6 +370,14 @@ class EmployeeViewSet(TabularExportMixin, HRModelViewSet):
 
         headers = self.get_success_headers(serializer.data)
         return Response(serializer.data, status=status.HTTP_201_CREATED, headers=headers)
+
+    def perform_create(self, serializer):
+        if not _can_approve_expenses(self.request.user):
+            user_emp = get_user_employee(self.request.user)
+            if user_emp:
+                serializer.save(employee=user_emp)
+                return
+        serializer.save()
 
     def perform_update(self, serializer):
         old_gross = Decimal(str(serializer.instance.gross_salary or "0.00"))
@@ -1117,6 +1215,16 @@ class PayrollRunViewSet(HRModelViewSet):
                             "updated_at",
                         ]
                     )
+                    yr, mo = _parse_payroll_year_month(instance.month)
+                    month_end = dt.date(yr, mo, calendar.monthrange(yr, mo)[1])
+                    emp_ids = list(instance.slips.values_list("employee_id", flat=True))
+                    if emp_ids:
+                        ExpenseClaim.objects.filter(
+                            employee_id__in=emp_ids,
+                            status="Approved",
+                            payroll_run__isnull=True,
+                            expense_date__lte=month_end,
+                        ).update(status="Paid", payroll_run=instance)
                 else:
                     instance.save(update_fields=["status", "updated_at"])
 
@@ -1131,21 +1239,7 @@ class PayrollRunViewSet(HRModelViewSet):
         applies Kerala statutory deductions (PF, ESI, PT, TDS), and updates PayrollRun atomically.
         """
         month_str = request.data.get("month") or timezone.now().strftime("%B %Y")
-        
-        month_names = {
-            "january": 1, "jan": 1, "february": 2, "feb": 2, "march": 3, "mar": 3,
-            "april": 4, "apr": 4, "may": 5, "june": 6, "jun": 6, "july": 7, "jul": 7,
-            "august": 8, "aug": 8, "september": 9, "sep": 9, "october": 10, "oct": 10,
-            "november": 11, "nov": 11, "december": 12, "dec": 12
-        }
-        parts = month_str.lower().split()
-        year = timezone.now().year
-        month_num = timezone.now().month
-        for p in parts:
-            if p.isdigit() and len(p) == 4:
-                year = int(p)
-            elif p in month_names:
-                month_num = month_names[p]
+        year, month_num = _parse_payroll_year_month(month_str)
 
         with transaction.atomic():
             code = f"PR-{year}-{month_num:02d}"
@@ -1197,6 +1291,18 @@ class PayrollRunViewSet(HRModelViewSet):
                     )
                     .values("employee_id")
                     .annotate(total=Sum("allowance"))
+                )
+            }
+            # Pre-aggregate approved company-expense reimbursements eligible up to month_end
+            expense_map = {
+                row["employee_id"]: float(row["total"] or 0)
+                for row in (
+                    ExpenseClaim.objects.filter(
+                        Q(status="Approved", payroll_run__isnull=True, expense_date__lte=month_end)
+                        | Q(payroll_run=payroll_run, status__in=["Approved", "Paid"])
+                    )
+                    .values("employee_id")
+                    .annotate(total=Sum("amount"))
                 )
             }
             total_gross = Decimal("0.00")
@@ -1305,9 +1411,10 @@ class PayrollRunViewSet(HRModelViewSet):
                 earned_conveyance = round(conveyance * rate_ratio, 2)
                 earned_special = round(special * rate_ratio, 2)
                 approved_ta = round(travel_map.get(emp.pk, 0.0), 2)
+                approved_reimb = round(expense_map.get(emp.pk, 0.0), 2)
                 lop_deduction = round(gross * (total_lop / 30.0), 2)
                 earned_salary = round(gross - lop_deduction, 2)
-                earned_gross = round(earned_salary + approved_ta, 2)
+                earned_gross = round(earned_salary + approved_ta + approved_reimb, 2)
 
                 # Minute-based late salary deduction
                 late_deduction = 0.0
@@ -1351,6 +1458,7 @@ class PayrollRunViewSet(HRModelViewSet):
                     "special": Decimal(str(earned_special)),
                     "overtime": Decimal("0.00"),
                     "ta": Decimal(str(approved_ta)),
+                    "reimbursement": Decimal(str(approved_reimb)),
                     "adjust": Decimal("0.00"),
                     "late_minutes": emp_late_mins,
                     "late_deduction": Decimal(str(late_deduction)),
@@ -1467,6 +1575,8 @@ class PayrollSlipViewSet(TabularExportMixin, HRModelViewSet):
             ],
             ["Overtime & Travel Allowance", fmt_inr_pdf((s.overtime or 0) + (s.ta or 0)), "Salary Advance", fmt_inr_pdf(s.advance)],
         ]
+        if s.reimbursement:
+            earnings_deductions.append(["Expense Reimbursements (Bills)", fmt_inr_pdf(s.reimbursement), "-", "-"])
         if s.adjust:
             earnings_deductions.append(["Adjustments", fmt_inr_pdf(s.adjust), "-", "-"])
         return build_document_pdf_response(
@@ -1658,21 +1768,7 @@ class TravelClaimViewSet(TabularExportMixin, HRModelViewSet):
             instance.save(update_fields=["status", "updated_at"])
 
             # Auto-credit approved allowance to employee's monthly PayrollSlip
-            month_str = instance.claim_date.strftime("%b %Y")
-            slip = PayrollSlip.objects.select_for_update().filter(employee=instance.employee, month__icontains=month_str).first()
-            if slip:
-                total_ta = TravelClaim.objects.filter(
-                    employee=instance.employee,
-                    claim_date__year=instance.claim_date.year,
-                    claim_date__month=instance.claim_date.month,
-                    status__in=["Approved", "Paid"],
-                ).aggregate(total=Sum("allowance"))["total"] or Decimal("0.00")
-                slip.ta = total_ta
-                slip.gross = (
-                    slip.basic + slip.hra + slip.conveyance + slip.special + slip.overtime + slip.ta + slip.adjust
-                )
-                slip.net = slip.gross - slip.deductions
-                slip.save(update_fields=["ta", "gross", "net", "updated_at"])
+            _sync_draft_slip_additions(instance.employee, instance.claim_date)
 
         return Response(self.get_serializer(instance).data, status=status.HTTP_200_OK)
 
@@ -1689,6 +1785,273 @@ class TravelClaimViewSet(TabularExportMixin, HRModelViewSet):
             instance = TravelClaim.objects.select_for_update().get(pk=instance.pk)
             instance.status = "Rejected"
             instance.save(update_fields=["status", "updated_at"])
+        return Response(self.get_serializer(instance).data, status=status.HTTP_200_OK)
+
+
+def _can_approve_expenses(user: Any) -> bool:
+    """Return True if user holds HR Admin role OR Approve permission on Payroll/Employees/Accounting."""
+    if is_hr_admin_user(user, extra_roles=["Payroll Manager", "Accountant", "Accounts & Finance Manager"]):
+        return True
+    role = getattr(user, "role", None)
+    matrix = getattr(role, "matrix", {}) if role else {}
+    if not isinstance(matrix, dict):
+        return False
+    return any(
+        isinstance(matrix.get(mod), dict) and bool(matrix[mod].get("Approve", False))
+        for mod in ("Payroll", "Employees", "Accounting")
+    )
+
+
+class ExpenseClaimViewSet(TabularExportMixin, HRModelViewSet):
+    """CRUD ViewSet for out-of-pocket company expense bill claims reimbursed via payroll or direct GL payout."""
+
+    queryset = ExpenseClaim.objects.select_related("employee", "payroll_run", "payment_account", "journal_entry").all()
+    serializer_class = ExpenseClaimSerializer
+    permission_classes = [IsAuthenticated, HasERPModulePermission]
+    erp_modules = ["Attendance", "Employees", "Payroll", "Accounting"]
+    action_permissions_map = {
+        "approve": "Approve",
+        "reject": "Approve",
+        "pay_now": "Approve",
+    }
+
+    def get_permissions(self):
+        # Approval, rejection & direct GL payout strictly require Approve permission on Accounting/Payroll/Employees.
+        if getattr(self, "action", None) in ("approve", "reject", "pay_now"):
+            self.erp_modules = ["Accounting", "Payroll", "Employees"]
+        else:
+            self.erp_modules = ["Attendance", "Employees", "Payroll", "Accounting"]
+        return super().get_permissions()
+    export_title = "Employee Company Expense Claims"
+    export_filename = "expense_claims"
+    export_headers = [
+        "Code",
+        "Date",
+        "Time",
+        "Employee",
+        "Category",
+        "Item / Reason",
+        "Amount",
+        "Status",
+        "Settlement / Voucher",
+    ]
+    export_landscape = True
+
+    def get_export_rows(self, queryset):
+        return [
+            [
+                c.code,
+                c.expense_date,
+                c.expense_time or "-",
+                c.employee.name if c.employee else "",
+                c.category,
+                c.title,
+                c.amount or Decimal("0.00"),
+                c.status,
+                c.journal_entry.entry_number if c.journal_entry else (c.payroll_run.code if c.payroll_run else "-"),
+            ]
+            for c in queryset
+        ]
+
+    def get_object(self):
+        queryset = self.filter_queryset(self.get_queryset())
+        lookup = self.kwargs.get(self.lookup_url_kwarg or self.lookup_field)
+        if str(lookup).isdigit():
+            obj = queryset.filter(pk=lookup).first()
+        else:
+            obj = queryset.filter(code__iexact=lookup).first()
+        if not obj:
+            raise NotFound(f"Expense claim '{lookup}' not found.")
+        self.check_object_permissions(self.request, obj)
+        return obj
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        user = self.request.user
+        status_val = self.request.query_params.get("status")
+        category_val = self.request.query_params.get("category")
+        month_val = self.request.query_params.get("month")
+        emp = self.request.query_params.get("employee")
+        q = self.request.query_params.get("q")
+        my_only = self.request.query_params.get("my") in ["true", "1", True]
+
+        is_hr_manager = _can_approve_expenses(user)
+        if my_only or not is_hr_manager:
+            user_emp = get_user_employee(user)
+            if user_emp:
+                qs = qs.filter(employee=user_emp)
+            elif not is_hr_manager:
+                qs = qs.none()
+
+        if status_val:
+            qs = qs.filter(status=status_val)
+        if category_val:
+            qs = qs.filter(category=category_val)
+        if month_val and "-" in month_val:
+            bits = month_val.split("-")
+            if bits[0].isdigit() and bits[1].isdigit():
+                qs = qs.filter(expense_date__year=int(bits[0]), expense_date__month=int(bits[1]))
+        if emp and is_hr_manager:
+            if str(emp).isdigit():
+                qs = qs.filter(employee_id=emp)
+            else:
+                qs = qs.filter(employee__code__iexact=emp)
+        if q:
+            qs = qs.filter(
+                Q(code__icontains=q)
+                | Q(title__icontains=q)
+                | Q(notes__icontains=q)
+                | Q(category__icontains=q)
+                | Q(employee__name__icontains=q)
+                | Q(employee__code__icontains=q)
+            )
+        return qs
+
+    def perform_create(self, serializer):
+        if not _can_approve_expenses(self.request.user):
+            user_emp = get_user_employee(self.request.user)
+            if user_emp:
+                serializer.save(employee=user_emp)
+                return
+        serializer.save()
+
+    def perform_update(self, serializer):
+        if serializer.instance.status != "Submitted":
+            raise ValidationError("Only Submitted expense claims can be edited.")
+        serializer.save()
+
+    def destroy(self, request, *args, **kwargs):
+        instance = self.get_object()
+        if instance.status in ("Approved", "Paid"):
+            return Response(
+                {"detail": f"Cannot delete an {instance.status.lower()} expense claim."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        return super().destroy(request, *args, **kwargs)
+
+    @action(detail=True, methods=["post"], url_path="approve")
+    def approve(self, request, pk=None):
+        instance = self.get_object()
+        if _is_same_employee(request.user, instance.employee):
+            return Response(
+                {"detail": "Self-approval is prohibited. Expense claims must be approved by another manager or administrator."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        if instance.status == "Paid":
+            return Response(
+                {"detail": "This expense claim is already settled in a processed payroll run."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        with transaction.atomic():
+            instance = ExpenseClaim.objects.select_for_update().select_related("employee").get(pk=instance.pk)
+            instance.status = "Approved"
+            instance.approved_by = getattr(request.user, "name", "") or getattr(request.user, "email", "") or str(request.user)
+            instance.approved_at = timezone.now()
+            instance.rejection_reason = ""
+            instance.save(update_fields=["status", "approved_by", "approved_at", "rejection_reason", "updated_at"])
+            _sync_draft_slip_additions(instance.employee, instance.expense_date)
+
+        return Response(self.get_serializer(instance).data, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=["post"], url_path="reject")
+    def reject(self, request, pk=None):
+        instance = self.get_object()
+        if _is_same_employee(request.user, instance.employee):
+            return Response(
+                {"detail": "Self-rejection is prohibited. Expense claims must be reviewed by another manager or administrator."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        if instance.status == "Paid":
+            return Response(
+                {"detail": "Cannot reject an expense claim that has already been paid in payroll."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        reason = ""
+        if isinstance(request.data, dict):
+            reason = str(request.data.get("reason") or request.data.get("rejection_reason") or "").strip()
+
+        with transaction.atomic():
+            instance = ExpenseClaim.objects.select_for_update().select_related("employee").get(pk=instance.pk)
+            instance.status = "Rejected"
+            instance.rejection_reason = reason[:255]
+            instance.save(update_fields=["status", "rejection_reason", "updated_at"])
+            _sync_draft_slip_additions(instance.employee, instance.expense_date)
+
+        return Response(self.get_serializer(instance).data, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=["post"], url_path="pay-now")
+    def pay_now(self, request, pk=None):
+        """Immediately pay out an Approved ExpenseClaim from Cash/Bank and post a balanced GL payment voucher."""
+        from apps.finance.models import Account
+        from apps.finance.services import post_expense_claim_to_gl
+
+        instance = self.get_object()
+        if _is_same_employee(request.user, instance.employee):
+            return Response(
+                {"detail": "Self-payout is prohibited. Another authorized Accounts/HR officer must settle this claim."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        if instance.status == "Paid":
+            return Response(
+                {"detail": "This expense claim is already marked Paid."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if instance.status != "Approved":
+            return Response(
+                {"detail": "Only Approved expense claims can be paid out."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if instance.payroll_run_id is not None:
+            return Response(
+                {"detail": "This expense claim is already attached to a Payroll Run."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        acct_param = request.data.get("payment_account") if isinstance(request.data, dict) else None
+        selected_account = None
+        if acct_param not in (None, ""):
+            param_str = str(acct_param).strip()
+            if param_str.isdigit():
+                selected_account = Account.objects.filter(
+                    pk=int(param_str), account_type="Assets", is_group=False, is_active=True
+                ).first()
+            if selected_account is None:
+                selected_account = Account.objects.filter(
+                    code=param_str, account_type="Assets", is_group=False, is_active=True
+                ).first()
+            if selected_account is None:
+                return Response(
+                    {"detail": "Invalid Cash/Bank payment account."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+        with transaction.atomic():
+            instance = ExpenseClaim.objects.select_for_update().select_related("employee").get(pk=instance.pk)
+            if instance.status != "Approved" or instance.payroll_run_id is not None:
+                return Response(
+                    {"detail": "Claim status changed before payment completed."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            jv = post_expense_claim_to_gl(
+                instance,
+                payment_account=selected_account,
+                user=request.user,
+            )
+            instance.status = "Paid"
+            instance.paid_at = timezone.now()
+            if selected_account is not None:
+                instance.payment_account = selected_account
+            elif jv is not None:
+                cr = jv.lines.filter(credit_amount__gt=0, account__account_type="Assets").select_related("account").first()
+                if cr:
+                    instance.payment_account = cr.account
+            if jv is not None:
+                instance.journal_entry = jv
+            instance.save(update_fields=["status", "paid_at", "payment_account", "journal_entry", "updated_at"])
+            _sync_draft_slip_additions(instance.employee, instance.expense_date)
+
         return Response(self.get_serializer(instance).data, status=status.HTTP_200_OK)
 
 

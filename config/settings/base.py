@@ -584,6 +584,10 @@ if CELERY_BROKER_URL.startswith("rediss://"):
     CELERY_BROKER_USE_SSL = ssl_options
     CELERY_REDIS_BACKEND_USE_SSL = ssl_options
 
+# Optional External Indian GSTIN Taxpayer Lookup API (leave empty to use offline decoder only)
+GST_LOOKUP_API_URL = os.getenv("GST_LOOKUP_API_URL", "").strip()
+GST_LOOKUP_API_KEY = os.getenv("GST_LOOKUP_API_KEY", "").strip()
+
 
 
 

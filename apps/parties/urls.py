@@ -1,9 +1,11 @@
 """URL routes for parties application."""
 
+from django.urls import path
 from rest_framework.routers import DefaultRouter
 from apps.parties.views import (
     CustomerGroupViewSet,
     CustomerViewSet,
+    GstinLookupView,
     SupplierBankAccountViewSet,
     SupplierViewSet,
     TransporterViewSet,
@@ -20,4 +22,7 @@ router.register(
 )
 router.register(r"transporters", TransporterViewSet, basename="transporter")
 
-urlpatterns = router.urls
+urlpatterns = [
+    path("gstin-lookup/", GstinLookupView.as_view(), name="gstin-lookup"),
+    *router.urls,
+]

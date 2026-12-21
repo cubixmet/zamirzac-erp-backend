@@ -733,7 +733,7 @@ class JournalEntry(BaseERPModel):
     )
 
     class Meta:
-        ordering = ["-date", "-entry_number"]
+        ordering = ["-date", "-id"]
         verbose_name = "Journal Entry"
         verbose_name_plural = "Journal Entries"
         indexes = [

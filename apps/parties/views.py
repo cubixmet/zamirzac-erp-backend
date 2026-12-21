@@ -9,6 +9,7 @@ from rest_framework import status, viewsets
 from rest_framework.decorators import action
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
+from rest_framework.views import APIView
 
 from apps.common.exports import (
     TabularExportMixin,
@@ -632,6 +633,33 @@ class SupplierBankAccountViewSet(viewsets.ModelViewSet):
         serializer = self.get_serializer(account)
         return Response(serializer.data)
 
+
+class GstinLookupView(APIView):
+    """
+    Validates and decodes an Indian GSTIN offline (state, CGST+SGST vs IGST/UTGST/Central,
+    PAN, taxpayer entity type) and optionally queries a configured GST API provider.
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        from apps.common.gstin import inspect_gstin
+        from apps.core.models import Company
+
+        gstin = (request.query_params.get("gstin") or "").strip().upper()
+        fetch_remote = str(request.query_params.get("remote") or "").lower() in ("1", "true", "yes")
+        company = Company.objects.first()
+        company_state = (getattr(company, "state_code", None) or "32").strip()
+        if not company_state and getattr(company, "gstin", None) and len(company.gstin) >= 2:
+            company_state = company.gstin[:2]
+
+        result = inspect_gstin(
+            gstin,
+            company_state_code=company_state or "32",
+            fetch_remote=fetch_remote,
+        )
+        return Response(result, status=status.HTTP_200_OK)
+
     @action(detail=True, methods=["post"], url_path="reject-verification")
     def reject_verification(self, request, pk=None):
         """
@@ -695,6 +723,33 @@ class SupplierBankAccountViewSet(viewsets.ModelViewSet):
         serializer = self.get_serializer(account)
         return Response(serializer.data)
 
+
+class GstinLookupView(APIView):
+    """
+    Validates and decodes an Indian GSTIN offline (state, CGST+SGST vs IGST/UTGST/Central,
+    PAN, taxpayer entity type) and optionally queries a configured GST API provider.
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        from apps.common.gstin import inspect_gstin
+        from apps.core.models import Company
+
+        gstin = (request.query_params.get("gstin") or "").strip().upper()
+        fetch_remote = str(request.query_params.get("remote") or "").lower() in ("1", "true", "yes")
+        company = Company.objects.first()
+        company_state = (getattr(company, "state_code", None) or "32").strip()
+        if not company_state and getattr(company, "gstin", None) and len(company.gstin) >= 2:
+            company_state = company.gstin[:2]
+
+        result = inspect_gstin(
+            gstin,
+            company_state_code=company_state or "32",
+            fetch_remote=fetch_remote,
+        )
+        return Response(result, status=status.HTTP_200_OK)
+
     @action(detail=True, methods=["post"], url_path="approve-shared-account")
     def approve_shared_account(self, request, pk=None):
         """
@@ -754,3 +809,30 @@ class SupplierBankAccountViewSet(viewsets.ModelViewSet):
 
         serializer = self.get_serializer(account)
         return Response(serializer.data)
+
+
+class GstinLookupView(APIView):
+    """
+    Validates and decodes an Indian GSTIN offline (state, CGST+SGST vs IGST/UTGST/Central,
+    PAN, taxpayer entity type) and optionally queries a configured GST API provider.
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        from apps.common.gstin import inspect_gstin
+        from apps.core.models import Company
+
+        gstin = (request.query_params.get("gstin") or "").strip().upper()
+        fetch_remote = str(request.query_params.get("remote") or "").lower() in ("1", "true", "yes")
+        company = Company.objects.first()
+        company_state = (getattr(company, "state_code", None) or "32").strip()
+        if not company_state and getattr(company, "gstin", None) and len(company.gstin) >= 2:
+            company_state = company.gstin[:2]
+
+        result = inspect_gstin(
+            gstin,
+            company_state_code=company_state or "32",
+            fetch_remote=fetch_remote,
+        )
+        return Response(result, status=status.HTTP_200_OK)
