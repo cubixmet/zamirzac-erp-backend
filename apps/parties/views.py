@@ -647,7 +647,10 @@ class GstinLookupView(APIView):
         from apps.core.models import Company
 
         gstin = (request.query_params.get("gstin") or "").strip().upper()
-        fetch_remote = str(request.query_params.get("remote") or "").lower() in ("1", "true", "yes")
+        remote_param = str(request.query_params.get("remote") or "").strip().lower()
+        fetch_remote: bool | str = (
+            "auto" if remote_param == "auto" else remote_param in ("1", "true", "yes")
+        )
         company = Company.objects.first()
         company_state = (getattr(company, "state_code", None) or "32").strip()
         if not company_state and getattr(company, "gstin", None) and len(company.gstin) >= 2:
@@ -737,7 +740,10 @@ class GstinLookupView(APIView):
         from apps.core.models import Company
 
         gstin = (request.query_params.get("gstin") or "").strip().upper()
-        fetch_remote = str(request.query_params.get("remote") or "").lower() in ("1", "true", "yes")
+        remote_param = str(request.query_params.get("remote") or "").strip().lower()
+        fetch_remote: bool | str = (
+            "auto" if remote_param == "auto" else remote_param in ("1", "true", "yes")
+        )
         company = Company.objects.first()
         company_state = (getattr(company, "state_code", None) or "32").strip()
         if not company_state and getattr(company, "gstin", None) and len(company.gstin) >= 2:
@@ -824,7 +830,10 @@ class GstinLookupView(APIView):
         from apps.core.models import Company
 
         gstin = (request.query_params.get("gstin") or "").strip().upper()
-        fetch_remote = str(request.query_params.get("remote") or "").lower() in ("1", "true", "yes")
+        remote_param = str(request.query_params.get("remote") or "").strip().lower()
+        fetch_remote: bool | str = (
+            "auto" if remote_param == "auto" else remote_param in ("1", "true", "yes")
+        )
         company = Company.objects.first()
         company_state = (getattr(company, "state_code", None) or "32").strip()
         if not company_state and getattr(company, "gstin", None) and len(company.gstin) >= 2:

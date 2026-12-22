@@ -23,6 +23,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 import hashlib
+import re
 import secrets
 import string
 from apps.common.exports import TabularExportMixin, build_document_pdf_response, fmt_inr_pdf
@@ -113,6 +114,71 @@ def _is_same_employee(user: Any, employee: Employee | None) -> bool:
     u_name = str(getattr(user, "name", "") or "").strip().lower()
     e_name = str(getattr(employee, "name", "") or "").strip().lower()
     return bool(u_name and e_name and u_name == e_name)
+
+
+def _is_mobile_user_agent(request: Request) -> bool:
+    """Detect whether the HTTP request originates from a real mobile phone/tablet rather than a desktop/laptop OS."""
+    platform_hint = str(request.META.get("HTTP_SEC_CH_UA_PLATFORM", "") or "").strip().strip('"').lower()
+    mobile_hint = str(request.META.get("HTTP_SEC_CH_UA_MOBILE", "") or "").strip()
+    if platform_hint in {"windows", "macos", "mac os x", "chrome os", "chromium os"}:
+        return False
+    if platform_hint == "linux" and mobile_hint == "?0":
+        return False
+    ua = str(request.META.get("HTTP_USER_AGENT", "") or "")
+    if not re.search(r"android|iphone|ipad|ipod|mobile|blackberry|iemobile|opera mini", ua, re.I):
+        return False
+    if mobile_hint == "?0" and not re.search(r"android|iphone|ipad|ipod", ua, re.I):
+        return False
+    return True
+
+
+def _parse_hhmm_minutes(time_str: str | None) -> int | None:
+    """Convert 'HH:MM' string into minutes since midnight."""
+    if not time_str or ":" not in str(time_str):
+        return None
+    try:
+        parts = str(time_str).strip().split(":")[:2]
+        h, m = int(parts[0]), int(parts[1])
+        if 0 <= h <= 23 and 0 <= m <= 59:
+            return h * 60 + m
+    except Exception:
+        pass
+    return None
+
+
+def _apply_auto_checkout_if_due(records, policy: dict, now_dt=None) -> None:
+    """
+    Close open shifts automatically once default shift_end (e.g. 17:30) has passed.
+    Runs lazily on attendance list/today/punch & payroll runs so Celery is not required.
+    """
+    if not policy.get("auto_checkout_enabled", True):
+        return
+    if now_dt is None:
+        now_dt = timezone.localtime()
+    today_date = now_dt.date()
+    now_mins = now_dt.hour * 60 + now_dt.minute
+    policy_end = str(policy.get("default_shift_end") or "17:30").strip()
+
+    for rec in records:
+        if not rec or not rec.check_in or rec.check_in in ("", "—"):
+            continue
+        if rec.check_out and rec.check_out not in ("", "—"):
+            continue
+        shift_end_str = policy_end or (getattr(rec.employee, "shift_end", "") or "17:30").strip()
+        end_mins = _parse_hhmm_minutes(shift_end_str)
+        in_mins = _parse_hhmm_minutes(rec.check_in)
+        if end_mins is None or in_mins is None:
+            continue
+        is_due = (rec.date < today_date) or (rec.date == today_date and now_mins >= end_mins)
+        if not is_due:
+            continue
+        # Only clamp to shift_end if employee checked in at or before shift_end
+        close_mins = end_mins if end_mins >= in_mins else in_mins
+        close_str = f"{close_mins // 60:02d}:{close_mins % 60:02d}"
+        rec.check_out = close_str
+        rec.auto_clocked_out = True
+        rec.hours_worked = round(Decimal(max(0, close_mins - in_mins)) / Decimal("60.00"), 2)
+        rec.save(update_fields=["check_out", "auto_clocked_out", "hours_worked", "updated_at"])
 
 
 def _acquire_payroll_month_lock(code: str) -> None:
@@ -643,10 +709,22 @@ class AttendanceRecordViewSet(TabularExportMixin, HRModelViewSet):
                 qs = qs.filter(employee__code__iexact=emp)
         return qs
 
+    def list(self, request, *args, **kwargs):
+        policy = get_hr_policy_data()
+        if policy.get("auto_checkout_enabled", True):
+            open_recs = list(
+                self.filter_queryset(self.get_queryset())
+                .filter(Q(check_out="") | Q(check_out="—"))
+                .select_related("employee")[:200]
+            )
+            if open_recs:
+                _apply_auto_checkout_if_due(open_recs, policy)
+        return super().list(request, *args, **kwargs)
+
     @action(detail=False, methods=["get"], url_path="today")
     def today(self, request):
         """
-        Returns today's attendance status, active branch geofence, and employee details
+        Returns today's attendance status, active branch geofence, policy, and overtime state
         for the currently authenticated user.
         """
         user = request.user
@@ -664,10 +742,33 @@ class AttendanceRecordViewSet(TabularExportMixin, HRModelViewSet):
             or Branch.objects.filter(is_active=True).first()
         )
 
-        today_date = timezone.localdate()
+        policy = get_hr_policy_data()
+        now_dt = timezone.localtime()
+        today_date = now_dt.date()
         record = None
         if employee:
-            record = AttendanceRecord.objects.filter(employee=employee, date=today_date).first()
+            record = AttendanceRecord.objects.select_related("employee").filter(employee=employee, date=today_date).first()
+            if record:
+                _apply_auto_checkout_if_due([record], policy, now_dt=now_dt)
+
+        ot_grace = int(policy.get("overtime_grace_minutes") or 60)
+        ot_enabled = bool(policy.get("overtime_enabled", True))
+        ot_eligible = False
+        ot_state = "none"  # none | eligible | active | completed | expired
+        if record and record.check_out and record.check_out not in ("", "—"):
+            if record.ot_check_out and record.ot_check_out not in ("", "—"):
+                ot_state = "completed"
+            elif record.ot_check_in and record.ot_check_in not in ("", "—"):
+                ot_state = "active"
+                ot_eligible = True
+            elif ot_enabled:
+                ref_mins = _parse_hhmm_minutes(record.check_out)
+                now_mins = now_dt.hour * 60 + now_dt.minute
+                if ref_mins is not None and 0 <= (now_mins - ref_mins) <= ot_grace:
+                    ot_eligible = True
+                    ot_state = "eligible"
+                else:
+                    ot_state = "expired"
 
         return Response(
             {
@@ -684,7 +785,17 @@ class AttendanceRecordViewSet(TabularExportMixin, HRModelViewSet):
                 }
                 if branch
                 else None,
-                "server_time": timezone.localtime().strftime("%H:%M:%S"),
+                "policy": {
+                    "auto_checkout_enabled": bool(policy.get("auto_checkout_enabled", True)),
+                    "default_shift_end": str(policy.get("default_shift_end") or "17:30"),
+                    "overtime_enabled": ot_enabled,
+                    "overtime_grace_minutes": ot_grace,
+                    "clockin_mobile_only": bool(policy.get("clockin_mobile_only", False)),
+                },
+                "is_mobile_device": _is_mobile_user_agent(request),
+                "ot_eligible": ot_eligible,
+                "ot_state": ot_state,
+                "server_time": now_dt.strftime("%H:%M:%S"),
             },
             status=status.HTTP_200_OK,
         )
@@ -692,12 +803,25 @@ class AttendanceRecordViewSet(TabularExportMixin, HRModelViewSet):
     @action(detail=False, methods=["post"], url_path="punch")
     def punch(self, request):
         """
-        Records daily mobile/web employee attendance punch validated against
-        the branch physical geofence (150m radius).
+        Records daily mobile/web employee attendance punch & overtime punch validated against
+        device policy and branch physical geofence.
         """
         serializer = AttendancePunchSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         data = cast(dict[str, Any], serializer.validated_data)
+
+        policy = get_hr_policy_data()
+        if policy.get("clockin_mobile_only", False) and not _is_mobile_user_agent(request):
+            return Response(
+                {
+                    "success": False,
+                    "error": {
+                        "code": "MOBILE_DEVICE_REQUIRED",
+                        "message": "Attendance clock-in is restricted to mobile phones only by company policy. Open on your mobile phone inside the office.",
+                    },
+                },
+                status=status.HTTP_403_FORBIDDEN,
+            )
 
         user = request.user
         employee_id = data.get("employee_id")
@@ -788,8 +912,8 @@ class AttendanceRecordViewSet(TabularExportMixin, HRModelViewSet):
                 filename_prefix=f"selfie_{employee.code}_{today}_{now_time_str.replace(':', '')}",
             )
 
-        policy = get_hr_policy_data()
         grace_mins = int(policy.get("late_grace_minutes") or 5)
+        punch_action = data.get("action") or "auto"
 
         with transaction.atomic():
             record = (
@@ -797,8 +921,21 @@ class AttendanceRecordViewSet(TabularExportMixin, HRModelViewSet):
                 .filter(employee=employee, date=today)
                 .first()
             )
+            if record:
+                _apply_auto_checkout_if_due([record], policy, now_dt=now_dt)
 
             if not record:
+                if punch_action in ("ot_in", "ot_out"):
+                    return Response(
+                        {
+                            "success": False,
+                            "error": {
+                                "code": "NO_SHIFT_CHECKIN",
+                                "message": "Please clock in for your regular shift before starting Overtime.",
+                            },
+                        },
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
                 # Check-in: compute late_minutes against Employee.shift_start + configured grace
                 shift_start_str = (employee.shift_start or "09:30").strip()
                 late_mins = 0
@@ -827,15 +964,14 @@ class AttendanceRecordViewSet(TabularExportMixin, HRModelViewSet):
                 if selfie_file:
                     record.selfie.save(selfie_file.name or f"selfie_{record.pk}.jpg", selfie_file, save=True)
                 action_taken = "Check-in"
-            else:
-                # Check-out guard: block duplicate check-outs once checked out today
-                if record.check_out and record.check_out not in ("", "—"):
+            elif not record.check_out or record.check_out in ("", "—"):
+                if punch_action in ("ot_in", "ot_out"):
                     return Response(
                         {
                             "success": False,
                             "error": {
-                                "code": "ALREADY_CLOCKED_OUT",
-                                "message": f"You already clocked out today at {record.check_out}.",
+                                "code": "SHIFT_NOT_CLOSED",
+                                "message": "Your normal shift has not clocked out yet. Clock out first before starting Overtime.",
                             },
                         },
                         status=status.HTTP_400_BAD_REQUEST,
@@ -862,6 +998,69 @@ class AttendanceRecordViewSet(TabularExportMixin, HRModelViewSet):
                     update_cols.append("check_out_selfie")
                 record.save(update_fields=update_cols)
                 action_taken = "Check-out"
+            elif punch_action == "ot_in":
+                if not policy.get("overtime_enabled", True):
+                    return Response(
+                        {"success": False, "error": {"code": "OT_DISABLED", "message": "Overtime clock-in is disabled in HR policy."}},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                if record.ot_check_in and record.ot_check_in not in ("", "—"):
+                    return Response(
+                        {"success": False, "error": {"code": "OT_ALREADY_STARTED", "message": f"Overtime already started today at {record.ot_check_in}."}},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                ot_grace = int(policy.get("overtime_grace_minutes") or 60)
+                ref_mins = _parse_hhmm_minutes(record.check_out)
+                now_mins = now_dt.hour * 60 + now_dt.minute
+                if ref_mins is None or (now_mins - ref_mins) < 0 or (now_mins - ref_mins) > ot_grace:
+                    return Response(
+                        {
+                            "success": False,
+                            "error": {
+                                "code": "OT_GRACE_EXPIRED",
+                                "message": f"Overtime clock-in window ({ot_grace} min after {record.check_out}) has expired.",
+                            },
+                        },
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                record.ot_check_in = now_time_str
+                record.latitude = data.get("latitude")
+                record.longitude = data.get("longitude")
+                if data.get("accuracy"):
+                    record.accuracy_meters = data.get("accuracy")
+                record.location = f"{branch.name} (Verified OT GPS)" if dist is not None else branch.name
+                record.save(update_fields=["ot_check_in", "latitude", "longitude", "accuracy_meters", "location", "updated_at"])
+                action_taken = "OT Check-in"
+            elif punch_action == "ot_out":
+                if not record.ot_check_in or record.ot_check_in in ("", "—"):
+                    return Response(
+                        {"success": False, "error": {"code": "OT_NOT_STARTED", "message": "You have not started Overtime today."}},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                if record.ot_check_out and record.ot_check_out not in ("", "—"):
+                    return Response(
+                        {"success": False, "error": {"code": "OT_ALREADY_ENDED", "message": f"Overtime already ended today at {record.ot_check_out}."}},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                ot_in_mins = _parse_hhmm_minutes(record.ot_check_in) or 0
+                now_mins = now_dt.hour * 60 + now_dt.minute
+                ot_elapsed = max(0, now_mins - ot_in_mins)
+                record.ot_check_out = now_time_str
+                record.ot_hours = round(Decimal(ot_elapsed) / Decimal("60.00"), 2)
+                record.save(update_fields=["ot_check_out", "ot_hours", "updated_at"])
+                action_taken = "OT Check-out"
+            else:
+                # Default duplicate check-out guard (preserves existing security behavior)
+                return Response(
+                    {
+                        "success": False,
+                        "error": {
+                            "code": "ALREADY_CLOCKED_OUT",
+                            "message": f"You already clocked out today at {record.check_out}.",
+                        },
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
 
         return Response(
             {
@@ -1325,9 +1524,11 @@ class PayrollRunViewSet(HRModelViewSet):
                     date__year=year,
                     date__month=month_num
                 )
+                _apply_auto_checkout_if_due(list(att_qs), hr_policy)
                 absent_days = att_qs.filter(status="Absent").count()
                 half_days = att_qs.filter(status="Half Day").count()
                 att_lop = float(absent_days) + (float(half_days) * 0.5)
+                emp_ot_hours = sum(float(r.ot_hours or 0) for r in att_qs)
 
                 # Late minutes sum (stored late_minutes or derived from check_in vs shift_start for status=Late)
                 emp_late_mins = 0
@@ -1412,9 +1613,20 @@ class PayrollRunViewSet(HRModelViewSet):
                 earned_special = round(special * rate_ratio, 2)
                 approved_ta = round(travel_map.get(emp.pk, 0.0), 2)
                 approved_reimb = round(expense_map.get(emp.pk, 0.0), 2)
+                ot_enabled = bool(hr_policy.get("overtime_enabled", True))
+                ot_mode = str(hr_policy.get("overtime_rate_mode") or "multiplier")
+                ot_mult = float(hr_policy.get("overtime_rate_multiplier") or 1.5)
+                ot_fixed_hr = float(hr_policy.get("overtime_fixed_hourly_rate") or 100.0)
+                overtime_pay = 0.0
+                if ot_enabled and emp_ot_hours > 0 and gross > 0:
+                    if ot_mode == "fixed_hourly":
+                        overtime_pay = round(emp_ot_hours * ot_fixed_hr, 2)
+                    else:
+                        overtime_pay = round(emp_ot_hours * (gross / (30.0 * 8.0)) * ot_mult, 2)
+
                 lop_deduction = round(gross * (total_lop / 30.0), 2)
                 earned_salary = round(gross - lop_deduction, 2)
-                earned_gross = round(earned_salary + approved_ta + approved_reimb, 2)
+                earned_gross = round(earned_salary + overtime_pay + approved_ta + approved_reimb, 2)
 
                 # Minute-based late salary deduction
                 late_deduction = 0.0
@@ -1456,7 +1668,7 @@ class PayrollRunViewSet(HRModelViewSet):
                     "hra": Decimal(str(earned_hra)),
                     "conveyance": Decimal(str(earned_conveyance)),
                     "special": Decimal(str(earned_special)),
-                    "overtime": Decimal("0.00"),
+                    "overtime": Decimal(str(overtime_pay)),
                     "ta": Decimal(str(approved_ta)),
                     "reimbursement": Decimal(str(approved_reimb)),
                     "adjust": Decimal("0.00"),

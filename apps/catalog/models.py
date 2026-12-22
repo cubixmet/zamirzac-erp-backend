@@ -177,6 +177,12 @@ class Item(BaseERPModel):
         choices=TAX_SLABS,
         help_text="Default GST slab rate percentage",
     )
+    hsn_code = models.CharField(
+        max_length=16,
+        blank=True,
+        default="",
+        help_text="HSN code for goods (e.g. 3926) or SAC code for services (e.g. 9989)",
+    )
 
     min_stock_alert = models.DecimalField(
         max_digits=10,

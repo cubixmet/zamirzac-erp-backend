@@ -195,3 +195,48 @@ class AttendancePunchAndAppealsTests(APITestCase):
         self.assertEqual(list_res.status_code, status.HTTP_200_OK)
         codes = [item["code"] for item in (list_res.data if isinstance(list_res.data, list) else list_res.data.get("results", []))]
         self.assertIn("PL", codes)
+
+    def test_mobile_only_attendance_rejects_desktop_system_and_platform_hints(self):
+        """Desktop OS platform hints must be rejected even if User-Agent string contains Mobile/Android tokens."""
+        from apps.core.models import SystemSetting
+
+        SystemSetting.objects.update_or_create(section="hr", defaults={"data": {"clockin_mobile_only": True}})
+        self.client.force_authenticate(user=self.user)
+
+        # Desktop Windows UA -> False
+        r_win = self.client.get(
+            "/api/v1/hr/attendance/today/",
+            HTTP_USER_AGENT="Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Safari/537.36",
+        )
+        self.assertEqual(r_win.status_code, status.HTTP_200_OK)
+        self.assertFalse(r_win.data["is_mobile_device"])
+
+        # Responsive DevTools UA spoof while OS Client Hint still reports Windows -> False
+        r_spoof = self.client.get(
+            "/api/v1/hr/attendance/today/",
+            HTTP_USER_AGENT="Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 Mobile Safari/537.36",
+            HTTP_SEC_CH_UA_PLATFORM='"Windows"',
+            HTTP_SEC_CH_UA_MOBILE="?0",
+        )
+        self.assertEqual(r_spoof.status_code, status.HTTP_200_OK)
+        self.assertFalse(r_spoof.data["is_mobile_device"])
+
+        # Punch from Desktop OS with spoofed mobile UA -> 403 MOBILE_DEVICE_REQUIRED
+        punch_spoof = self.client.post(
+            "/api/v1/hr/attendance/punch/",
+            {"action": "auto", "latitude": "11.2588", "longitude": "75.7804"},
+            format="json",
+            HTTP_USER_AGENT="Mozilla/5.0 (Linux; Android 13; Pixel 7) Mobile Safari/537.36",
+            HTTP_SEC_CH_UA_PLATFORM='"Windows"',
+        )
+        self.assertEqual(punch_spoof.status_code, status.HTTP_403_FORBIDDEN)
+
+        # Genuine mobile Android UA & Android platform hint -> True
+        r_mob = self.client.get(
+            "/api/v1/hr/attendance/today/",
+            HTTP_USER_AGENT="Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 Mobile Safari/537.36",
+            HTTP_SEC_CH_UA_PLATFORM='"Android"',
+            HTTP_SEC_CH_UA_MOBILE="?1",
+        )
+        self.assertEqual(r_mob.status_code, status.HTTP_200_OK)
+        self.assertTrue(r_mob.data["is_mobile_device"])

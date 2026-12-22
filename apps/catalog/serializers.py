@@ -90,6 +90,7 @@ class ItemSerializer(serializers.ModelSerializer):
             "selling_price",
             "min_selling_price",
             "default_tax_rate",
+            "hsn_code",
             "min_stock_alert",
             "max_stock_level",
             "primary_supplier",

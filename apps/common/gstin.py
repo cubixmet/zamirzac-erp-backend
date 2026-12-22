@@ -14,10 +14,13 @@ from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 from django.conf import settings
+from django.core.cache import cache
 
 logger = logging.getLogger(__name__)
 
-GSTIN_REGEX = re.compile(r"^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z]{1}[1-9A-Z]{1}Z[0-9A-Z]{1}$")
+GSTIN_REGEX = re.compile(
+    r"^(?:[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z]{1}[1-9A-Z]{1}Z[0-9A-Z]{1}|99[0-9]{2}[A-Z]{3}[0-9]{5}[A-Z]{2}[0-9A-Z]{1})$"
+)
 _CHECKSUM_CHARS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
 INDIAN_STATE_CODES: dict[str, str] = {
@@ -102,30 +105,46 @@ def _call_external_gst_api(gstin: str) -> dict[str, Any]:
     Calls an external GST taxpayer lookup API when GST_LOOKUP_API_URL &
     GST_LOOKUP_API_KEY are configured in settings / .env.
     Supported URL forms:
-      - Template URL containing '{gstin}' (e.g. https://api.example.com/gstin/{gstin})
-      - Base URL (appends '/{gstin}' or '?gstin={gstin}')
+      - Template URL with '{gstin}' and/or '{api_key}'
+        (e.g. https://sheet.gstincheck.co.in/check/{api_key}/{gstin})
+      - Query param ending with '=' (appends gstin)
+      - Base URL (appends '/{gstin}')
     """
     api_url = (getattr(settings, "GST_LOOKUP_API_URL", "") or "").strip()
     api_key = (getattr(settings, "GST_LOOKUP_API_KEY", "") or "").strip()
     if not api_url or not api_key:
         return {"configured": False, "status": "not_configured"}
 
-    if "{gstin}" in api_url:
-        url = api_url.replace("{gstin}", quote(gstin))
-    elif api_url.endswith("="):
-        url = f"{api_url}{quote(gstin)}"
+    cache_key = f"gstin_ext_v1:{gstin}"
+    try:
+        cached = cache.get(cache_key)
+        if isinstance(cached, dict) and cached.get("status") == "ok":
+            return cached
+    except Exception:
+        pass
+
+    url = api_url
+    key_embedded = "{api_key}" in url
+    if key_embedded:
+        url = url.replace("{api_key}", quote(api_key, safe=""))
+    if "{gstin}" in url:
+        url = url.replace("{gstin}", quote(gstin, safe=""))
+    elif url.endswith("="):
+        url = f"{url}{quote(gstin, safe='')}"
     else:
-        url = f"{api_url.rstrip('/')}/{quote(gstin)}"
+        url = f"{url.rstrip('/')}/{quote(gstin, safe='')}"
 
     headers = {
-        "Authorization": f"Bearer {api_key}",
-        "x-api-key": api_key,
         "Accept": "application/json",
         "User-Agent": "ZamirzacERP/1.0",
     }
+    if not key_embedded:
+        headers["Authorization"] = f"Bearer {api_key}"
+        headers["x-api-key"] = api_key
+
     try:
         req = Request(url, headers=headers, method="GET")
-        with urlopen(req, timeout=6) as resp:
+        with urlopen(req, timeout=8) as resp:
             status_code = getattr(resp, "status", 200)
             if status_code != 200:
                 return {
@@ -134,33 +153,60 @@ def _call_external_gst_api(gstin: str) -> dict[str, Any]:
                     "message": f"GST API returned HTTP {status_code}",
                 }
             raw = json.loads(resp.read().decode("utf-8"))
-        payload = raw.get("data") if isinstance(raw, dict) and isinstance(raw.get("data"), dict) else raw
+
+        if isinstance(raw, dict) and (raw.get("flag") is False or raw.get("error") is True):
+            return {
+                "configured": True,
+                "status": "error",
+                "message": str(raw.get("message") or raw.get("error_msg") or "GSTIN lookup failed."),
+            }
+
+        payload = raw
+        if isinstance(raw, dict):
+            if isinstance(raw.get("data"), dict):
+                payload = raw["data"]
+            elif isinstance(raw.get("taxpayerInfo"), dict):
+                payload = raw["taxpayerInfo"]
         if not isinstance(payload, dict):
             return {"configured": True, "status": "error", "message": "Unexpected GST API response format."}
 
-        addr_obj = payload.get("pradr", {}).get("addr", {}) if isinstance(payload.get("pradr"), dict) else {}
+        pradr = payload.get("pradr") if isinstance(payload.get("pradr"), dict) else {}
+        addr_obj = pradr.get("addr") if isinstance(pradr.get("addr"), dict) else {}
         addr_parts = [
             addr_obj.get("bno"),
             addr_obj.get("bnm"),
+            addr_obj.get("flno"),
             addr_obj.get("st"),
             addr_obj.get("loc"),
             addr_obj.get("dst"),
             addr_obj.get("stcd"),
             addr_obj.get("pncd"),
         ]
-        resolved_addr = payload.get("address") or ", ".join(str(p).strip() for p in addr_parts if p)
+        resolved_addr = (
+            payload.get("address")
+            or pradr.get("adr")
+            or ", ".join(str(p).strip() for p in addr_parts if p and str(p).strip())
+        )
+        legal_name = payload.get("lgnm") or payload.get("legal_name") or payload.get("legalName") or ""
+        trade_name = payload.get("tradeNam") or payload.get("trade_name") or payload.get("tradeName") or ""
 
-        return {
+        res_dict = {
             "configured": True,
             "status": "ok",
-            "legal_name": payload.get("lgnm") or payload.get("legal_name") or "",
-            "trade_name": payload.get("tradeNam") or payload.get("trade_name") or "",
+            "legal_name": legal_name,
+            "trade_name": trade_name,
+            "name": trade_name or legal_name,
             "gst_status": payload.get("sts") or payload.get("status") or "",
             "taxpayer_type": payload.get("dty") or payload.get("taxpayer_type") or "",
             "registration_date": payload.get("rgdt") or "",
             "address": resolved_addr,
-            "city": addr_obj.get("dst") or payload.get("city") or "",
+            "city": addr_obj.get("dst") or addr_obj.get("loc") or payload.get("city") or "",
         }
+        try:
+            cache.set(cache_key, res_dict, timeout=3600)
+        except Exception:
+            pass
+        return res_dict
     except (HTTPError, URLError) as exc:
         logger.warning("External GST lookup HTTP error for %s: %s", gstin, exc)
         return {"configured": True, "status": "error", "message": str(exc)}
@@ -173,7 +219,7 @@ def inspect_gstin(
     gstin: str,
     *,
     company_state_code: str = "32",
-    fetch_remote: bool = False,
+    fetch_remote: bool | str = False,
 ) -> dict[str, Any]:
     """
     Parses a 15-character Indian GSTIN offline (and optionally via configured API) to determine:
@@ -221,7 +267,10 @@ def inspect_gstin(
         (getattr(settings, "GST_LOOKUP_API_URL", "") or "").strip()
         and (getattr(settings, "GST_LOOKUP_API_KEY", "") or "").strip()
     )
-    remote = _call_external_gst_api(cleaned) if (fetch_remote and valid_fmt) else {"configured": api_configured}
+    should_call_remote = (fetch_remote is True and valid_fmt) or (
+        fetch_remote == "auto" and valid_fmt and checksum_ok and api_configured
+    )
+    remote = _call_external_gst_api(cleaned) if should_call_remote else {"configured": api_configured}
     jurisdiction_type = (
         "Central"
         if state_code in CENTRAL_JURISDICTION_CODES
@@ -284,8 +333,10 @@ def inspect_gstin(
         "pan": pan,
         "entity_code": entity_code,
         "entity_type": entity_type,
+        "name": remote_result["trade_name"] or remote_result["legal_name"] if remote_result else "",
+        "address": remote_result["address"] if remote_result else "",
         "api_configured": api_configured,
-        "remote_attempted": bool(fetch_remote),
+        "remote_attempted": bool(should_call_remote),
         "remote_result": remote_result,
         "remote_error": remote_error,
         "api_lookup": remote,

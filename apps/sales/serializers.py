@@ -124,6 +124,7 @@ class QuotationLineSerializer(SalesLineValidationMixin, serializers.ModelSeriali
 
     item_code = serializers.CharField(source="item.code", read_only=True)
     item_name = serializers.CharField(source="item.name", read_only=True)
+    hsn_code = serializers.CharField(source="item.hsn_code", read_only=True, default="")
 
     class Meta:
         model = QuotationLine
@@ -132,6 +133,7 @@ class QuotationLineSerializer(SalesLineValidationMixin, serializers.ModelSeriali
             "item",
             "item_code",
             "item_name",
+            "hsn_code",
             "description",
             "quantity",
             "unit_price",
@@ -292,6 +294,7 @@ class SalesOrderLineSerializer(SalesLineValidationMixin, serializers.ModelSerial
 
     item_code = serializers.CharField(source="item.code", read_only=True)
     item_name = serializers.CharField(source="item.name", read_only=True)
+    hsn_code = serializers.CharField(source="item.hsn_code", read_only=True, default="")
 
     class Meta:
         model = SalesOrderLine
@@ -300,6 +303,7 @@ class SalesOrderLineSerializer(SalesLineValidationMixin, serializers.ModelSerial
             "item",
             "item_code",
             "item_name",
+            "hsn_code",
             "description",
             "quantity",
             "unit_price",
@@ -451,6 +455,7 @@ class SalesInvoiceLineSerializer(SalesLineValidationMixin, serializers.ModelSeri
     item_code = serializers.CharField(source="item.code", read_only=True)
     item_name = serializers.CharField(source="item.name", read_only=True)
     uom_code = serializers.CharField(source="item.uom.code", read_only=True, default="NOS")
+    hsn_code = serializers.CharField(source="item.hsn_code", read_only=True, default="")
 
     class Meta:
         model = SalesInvoiceLine
@@ -460,6 +465,7 @@ class SalesInvoiceLineSerializer(SalesLineValidationMixin, serializers.ModelSeri
             "item_code",
             "item_name",
             "uom_code",
+            "hsn_code",
             "description",
             "quantity",
             "unit_price",
@@ -837,6 +843,7 @@ class SalesReturnLineSerializer(SalesLineValidationMixin, serializers.ModelSeria
     has_discount = False
     item_code = serializers.CharField(source="item.code", read_only=True)
     item_name = serializers.CharField(source="item.name", read_only=True)
+    hsn_code = serializers.CharField(source="item.hsn_code", read_only=True, default="")
 
     class Meta:
         model = SalesReturnLine
@@ -845,6 +852,7 @@ class SalesReturnLineSerializer(SalesLineValidationMixin, serializers.ModelSeria
             "item",
             "item_code",
             "item_name",
+            "hsn_code",
             "quantity",
             "unit_price",
             "tax_rate",

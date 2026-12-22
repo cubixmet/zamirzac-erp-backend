@@ -342,6 +342,10 @@ class AttendanceRecordSerializer(serializers.ModelSerializer):
             "status",
             "check_in",
             "check_out",
+            "auto_clocked_out",
+            "ot_check_in",
+            "ot_check_out",
+            "ot_hours",
             "late_minutes",
             "hours_worked",
             "location",
@@ -364,6 +368,11 @@ class AttendancePunchSerializer(serializers.Serializer):
     branch_id = serializers.IntegerField(required=False, allow_null=True)
     employee_id = serializers.IntegerField(required=False, allow_null=True)
     selfie = serializers.CharField(required=False, allow_blank=True, allow_null=True)
+    action = serializers.ChoiceField(
+        choices=["auto", "ot_in", "ot_out"],
+        required=False,
+        default="auto",
+    )
 
     def to_internal_value(self, data):
         data = data.copy() if hasattr(data, "copy") else dict(data)

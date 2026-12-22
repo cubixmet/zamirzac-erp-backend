@@ -20,10 +20,10 @@ from rest_framework.test import APITestCase
 from apps.catalog.models import Category, Item, UnitOfMeasure
 from apps.core.models import Branch, CompanyDocument, Role, User
 from apps.finance.models import Account, AccountingPeriod, FiscalYear, JournalEntry, JournalEntryLine
-from apps.hr.models import Department, Designation, Employee, ExpenseClaim, PayrollRun, PayrollSlip
+from apps.hr.models import AttendanceRecord, Department, Designation, Employee, ExpenseClaim, PayrollRun, PayrollSlip
 from apps.manufacturing.models import ProductionOrder
 from apps.parties.models import Customer
-from apps.sales.models import SalesInvoice
+from apps.sales.models import SalesInvoice, SalesInvoiceLine
 
 
 TINY_PNG = base64.b64decode(
@@ -94,12 +94,51 @@ class Wave2EnhancementsTests(APITestCase):
         self.assertFalse(res_tn.data["is_same_state"])
         self.assertIn("IGST", res_tn.data["supply_label"])
 
-        central_gstin = _gstin_with_valid_checksum("9917USA29001OS")
-        res_central = self.client.get(f"/api/v1/parties/gstin-lookup/?gstin={central_gstin}&remote=true")
-        self.assertEqual(res_central.status_code, status.HTTP_200_OK)
-        self.assertEqual(res_central.data["jurisdiction_type"], "Central")
-        self.assertFalse(res_central.data["api_configured"])
-        self.assertTrue(res_central.data["remote_attempted"])
+        from django.test import override_settings
+
+        central_gstin = _gstin_with_valid_checksum("9917USA29001OZ")
+        with override_settings(GST_LOOKUP_API_URL="", GST_LOOKUP_API_KEY=""):
+            res_central = self.client.get(f"/api/v1/parties/gstin-lookup/?gstin={central_gstin}&remote=true")
+            self.assertEqual(res_central.status_code, status.HTTP_200_OK)
+            self.assertEqual(res_central.data["jurisdiction_type"], "Central")
+            self.assertFalse(res_central.data["api_configured"])
+            self.assertTrue(res_central.data["remote_attempted"])
+
+        # Also verify /api/gst-lookup/ alias + third-party API proxy parsing when configured
+        import json
+        from unittest.mock import MagicMock, patch
+
+        fake_resp = MagicMock()
+        fake_resp.status = 200
+        fake_resp.read.return_value = json.dumps({
+            "flag": True,
+            "data": {
+                "tradeNam": "Zamirzac Traders",
+                "lgnm": "Zamirzac Solutions Pvt Ltd",
+                "sts": "Active",
+                "pradr": {
+                    "addr": {"bno": "12/4", "st": "MG Road", "loc": "Palayam", "dst": "Kozhikode", "stcd": "Kerala", "pncd": "673001"}
+                },
+            },
+        }).encode("utf-8")
+        fake_ctx = MagicMock()
+        fake_ctx.__enter__.return_value = fake_resp
+        fake_ctx.__exit__.return_value = False
+
+        with override_settings(
+            GST_LOOKUP_API_URL="https://sheet.gstincheck.co.in/check/{api_key}/{gstin}",
+            GST_LOOKUP_API_KEY="test-secret-key",
+        ), patch("apps.common.gstin.urlopen", return_value=fake_ctx) as mock_open:
+            res_api = self.client.get(f"/api/gst-lookup/?gstin={kl_gstin}&remote=auto")
+            self.assertEqual(res_api.status_code, status.HTTP_200_OK)
+            self.assertTrue(res_api.data["api_configured"])
+            self.assertTrue(res_api.data["remote_attempted"])
+            self.assertEqual(res_api.data["name"], "Zamirzac Traders")
+            self.assertIn("Kozhikode", res_api.data["address"])
+            self.assertEqual(res_api.data["remote_result"]["trade_name"], "Zamirzac Traders")
+            called_req = mock_open.call_args[0][0]
+            self.assertIn("test-secret-key", called_req.full_url)
+            self.assertIn(kl_gstin, called_req.full_url)
 
     def test_dashboard_period_last_month_month_pick_and_custom_ranges(self):
         cust = Customer.objects.create(code="CUS-W2", name="Period Customer", state="Kerala")
@@ -402,3 +441,229 @@ class Wave2EnhancementsTests(APITestCase):
         self.assertEqual(res.status_code, status.HTTP_200_OK)
         codes = [o["code"] for o in res.data["results"]]
         self.assertEqual(codes, ["PRD-DONE-1"])
+
+    def test_item_hsn_sac_code_persists_and_surfaces_in_sales(self):
+        cat = Category.objects.create(name="Printing Services", slug="printing-services")
+        uom = UnitOfMeasure.objects.create(code="JOB", name="Job")
+        res_create = self.client.post(
+            "/api/v1/catalog/items/",
+            {
+                "code": "SRV-PRINT-1",
+                "name": "ID Card Design & Print Service",
+                "item_type": "Service",
+                "category": cat.pk,
+                "uom": uom.pk,
+                "selling_price": "1000.00",
+                "default_tax_rate": "18.00",
+                "hsn_code": "9989",
+            },
+            format="json",
+        )
+        self.assertEqual(res_create.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(res_create.data["hsn_code"], "9989")
+
+        item = Item.objects.get(code="SRV-PRINT-1")
+        cust = Customer.objects.create(code="CUS-HSN", name="HSN School", state="Kerala")
+        inv = SalesInvoice.objects.create(
+            code="INV-HSN-01",
+            customer=cust,
+            invoice_date=datetime.date(2026, 4, 15),
+            due_date=datetime.date(2026, 4, 30),
+            status="Sent",
+            total_amount=Decimal("1180.00"),
+            balance_amount=Decimal("1180.00"),
+        )
+        SalesInvoiceLine.objects.create(
+            invoice=inv,
+            item=item,
+            quantity=Decimal("1.00"),
+            unit_price=Decimal("1000.00"),
+            tax_rate=Decimal("18.00"),
+            taxable_amount=Decimal("1000.00"),
+            tax_amount=Decimal("180.00"),
+            cgst_amount=Decimal("90.00"),
+            sgst_amount=Decimal("90.00"),
+            line_total=Decimal("1180.00"),
+        )
+        res_inv = self.client.get(f"/api/v1/sales/invoices/{inv.pk}/")
+        self.assertEqual(res_inv.status_code, status.HTTP_200_OK)
+        self.assertEqual(res_inv.data["lines"][0]["hsn_code"], "9989")
+
+    def test_attendance_auto_checkout_and_overtime_grace_and_payroll_ot(self):
+        from unittest.mock import patch
+
+        self.branch.latitude = Decimal("11.258800")
+        self.branch.longitude = Decimal("75.780400")
+        self.branch.geofence_radius_meters = 150
+        self.branch.save()
+
+        dept = Department.objects.create(code="PROD", name="Production")
+        desig = Designation.objects.create(code="TECH", title="Technician", department=dept)
+        ot_user = User.objects.create_user(
+            email="ot_staff@zamirzac.com",
+            password="Password123!",
+            name="Binu OT",
+            role=self.admin_role,
+            branch=self.branch,
+        )
+        emp = Employee.objects.create(
+            code="EMP-OT-1",
+            name="Binu OT",
+            email="ot_staff@zamirzac.com",
+            department=dept,
+            designation=desig,
+            joined_date=datetime.date(2026, 1, 1),
+            basic_salary=Decimal("24000.00"),
+            gross_salary=Decimal("24000.00"),
+            shift_start="09:30",
+            shift_end="17:30",
+            is_active=True,
+        )
+        today = timezone.localdate()
+        AttendanceRecord.objects.create(
+            employee=emp,
+            date=today,
+            status="Present",
+            check_in="09:30",
+            check_out="—",
+            location="Calicut HQ",
+        )
+
+        # Configure HR Policy: auto close at 17:30, 60 min OT grace window, ₹150/hr OT
+        res_pol = self.client.patch(
+            "/api/v1/hr/policy/",
+            {
+                "auto_checkout_enabled": True,
+                "default_shift_end": "17:30",
+                "overtime_enabled": True,
+                "overtime_grace_minutes": 60,
+                "overtime_rate_mode": "fixed_hourly",
+                "overtime_fixed_hourly_rate": "150.00",
+                "clockin_mobile_only": False,
+            },
+            format="json",
+        )
+        self.assertEqual(res_pol.status_code, status.HTTP_200_OK)
+
+        # Simulate 17:45 localtime -> /today/ should auto-close at 17:30 & allow OT start
+        self.client.force_authenticate(user=ot_user)
+        dt_1745 = timezone.make_aware(datetime.datetime.combine(today, datetime.time(17, 45)))
+        with patch("apps.hr.views.timezone.localtime", return_value=dt_1745):
+            res_today = self.client.get("/api/v1/hr/attendance/today/")
+            self.assertEqual(res_today.status_code, status.HTTP_200_OK)
+            self.assertEqual(res_today.data["record"]["check_out"], "17:30")
+            self.assertTrue(res_today.data["record"]["auto_clocked_out"])
+            self.assertTrue(res_today.data["ot_eligible"])
+
+            res_ot_in = self.client.post(
+                "/api/v1/hr/attendance/punch/",
+                {"latitude": 11.2588, "longitude": 75.7804, "action": "ot_in"},
+                format="json",
+            )
+            self.assertEqual(res_ot_in.status_code, status.HTTP_200_OK)
+            self.assertEqual(res_ot_in.data["action"], "OT Check-in")
+            self.assertEqual(res_ot_in.data["record"]["ot_check_in"], "17:45")
+
+        # Simulate 19:45 localtime -> OT Check-out = 2.00 hrs -> Monthly payroll adds ₹300.00 OT
+        dt_1945 = timezone.make_aware(datetime.datetime.combine(today, datetime.time(19, 45)))
+        with patch("apps.hr.views.timezone.localtime", return_value=dt_1945):
+            res_ot_out = self.client.post(
+                "/api/v1/hr/attendance/punch/",
+                {"latitude": 11.2588, "longitude": 75.7804, "action": "ot_out"},
+                format="json",
+            )
+            self.assertEqual(res_ot_out.status_code, status.HTTP_200_OK)
+            self.assertEqual(Decimal(str(res_ot_out.data["record"]["ot_hours"])), Decimal("2.00"))
+
+        self.client.force_authenticate(user=self.user)
+        res_gen = self.client.post(
+            "/api/v1/hr/payroll-runs/generate_monthly/",
+            {"month": today.strftime("%B %Y")},
+            format="json",
+        )
+        self.assertEqual(res_gen.status_code, status.HTTP_200_OK)
+        slip = PayrollSlip.objects.get(payroll_run_id=res_gen.data["id"], employee=emp)
+        self.assertEqual(slip.overtime, Decimal("300.00"))
+
+        # Expired grace window check (e.g. second employee at 19:00 after 17:30 -> > 60 min)
+        emp2 = Employee.objects.create(
+            code="EMP-OT-2",
+            name="Late OT User",
+            email="late_ot@zamirzac.com",
+            department=dept,
+            designation=desig,
+            joined_date=datetime.date(2026, 1, 1),
+            basic_salary=Decimal("15000.00"),
+            gross_salary=Decimal("15000.00"),
+            is_active=True,
+        )
+        ot_user2 = User.objects.create_user(
+            email="late_ot@zamirzac.com",
+            password="Password123!",
+            name="Late OT User",
+            role=self.admin_role,
+            branch=self.branch,
+        )
+        AttendanceRecord.objects.create(
+            employee=emp2, date=today, status="Present", check_in="09:30", check_out="17:30", location="Calicut HQ"
+        )
+        self.client.force_authenticate(user=ot_user2)
+        dt_1900 = timezone.make_aware(datetime.datetime.combine(today, datetime.time(19, 0)))
+        with patch("apps.hr.views.timezone.localtime", return_value=dt_1900):
+            res_exp = self.client.post(
+                "/api/v1/hr/attendance/punch/",
+                {"latitude": 11.2588, "longitude": 75.7804, "action": "ot_in"},
+                format="json",
+            )
+            self.assertEqual(res_exp.status_code, status.HTTP_400_BAD_REQUEST)
+            self.assertEqual(res_exp.data["error"]["code"], "OT_GRACE_EXPIRED")
+
+    def test_attendance_mobile_only_policy_blocks_desktop_and_allows_mobile(self):
+        self.branch.latitude = Decimal("11.258800")
+        self.branch.longitude = Decimal("75.780400")
+        self.branch.geofence_radius_meters = 150
+        self.branch.save()
+
+        dept = Department.objects.create(code="DEV", name="Delivery")
+        desig = Designation.objects.create(code="DRV", title="Driver", department=dept)
+        User.objects.create_user(
+            email="mob_staff@zamirzac.com",
+            password="Password123!",
+            name="Shameer Mobile",
+            role=self.admin_role,
+            branch=self.branch,
+        )
+        mob_user = User.objects.get(email="mob_staff@zamirzac.com")
+        Employee.objects.create(
+            code="EMP-MOB-1",
+            name="Shameer Mobile",
+            email="mob_staff@zamirzac.com",
+            department=dept,
+            designation=desig,
+            joined_date=datetime.date(2026, 1, 1),
+            is_active=True,
+        )
+
+        # Turn ON Mobile-Only Clock-In
+        self.client.patch("/api/v1/hr/policy/", {"clockin_mobile_only": True}, format="json")
+        self.client.force_authenticate(user=mob_user)
+
+        # Desktop Chrome UA -> 403 Blocked
+        res_pc = self.client.post(
+            "/api/v1/hr/attendance/punch/",
+            {"latitude": 11.2588, "longitude": 75.7804},
+            format="json",
+            HTTP_USER_AGENT="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36",
+        )
+        self.assertEqual(res_pc.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(res_pc.data["error"]["code"], "MOBILE_DEVICE_REQUIRED")
+
+        # Mobile Android UA -> 200 Allowed
+        res_mob = self.client.post(
+            "/api/v1/hr/attendance/punch/",
+            {"latitude": 11.2588, "longitude": 75.7804},
+            format="json",
+            HTTP_USER_AGENT="Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Chrome/120.0 Mobile Safari/537.36",
+        )
+        self.assertEqual(res_mob.status_code, status.HTTP_200_OK)
+        self.assertEqual(res_mob.data["action"], "Check-in")
