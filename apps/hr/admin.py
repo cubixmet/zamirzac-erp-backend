@@ -91,7 +91,6 @@ class EmployeeAdmin(admin.ModelAdmin):
                 email_result = send_employee_welcome_email(
                     employee=obj,
                     raw_password=raw_password,
-                    frontend_url="http://localhost:8080",
                     request_user=request.user,
                 )
 

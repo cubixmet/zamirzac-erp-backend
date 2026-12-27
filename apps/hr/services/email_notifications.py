@@ -134,7 +134,7 @@ def release_welcome_email_slot(email: str) -> None:
         pass
 
 
-def send_employee_welcome_email(employee, raw_password, frontend_url=None, request_user=None):
+def send_employee_welcome_email(employee, raw_password, request_user=None):
     """
     Sends a branded onboarding/welcome email with login credentials and direct dashboard link.
     Returns dict with success status, recipient, and message.
@@ -150,8 +150,7 @@ def send_employee_welcome_email(employee, raw_password, frontend_url=None, reque
 
     company_name = getattr(settings, "COMPANY_NAME", "Zamirzac Solutions")
     from_email = getattr(settings, "DEFAULT_FROM_EMAIL", "no-reply@zamirzac.com")
-    base_url = frontend_url or getattr(settings, "FRONTEND_URL", "http://localhost:8080")
-    base_url = base_url.rstrip("/")
+    base_url = settings.FRONTEND_URL
 
     # Generate cryptographically signed magic token (valid for 7 days)
     signer = TimestampSigner(salt="employee-onboarding")

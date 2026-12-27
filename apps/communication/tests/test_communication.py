@@ -260,6 +260,7 @@ def test_production_settings_require_whatsapp_app_secret_when_enabled(monkeypatc
     monkeypatch.setenv("DB_PASSWORD", "SuperSecurePassword987!")
     monkeypatch.setenv("DB_HOST", "postgres.internal")
     monkeypatch.setenv("CORS_ALLOWED_ORIGINS", "https://erp.zamirzac.com")
+    monkeypatch.setenv("FRONTEND_URL", "https://erp.example.com")
     monkeypatch.setenv("CSRF_TRUSTED_ORIGINS", "https://erp.zamirzac.com")
     monkeypatch.setenv("WHATSAPP_API_TOKEN", "live_wa_token")
     monkeypatch.delenv("WHATSAPP_APP_SECRET", raising=False)

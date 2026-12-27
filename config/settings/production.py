@@ -5,6 +5,8 @@ Strictly hardened for production deployment in accordance with AI_DEVELOPMENT_RU
 """
 
 import os
+from urllib.parse import urlparse
+
 from django.core.exceptions import ImproperlyConfigured
 from .base import *
 
@@ -72,6 +74,12 @@ if not csrf_origins or any("*" in o for o in csrf_origins):
         "CSRF_TRUSTED_ORIGINS must be explicitly configured with exact origins in production."
     )
 CSRF_TRUSTED_ORIGINS = csrf_origins
+
+# Links in outgoing emails must never point at a developer machine
+FRONTEND_URL = os.getenv("FRONTEND_URL", "").strip().rstrip("/")
+_frontend = urlparse(FRONTEND_URL)
+if _frontend.scheme != "https" or _frontend.hostname in (None, "localhost", "127.0.0.1", "::1"):
+    raise ImproperlyConfigured("FRONTEND_URL must be the public https:// address of the ERP in production.")
 
 # 7. WhatsApp Webhook Security in Production
 _wa_enabled = bool(

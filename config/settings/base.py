@@ -478,7 +478,8 @@ SIMPLE_JWT = {
 }
 
 # Frontend & CORS Configuration
-FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:5173")
+# Base URL for every link in outgoing emails
+FRONTEND_URL = (os.getenv("FRONTEND_URL", "").strip() or "http://localhost:5173").rstrip("/")
 CORS_ALLOW_CREDENTIALS = env_bool("CORS_ALLOW_CREDENTIALS", default=True)
 CORS_ALLOWED_ORIGINS = [
     origin.strip()

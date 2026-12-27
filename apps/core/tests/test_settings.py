@@ -170,6 +170,7 @@ def test_production_settings_success(monkeypatch):
     monkeypatch.setenv("DB_STATEMENT_TIMEOUT_MS", "30000")
     monkeypatch.setenv("DB_CONN_HEALTH_CHECKS", "True")
     monkeypatch.setenv("CORS_ALLOWED_ORIGINS", "https://erp.zamirzac.com")
+    monkeypatch.setenv("FRONTEND_URL", "https://erp.example.com")
     monkeypatch.setenv("CSRF_TRUSTED_ORIGINS", "https://erp.zamirzac.com")
     import config.settings.production
 
@@ -201,6 +202,7 @@ def test_production_settings_with_database_url(monkeypatch):
     )
     monkeypatch.setenv("DB_CONN_MAX_AGE", "600")
     monkeypatch.setenv("CORS_ALLOWED_ORIGINS", "https://erp.zamirzac.com")
+    monkeypatch.setenv("FRONTEND_URL", "https://erp.example.com")
     monkeypatch.setenv("CSRF_TRUSTED_ORIGINS", "https://erp.zamirzac.com")
     import config.settings.production
 
@@ -377,6 +379,7 @@ def test_test_email_recipient_fail_closed_and_no_blank_customer_fallback(setting
     monkeypatch.setenv("DB_PASSWORD", "SuperSecurePassword987!")
     monkeypatch.setenv("DB_HOST", "postgres.internal")
     monkeypatch.setenv("CORS_ALLOWED_ORIGINS", "https://erp.zamirzac.com")
+    monkeypatch.setenv("FRONTEND_URL", "https://erp.example.com")
     monkeypatch.setenv("CSRF_TRUSTED_ORIGINS", "https://erp.zamirzac.com")
     monkeypatch.setenv("TEST_EMAIL_RECIPIENT", "should-never-cc@example.com")
     import config.settings.production

@@ -421,7 +421,6 @@ class EmployeeViewSet(TabularExportMixin, HRModelViewSet):
         email_result = send_employee_welcome_email(
             employee=employee,
             raw_password=raw_password,
-            frontend_url="http://localhost:8080",
             request_user=request.user if hasattr(request, "user") else None,
         )
 
@@ -637,7 +636,6 @@ class EmployeeViewSet(TabularExportMixin, HRModelViewSet):
         res = send_employee_welcome_email(
             employee=employee,
             raw_password=raw_password,
-            frontend_url="http://localhost:8080",
             request_user=request.user,
         )
         if not res or not res.get("success"):

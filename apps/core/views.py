@@ -7,7 +7,6 @@ import re
 import secrets
 import string
 import uuid
-from urllib.parse import urlparse
 from django.conf import settings
 from django.contrib.auth.password_validation import validate_password
 from django.contrib.auth.tokens import default_token_generator
@@ -369,27 +368,6 @@ class ChangePasswordView(APIView):
         return Response({"success": True, "message": "Password changed successfully."})
 
 
-def _resolve_safe_frontend_url(request) -> str:
-    """
-    Resolve frontend base URL for email links without trusting arbitrary Host/Origin headers
-    (prevents host-header poisoning attacks on password reset links).
-    """
-    configured = (getattr(settings, "FRONTEND_URL", "") or "http://localhost:8080").rstrip("/")
-    origin = (request.headers.get("Origin") or "").strip().rstrip("/")
-    if not origin:
-        return configured
-
-    allowed_origins = {o.rstrip("/") for o in getattr(settings, "CORS_ALLOWED_ORIGINS", [])}
-    if origin in allowed_origins or origin == configured:
-        return origin
-
-    parsed = urlparse(origin)
-    if parsed.scheme in ("http", "https") and parsed.hostname in ("localhost", "127.0.0.1"):
-        return origin
-
-    return configured
-
-
 def _revoke_user_sessions(user) -> None:
     """Blacklist all active JWT refresh tokens for `user` so compromised sessions are terminated."""
     try:
@@ -457,7 +435,7 @@ class ForgotPasswordView(APIView):
 
         uid = urlsafe_base64_encode(force_bytes(user.pk))
         token = default_token_generator.make_token(user)
-        base_url = _resolve_safe_frontend_url(request)
+        base_url = settings.FRONTEND_URL
         reset_url = f"{base_url}/reset-password?uid={uid}&token={token}"
 
         res = send_password_reset_email(user=user, reset_url=reset_url)
@@ -532,7 +510,7 @@ class ResetPasswordConfirmView(APIView):
         )
 
 
-def sync_user_to_employee(user, raw_password=None, frontend_url=None, request_user=None, send_email=True):
+def sync_user_to_employee(user, raw_password=None, request_user=None, send_email=True):
     """
     Ensures an Employee record exists in apps.hr.models.Employee matching the User account,
     and optionally dispatches the welcome onboarding email.
@@ -584,11 +562,9 @@ def sync_user_to_employee(user, raw_password=None, frontend_url=None, request_us
 
     email_result = None
     if send_email and raw_password:
-        base_url = frontend_url or getattr(settings, "FRONTEND_URL", "http://localhost:8080")
         email_result = send_employee_welcome_email(
             employee=employee,
             raw_password=raw_password,
-            frontend_url=base_url,
             request_user=request_user,
         )
 
@@ -730,11 +706,9 @@ class UserViewSet(viewsets.ModelViewSet):
 
         email = (user.email or "").strip().lower()
         should_send = claim_welcome_email_slot(email)
-        frontend_url = request.headers.get("Origin") or getattr(settings, "FRONTEND_URL", "http://localhost:8080")
         employee, email_result = sync_user_to_employee(
             user=user,
             raw_password=raw_password,
-            frontend_url=frontend_url,
             request_user=request.user,
             send_email=should_send,
         )
@@ -826,11 +800,9 @@ class UserViewSet(viewsets.ModelViewSet):
         user.set_password(raw_password)
         user.save(update_fields=["password"])
 
-        frontend_url = request.headers.get("Origin") or getattr(settings, "FRONTEND_URL", "http://localhost:8080")
         employee, res = sync_user_to_employee(
             user=user,
             raw_password=raw_password,
-            frontend_url=frontend_url,
             request_user=request.user,
             send_email=True,
         )
@@ -880,7 +852,7 @@ class UserViewSet(viewsets.ModelViewSet):
 
         uid = urlsafe_base64_encode(force_bytes(target.pk))
         token = default_token_generator.make_token(target)
-        base_url = _resolve_safe_frontend_url(request)
+        base_url = settings.FRONTEND_URL
         reset_url = f"{base_url}/reset-password?uid={uid}&token={token}"
 
         res = send_password_reset_email(user=target, reset_url=reset_url, request_user=actor)

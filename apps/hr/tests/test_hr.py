@@ -567,7 +567,7 @@ class TestHRModelsAndAPIs:
         cache.clear()
         sent_calls = []
 
-        def fake_send_welcome(employee, raw_password, frontend_url=None, request_user=None):
+        def fake_send_welcome(employee, raw_password, request_user=None):
             sent_calls.append((employee.email, raw_password))
             return {"success": True, "recipient": employee.email}
 
