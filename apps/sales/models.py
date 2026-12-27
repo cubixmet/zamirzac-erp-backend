@@ -9,13 +9,13 @@ from django.conf import settings
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models, transaction
 from apps.common.gst import gst_registered
-from apps.common.models import BaseERPModel
+from apps.common.models import BaseERPModel, format_monthly_doc_prefix
 
 
 class SalesSequence(models.Model):
     """
     Atomic sequence tracker for concurrent-safe sales document code generation.
-    Supports formats like QT-0001, SO-0001, INV-0001, SR-0001.
+    Supports formats like QT-0001, SO-0001, INV-DEC-2026-0001, SR-0001.
     """
 
     prefix = models.CharField(max_length=20, unique=True, db_index=True)
@@ -26,16 +26,17 @@ class SalesSequence(models.Model):
         verbose_name_plural = "Sales Document Sequences"
 
     @classmethod
-    def next_code(cls, prefix: str) -> str:
+    def next_code(cls, prefix: str, doc_date=None, monthly: bool = False) -> str:
         """
         Generates the next sequential code safely under concurrent database transactions
         using select_for_update() row locking.
         """
+        resolved_prefix = format_monthly_doc_prefix(prefix, doc_date) if monthly else prefix
         with transaction.atomic():
-            seq, _ = cls.objects.select_for_update().get_or_create(prefix=prefix)
+            seq, _ = cls.objects.select_for_update().get_or_create(prefix=resolved_prefix)
             seq.last_number += 1
             seq.save(update_fields=["last_number"])
-            return f"{prefix}-{seq.last_number:04d}"
+            return f"{resolved_prefix}-{seq.last_number:04d}"
 
 
 def calculate_line_taxes(
@@ -797,6 +798,14 @@ class SalesInvoiceLine(models.Model):
     item = models.ForeignKey(
         "catalog.Item", on_delete=models.PROTECT, related_name="invoice_lines"
     )
+    reserve_box = models.ForeignKey(
+        "catalog.CustomerReserveStock",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="invoice_lines",
+        help_text="Optional customer reserve box to deduct instead of general warehouse stock",
+    )
     description = models.CharField(max_length=255, blank=True)
     quantity = models.DecimalField(
         max_digits=12,
@@ -1187,6 +1196,7 @@ class SalesFollowUp(BaseERPModel):
         Lead, on_delete=models.SET_NULL, null=True, blank=True, related_name="follow_ups"
     )
     contact = models.CharField(max_length=200, blank=True)
+    contact_phone = models.CharField(max_length=30, blank=True, help_text="Contact phone number")
     scheduled_date = models.DateField(db_index=True)
     scheduled_time = models.TimeField(null=True, blank=True)
     quotation = models.ForeignKey(

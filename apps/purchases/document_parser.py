@@ -194,7 +194,9 @@ def parse_extracted_invoice_data(raw_text: str, filename: str, uploaded_bytes: b
     matched_lines = []
 
     for item in catalog_items:
-        if item.code.lower() in clean_text.lower() or (len(item.name) > 4 and item.name.lower() in clean_text.lower()):
+        text_lower = clean_text.lower()
+        name_hit = any(len(alias) > 2 and alias.lower() in text_lower for alias in item.all_names())
+        if item.code.lower() in text_lower or name_hit:
             matched_lines.append({
                 "item_id": item.id,
                 "item_code": item.code,

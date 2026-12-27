@@ -487,8 +487,14 @@ class ExpenseClaim(BaseERPModel):
     STATUS_CHOICES = [
         ("Submitted", "Submitted"),
         ("Approved", "Approved"),
+        ("Voucher Issued", "Voucher Issued"),
         ("Rejected", "Rejected"),
         ("Paid", "Paid"),
+    ]
+
+    SETTLEMENT_MODES = [
+        ("Salary Payroll", "Salary Payroll"),
+        ("Instant Voucher", "Instant Voucher"),
     ]
 
     code = models.CharField(max_length=30, unique=True, db_index=True)
@@ -515,6 +521,10 @@ class ExpenseClaim(BaseERPModel):
     status = models.CharField(
         max_length=20, choices=STATUS_CHOICES, default="Submitted", db_index=True
     )
+    settlement_mode = models.CharField(
+        max_length=30, choices=SETTLEMENT_MODES, default="Salary Payroll", db_index=True
+    )
+    voucher_code = models.CharField(max_length=30, blank=True, db_index=True)
     approved_by = models.CharField(max_length=150, blank=True)
     approved_at = models.DateTimeField(null=True, blank=True)
     rejection_reason = models.CharField(max_length=255, blank=True)

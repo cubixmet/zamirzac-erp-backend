@@ -272,8 +272,9 @@ class QuotationViewSet(TabularExportMixin, viewsets.ModelViewSet):
             branch_state = quotation.branch.state_code if quotation.branch else None
             customer_state = quotation.customer.state_code
             payload = request.data if isinstance(request.data, dict) else {}
+            inv_date = payload.get("invoice_date") or timezone.now().date()
 
-            inv_code = SalesSequence.next_code("INV")
+            inv_code = SalesSequence.next_code("INV", doc_date=inv_date, monthly=True)
             from django.db.models import Sum
 
             prev_bal = (
@@ -289,7 +290,7 @@ class QuotationViewSet(TabularExportMixin, viewsets.ModelViewSet):
                 customer=quotation.customer,
                 branch=quotation.branch,
                 quotation=quotation,
-                invoice_date=payload.get("invoice_date") or timezone.now().date(),
+                invoice_date=inv_date,
                 due_date=payload.get("due_date") or None,
                 status="Pending",
                 salesperson=quotation.assigned_owner,
@@ -656,57 +657,31 @@ class SalesInvoiceViewSet(TabularExportMixin, viewsets.ModelViewSet):
 
     @action(detail=True, methods=["get"], url_path="pdf")
     def pdf(self, request, pk=None):
+        from apps.common.exports import get_print_settings, render_reference_sales_invoice_pdf, render_thermal_receipt_pdf
+
         inv = self.get_object()
-        paper = (request.query_params.get("paper") or "A4").upper()
+        ps = get_print_settings()
+        paper_q = request.query_params.get("paper")
+        paper = (paper_q or ("THERMAL" if ps.get("make_thermal_default") else "A4")).upper()
+        if paper.startswith("THERMAL"):
+            width_mode = ps.get("thermal_page_size") or "3 Inch"
+            if "58" in paper or "2" in paper:
+                width_mode = "2 Inch"
+            elif "88" in paper or "4" in paper:
+                width_mode = "4 Inch"
+            return render_thermal_receipt_pdf(inv, filename=f"{inv.code}_thermal.pdf", width_mode=width_mode)
+
         show_prev_param = request.query_params.get("show_previous_balance")
         show_prev = (
             inv.show_previous_balance
             if show_prev_param is None
             else str(show_prev_param).lower() in ("1", "true", "yes")
         )
-        doc_title = sales_invoice_title(inv)
-        bal_due = inv.balance_amount or Decimal("0.00")
-        extra_totals: list[tuple[str, str, bool]] = [
-            ("Received", fmt_inr_pdf(inv.received_amount or Decimal("0.00")), False),
-            ("Balance Due", fmt_inr_pdf(bal_due), False),
-        ]
-        if show_prev:
-            prev_bal = inv.previous_balance_snapshot or Decimal("0.00")
-            extra_totals.append(("Previous Balance", fmt_inr_pdf(prev_bal), False))
-            extra_totals.append(("Current Balance", fmt_inr_pdf(prev_bal + bal_due), True))
-
-        meta_pairs: list[tuple[str, str]] = [
-            ("Due Date", str(inv.due_date or "-")),
-            ("Customer PO", inv.customer_po_ref or "-"),
-            ("Branch", inv.branch.name if inv.branch else "-"),
-        ]
-        if inv.ship_to_address:
-            meta_pairs.append(("Ship To", inv.ship_to_address))
-        if inv.delivery_mode:
-            meta_pairs.append(("Dispatch Mode", inv.delivery_mode))
-        if inv.transport_name:
-            meta_pairs.append(("Carrier", inv.transport_name))
-        if inv.vehicle_number:
-            meta_pairs.append(("Vehicle No", inv.vehicle_number))
-        if inv.delivery_person:
-            person_str = inv.delivery_person + (f" ({inv.delivery_person_phone})" if inv.delivery_person_phone else "")
-            meta_pairs.append(("Delivery By", person_str))
-        if inv.delivery_location:
-            meta_pairs.append(("Destination", inv.delivery_location))
-        if inv.tracking_ref:
-            meta_pairs.append(("Tracking / LR", inv.tracking_ref))
-
-        return render_gst_voucher_pdf(
+        return render_reference_sales_invoice_pdf(
             inv,
-            doc_title=doc_title,
-            doc_date=inv.invoice_date,
-            status_label=inv.status,
-            party=inv.customer,
-            party_heading="Bill To",
-            meta_pairs=meta_pairs,
             filename=f"{inv.code}.pdf",
-            extra_totals=extra_totals,
             paper_size=paper,
+            show_previous_balance=show_prev,
         )
 
     def get_object(self):
@@ -754,7 +729,11 @@ class SalesInvoiceViewSet(TabularExportMixin, viewsets.ModelViewSet):
     def _sync_invoice_stock_and_gl(self, invoice) -> None:
         """Atomically dispatches stock and posts GL entry for confirmed GST invoices, failing closed on GL errors."""
         if invoice.status in ["Pending", "Partial", "Paid"]:
-            dispatch_sales_invoice_stock(invoice, user=self.request.user)
+            try:
+                dispatch_sales_invoice_stock(invoice, user=self.request.user)
+            except DjangoValidationError as exc:
+                msg = "; ".join(exc.messages) if hasattr(exc, "messages") else str(exc)
+                raise DRFValidationError({"detail": msg})
         # Non-GST bills stay off the GST-oriented GL posting and customer GST notifications.
         if invoice.is_non_gst:
             return

@@ -27,10 +27,17 @@ def format_inr(val):
         return f"₹{val}"
 
 
-def send_purchase_order_email(order, recipient_email=None, request_user=None):
+def send_purchase_order_email(
+    order,
+    recipient_email=None,
+    request_user=None,
+    *,
+    custom_subject: str | None = None,
+    custom_body: str | None = None,
+):
     """
     Sends a branded Purchase Order HTML email to the vendor/supplier.
-    Returns a dict with success boolean, recipient, and message.
+    When order.order_mode == 'RFQ', sends a clean no-price item & quantity requirement list.
     """
     email = recipient_email or getattr(order.supplier, "email", None)
     if not email:
@@ -41,36 +48,82 @@ def send_purchase_order_email(order, recipient_email=None, request_user=None):
             "message": f"Supplier '{getattr(order.supplier, 'name', 'Unknown')}' has no email address configured.",
         }
 
+    is_rfq = getattr(order, "order_mode", "Priced") == "RFQ"
     company_name = getattr(settings, "COMPANY_NAME", "Zamirzac Solutions")
     from_email = getattr(settings, "DEFAULT_FROM_EMAIL", "no-reply@zamirzac.com")
-    subject = f"Purchase Order {order.code} from {company_name}"
+    default_subj = (
+        f"Material Order List / RFQ {order.code} from {company_name}"
+        if is_rfq
+        else f"Purchase Order {order.code} from {company_name}"
+    )
+    subject = (custom_subject or "").strip() or default_subj
 
-    # Build line items table HTML
     lines_html = ""
     lines_text = ""
-    for idx, line in enumerate(order.lines.all(), 1):
+    for idx, line in enumerate(order.lines.select_related("item__uom").all(), 1):
         item_title = getattr(line.item, "name", getattr(line, "notes", None) or f"Item #{idx}")
+        uom_code = getattr(getattr(line.item, "uom", None), "code", "") or "Nos"
         qty = line.quantity
-        rate = format_inr(line.unit_price)
-        total = format_inr(getattr(line, "line_total", 0))
-        lines_html += f"""
-        <tr style="border-bottom: 1px solid #e2e8f0;">
-            <td style="padding: 10px 8px; font-size: 13px; color: #1e293b;">{idx}</td>
-            <td style="padding: 10px 8px; font-size: 13px; color: #1e293b;">
-                <strong>{item_title}</strong>
-                {f'<div style="font-size: 11px; color: #64748b;">{line.notes}</div>' if getattr(line, "notes", None) else ''}
-            </td>
-            <td style="padding: 10px 8px; font-size: 13px; color: #1e293b; text-align: right;">{qty}</td>
-            <td style="padding: 10px 8px; font-size: 13px; color: #1e293b; text-align: right;">{rate}</td>
-            <td style="padding: 10px 8px; font-size: 13px; color: #1e293b; text-align: right;">{line.tax_rate}%</td>
-            <td style="padding: 10px 8px; font-size: 13px; color: #1e293b; text-align: right; font-weight: 600;">{total}</td>
-        </tr>
-        """
-        lines_text += f"{idx}. {item_title} | Qty: {qty} | Rate: {rate} | GST: {line.tax_rate}% | Total: {total}\n"
+        if is_rfq:
+            lines_html += f"""
+            <tr style="border-bottom: 1px solid #e2e8f0;">
+                <td style="padding: 10px 8px; font-size: 13px; color: #1e293b;">{idx}</td>
+                <td style="padding: 10px 8px; font-size: 13px; color: #1e293b;">
+                    <strong>{item_title}</strong>
+                    {f'<div style="font-size: 11px; color: #64748b;">{line.notes}</div>' if getattr(line, "notes", None) else ''}
+                </td>
+                <td style="padding: 10px 8px; font-size: 13px; color: #1e293b; text-align: right;">{qty} {uom_code}</td>
+            </tr>
+            """
+            lines_text += f"{idx}. {item_title} — Qty: {qty} {uom_code}\n"
+        else:
+            rate = format_inr(line.unit_price)
+            total = format_inr(getattr(line, "line_total", 0))
+            lines_html += f"""
+            <tr style="border-bottom: 1px solid #e2e8f0;">
+                <td style="padding: 10px 8px; font-size: 13px; color: #1e293b;">{idx}</td>
+                <td style="padding: 10px 8px; font-size: 13px; color: #1e293b;">
+                    <strong>{item_title}</strong>
+                    {f'<div style="font-size: 11px; color: #64748b;">{line.notes}</div>' if getattr(line, "notes", None) else ''}
+                </td>
+                <td style="padding: 10px 8px; font-size: 13px; color: #1e293b; text-align: right;">{qty} {uom_code}</td>
+                <td style="padding: 10px 8px; font-size: 13px; color: #1e293b; text-align: right;">{rate}</td>
+                <td style="padding: 10px 8px; font-size: 13px; color: #1e293b; text-align: right;">{line.tax_rate}%</td>
+                <td style="padding: 10px 8px; font-size: 13px; color: #1e293b; text-align: right; font-weight: 600;">{total}</td>
+            </tr>
+            """
+            lines_text += f"{idx}. {item_title} | Qty: {qty} {uom_code} | Rate: {rate} | GST: {line.tax_rate}% | Total: {total}\n"
 
-    # Branch destination info
     branch_name = getattr(order.branch, "name", "Main Warehouse")
     expected_date = str(order.expected_delivery_date or "As agreed")
+    table_headers = (
+        '<th style="width: 30px;">#</th><th>Item Description</th><th class="right">Qty Required</th>'
+        if is_rfq
+        else '<th style="width: 30px;">#</th><th>Item Description</th><th class="right">Qty</th><th class="right">Rate</th><th class="right">GST</th><th class="right">Total</th>'
+    )
+    totals_block = (
+        ""
+        if is_rfq
+        else f"""
+                <div class="totals">
+                    <div class="totals-row">
+                        <div class="totals-label">Taxable Amount:</div>
+                        <div class="totals-val">{format_inr(order.taxable_amount)}</div>
+                    </div>
+                    {f'<div class="totals-row"><div class="totals-label">CGST:</div><div class="totals-val">{format_inr(order.cgst_amount)}</div></div>' if order.cgst_amount else ''}
+                    {f'<div class="totals-row"><div class="totals-label">SGST:</div><div class="totals-val">{format_inr(order.sgst_amount)}</div></div>' if order.sgst_amount else ''}
+                    {f'<div class="totals-row"><div class="totals-label">IGST:</div><div class="totals-val">{format_inr(order.igst_amount)}</div></div>' if order.igst_amount else ''}
+                    <div class="totals-row grand-total">
+                        <div class="totals-label">Total Order Value:</div>
+                        <div class="totals-val">{format_inr(order.total_amount)}</div>
+                    </div>
+                </div>"""
+    )
+    intro_html = (
+        f'<div style="margin-bottom: 14px; font-size: 13px; color: #1e293b; white-space: pre-line;">{custom_body}</div>'
+        if (custom_body or "").strip()
+        else ""
+    )
 
     html_content = f"""
     <!DOCTYPE html>
@@ -102,9 +155,10 @@ def send_purchase_order_email(order, recipient_email=None, request_user=None):
         <div class="container">
             <div class="header">
                 <h1>{company_name}</h1>
-                <p>Purchase Order · {order.code}</p>
+                <p>{'Purchase Requirement List / Order' if is_rfq else 'Purchase Order'} · {order.code}</p>
             </div>
             <div class="content">
+                {intro_html}
                 <div class="meta-grid">
                     <div class="meta-col">
                         <strong>Vendor:</strong><br>
@@ -114,7 +168,7 @@ def send_purchase_order_email(order, recipient_email=None, request_user=None):
                         {f'Email: {order.supplier.email}<br>' if getattr(order.supplier, 'email', None) else ''}
                     </div>
                     <div class="meta-col" style="text-align: right;">
-                        <strong>PO Number:</strong> {order.code}<br>
+                        <strong>Order Ref:</strong> {order.code}<br>
                         <strong>Order Date:</strong> {order.order_date}<br>
                         <strong>Expected Delivery:</strong> {expected_date}<br>
                         <strong>Delivery Branch:</strong> {branch_name}<br>
@@ -124,47 +178,29 @@ def send_purchase_order_email(order, recipient_email=None, request_user=None):
 
                 <table class="table">
                     <thead>
-                        <tr>
-                            <th style="width: 30px;">#</th>
-                            <th>Item Description</th>
-                            <th class="right">Qty</th>
-                            <th class="right">Rate</th>
-                            <th class="right">GST</th>
-                            <th class="right">Total</th>
-                        </tr>
+                        <tr>{table_headers}</tr>
                     </thead>
                     <tbody>
                         {lines_html}
                     </tbody>
                 </table>
 
-                <div class="totals">
-                    <div class="totals-row">
-                        <div class="totals-label">Taxable Amount:</div>
-                        <div class="totals-val">{format_inr(order.taxable_amount)}</div>
-                    </div>
-                    {f'<div class="totals-row"><div class="totals-label">CGST:</div><div class="totals-val">{format_inr(order.cgst_amount)}</div></div>' if order.cgst_amount else ''}
-                    {f'<div class="totals-row"><div class="totals-label">SGST:</div><div class="totals-val">{format_inr(order.sgst_amount)}</div></div>' if order.sgst_amount else ''}
-                    {f'<div class="totals-row"><div class="totals-label">IGST:</div><div class="totals-val">{format_inr(order.igst_amount)}</div></div>' if order.igst_amount else ''}
-                    <div class="totals-row grand-total">
-                        <div class="totals-label">Total Order Value:</div>
-                        <div class="totals-val">{format_inr(order.total_amount)}</div>
-                    </div>
-                </div>
+                {totals_block}
 
                 {f'<div style="margin-top: 20px; padding: 12px; background: #f1f5f9; border-radius: 6px; font-size: 12px; color: #334155;"><strong>Delivery / Special Notes:</strong><br>{order.notes}</div>' if order.notes else ''}
             </div>
             <div class="footer">
-                Please acknowledge receipt of this purchase order and confirm expected dispatch date.<br>
-                This is an official computer-generated procurement order issued by {company_name}.
+                Please confirm stock availability, pricing & expected dispatch schedule.<br>
+                This is an official computer-generated order issued by {company_name}.
             </div>
         </div>
     </body>
     </html>
     """
 
-    plain_content = f"""
-PURCHASE ORDER: {order.code}
+    plain_content = (custom_body or "").strip() or (
+        f"""
+{'ORDER REQUIREMENT LIST' if is_rfq else 'PURCHASE ORDER'}: {order.code}
 From: {company_name}
 To: {order.supplier.name}
 
@@ -172,16 +208,14 @@ Order Date: {order.order_date}
 Expected Delivery: {expected_date}
 Delivery Branch: {branch_name}
 
-LINE ITEMS:
+ITEMS NEEDED:
 {lines_text}
-Taxable Amount: {format_inr(order.taxable_amount)}
-Tax Amount: {format_inr(order.tax_amount)}
-Total Order Value: {format_inr(order.total_amount)}
-
+{'' if is_rfq else f'Total Order Value: {format_inr(order.total_amount)}'}
 Notes: {order.notes or 'None'}
 
-Please acknowledge receipt of this purchase order.
-    """.strip()
+Please confirm availability & dispatch timeline.
+        """.strip()
+    )
 
     # Configure recipient list: add configured TEST_EMAIL_RECIPIENT only in explicit development
     recipients = [email]

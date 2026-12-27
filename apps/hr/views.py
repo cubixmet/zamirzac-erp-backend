@@ -258,8 +258,8 @@ def _sync_draft_slip_additions(employee: Employee, ref_date: dt.date) -> None:
     ).aggregate(total=Sum("allowance"))["total"] or Decimal("0.00")
 
     total_reimb = ExpenseClaim.objects.filter(
-        Q(employee=employee, status="Approved", payroll_run__isnull=True, expense_date__lte=month_end)
-        | Q(employee=employee, payroll_run=slip.payroll_run, status__in=["Approved", "Paid"])
+        Q(employee=employee, status="Approved", settlement_mode="Salary Payroll", payroll_run__isnull=True, expense_date__lte=month_end)
+        | Q(employee=employee, payroll_run=slip.payroll_run, status__in=["Approved", "Paid"], settlement_mode="Salary Payroll")
     ).aggregate(total=Sum("amount"))["total"] or Decimal("0.00")
 
     slip.ta = total_ta
@@ -526,7 +526,16 @@ class EmployeeViewSet(TabularExportMixin, HRModelViewSet):
         hra = _parse_non_neg("hra", employee.hra)
         conveyance = _parse_non_neg("conveyance", employee.conveyance)
         special = _parse_non_neg("special_allowance", employee.special_allowance)
-        if payload.get("auto_split") and payload.get("gross_salary") is not None:
+        if payload.get("ctc_auto_split") and payload.get("gross_salary") is not None:
+            from apps.hr.serializers import compute_ctc_salary_split
+
+            target_gross = _parse_non_neg("gross_salary", employee.gross_salary)
+            split = compute_ctc_salary_split(target_gross, role_allowance=role_alw)
+            basic = split["basic_salary"]
+            hra = split["hra"]
+            conveyance = split["conveyance"]
+            special = split["special_allowance"]
+        elif payload.get("auto_split") and payload.get("gross_salary") is not None:
             target_gross = _parse_non_neg("gross_salary", employee.gross_salary)
             other = hra + conveyance + special
             base_pool = max(Decimal("0.00"), target_gross - other)
@@ -1426,6 +1435,7 @@ class PayrollRunViewSet(HRModelViewSet):
                         ExpenseClaim.objects.filter(
                             employee_id__in=emp_ids,
                             status="Approved",
+                            settlement_mode="Salary Payroll",
                             payroll_run__isnull=True,
                             expense_date__lte=month_end,
                         ).update(status="Paid", payroll_run=instance)
@@ -1502,8 +1512,8 @@ class PayrollRunViewSet(HRModelViewSet):
                 row["employee_id"]: float(row["total"] or 0)
                 for row in (
                     ExpenseClaim.objects.filter(
-                        Q(status="Approved", payroll_run__isnull=True, expense_date__lte=month_end)
-                        | Q(payroll_run=payroll_run, status__in=["Approved", "Paid"])
+                        Q(status="Approved", settlement_mode="Salary Payroll", payroll_run__isnull=True, expense_date__lte=month_end)
+                        | Q(payroll_run=payroll_run, status__in=["Approved", "Paid"], settlement_mode="Salary Payroll")
                     )
                     .values("employee_id")
                     .annotate(total=Sum("amount"))
@@ -1774,18 +1784,27 @@ class PayrollSlipViewSet(TabularExportMixin, HRModelViewSet):
             desig = emp.designation.title if emp.designation else ""
             if dept or desig:
                 party_lines.append(" · ".join(p for p in [dept, desig] if p))
+        gross_val = Decimal(str(s.gross or 0))
+        def _pct_lbl(name: str, amt) -> str:
+            if gross_val <= Decimal("0") or not amt:
+                return name
+            pct = (Decimal(str(amt)) * Decimal("100")) / gross_val
+            return f"{name} ({pct:.0f}%)"
+
+        pf_label = "Provident Fund (PF - Exempt)" if (emp and emp.pf_applicable is False) else "Provident Fund (PF 12%)"
+        esi_label = "ESI (Exempt)" if (emp and emp.esi_applicable is False) else "ESI (0.75%)"
         earnings_deductions = [
-            ["Basic Salary", fmt_inr_pdf(s.basic), "Provident Fund (PF)", fmt_inr_pdf(s.pf)],
+            [_pct_lbl("Basic Salary", s.basic), fmt_inr_pdf(s.basic), pf_label, fmt_inr_pdf(s.pf)],
             [
                 f"Role Allowance ({emp.designation.title})" if (emp and emp.designation) else "Role Allowance",
                 fmt_inr_pdf(s.role_allowance),
-                "ESI",
+                esi_label,
                 fmt_inr_pdf(s.esi),
             ],
-            ["House Rent Allowance (HRA)", fmt_inr_pdf(s.hra), "Professional Tax (PT)", fmt_inr_pdf(s.pt)],
-            ["Conveyance", fmt_inr_pdf(s.conveyance), "Income Tax (TDS)", fmt_inr_pdf(s.tds)],
+            [_pct_lbl("House Rent Allowance (HRA)", s.hra), fmt_inr_pdf(s.hra), "Professional Tax (PT)", fmt_inr_pdf(s.pt)],
+            [_pct_lbl("Conveyance", s.conveyance), fmt_inr_pdf(s.conveyance), "Income Tax (TDS)", fmt_inr_pdf(s.tds)],
             [
-                "Special Allowance",
+                _pct_lbl("Special Allowance", s.special),
                 fmt_inr_pdf(s.special),
                 f"Late Penalty ({s.late_minutes} min)" if s.late_minutes else "Late Penalty",
                 fmt_inr_pdf(s.late_deduction),
@@ -1793,7 +1812,15 @@ class PayrollSlipViewSet(TabularExportMixin, HRModelViewSet):
             ["Overtime & Travel Allowance", fmt_inr_pdf((s.overtime or 0) + (s.ta or 0)), "Salary Advance", fmt_inr_pdf(s.advance)],
         ]
         if s.reimbursement:
-            earnings_deductions.append(["Expense Reimbursements (Bills)", fmt_inr_pdf(s.reimbursement), "-", "-"])
+            reimb_qs = ExpenseClaim.objects.filter(
+                employee=emp,
+                settlement_mode="Salary Payroll",
+            ).filter(
+                Q(payroll_run=s.payroll_run, status="Paid") | Q(status="Approved", payroll_run__isnull=True)
+            )
+            claim_codes = ", ".join(c.code for c in reimb_qs[:6])
+            reimb_label = f"Expense Reimbursements ({claim_codes})" if claim_codes else "Expense Reimbursements (Bills)"
+            earnings_deductions.append([reimb_label, fmt_inr_pdf(s.reimbursement), "-", "-"])
         if s.adjust:
             earnings_deductions.append(["Adjustments", fmt_inr_pdf(s.adjust), "-", "-"])
         return build_document_pdf_response(
@@ -2029,12 +2056,14 @@ class ExpenseClaimViewSet(TabularExportMixin, HRModelViewSet):
     action_permissions_map = {
         "approve": "Approve",
         "reject": "Approve",
+        "issue_voucher": "Approve",
         "pay_now": "Approve",
+        "voucher_pdf": "View",
     }
 
     def get_permissions(self):
-        # Approval, rejection & direct GL payout strictly require Approve permission on Accounting/Payroll/Employees.
-        if getattr(self, "action", None) in ("approve", "reject", "pay_now"):
+        # Approval, rejection, voucher issue & direct GL payout strictly require Approve permission on Accounting/Payroll/Employees.
+        if getattr(self, "action", None) in ("approve", "reject", "issue_voucher", "pay_now"):
             self.erp_modules = ["Accounting", "Payroll", "Employees"]
         else:
             self.erp_modules = ["Attendance", "Employees", "Payroll", "Accounting"]
@@ -2163,10 +2192,52 @@ class ExpenseClaimViewSet(TabularExportMixin, HRModelViewSet):
         with transaction.atomic():
             instance = ExpenseClaim.objects.select_for_update(of=("self",)).select_related("employee").get(pk=instance.pk)
             instance.status = "Approved"
+            instance.settlement_mode = "Salary Payroll"
             instance.approved_by = getattr(request.user, "name", "") or getattr(request.user, "email", "") or str(request.user)
             instance.approved_at = timezone.now()
             instance.rejection_reason = ""
-            instance.save(update_fields=["status", "approved_by", "approved_at", "rejection_reason", "updated_at"])
+            instance.save(update_fields=["status", "settlement_mode", "approved_by", "approved_at", "rejection_reason", "updated_at"])
+            _sync_draft_slip_additions(instance.employee, instance.expense_date)
+
+        return Response(self.get_serializer(instance).data, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=["post"], url_path="issue-voucher")
+    def issue_voucher(self, request, pk=None):
+        """Approve claim for direct Cash/Bank voucher payout outside monthly payroll."""
+        from apps.finance.models import FinanceSequence
+
+        instance = self.get_object()
+        if _is_same_employee(request.user, instance.employee):
+            return Response(
+                {"detail": "Self-approval is prohibited. Another manager must issue a payment voucher."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        if instance.status == "Paid" or instance.payroll_run_id is not None:
+            return Response(
+                {"detail": "This expense claim is already settled."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        with transaction.atomic():
+            instance = ExpenseClaim.objects.select_for_update().select_related("employee").get(pk=instance.pk)
+            if not instance.voucher_code:
+                instance.voucher_code = FinanceSequence.next_code("VCH")
+            instance.status = "Voucher Issued"
+            instance.settlement_mode = "Instant Voucher"
+            instance.approved_by = getattr(request.user, "name", "") or getattr(request.user, "email", "") or str(request.user)
+            instance.approved_at = timezone.now()
+            instance.rejection_reason = ""
+            instance.save(
+                update_fields=[
+                    "status",
+                    "settlement_mode",
+                    "voucher_code",
+                    "approved_by",
+                    "approved_at",
+                    "rejection_reason",
+                    "updated_at",
+                ]
+            )
             _sync_draft_slip_additions(instance.employee, instance.expense_date)
 
         return Response(self.get_serializer(instance).data, status=status.HTTP_200_OK)
@@ -2200,8 +2271,8 @@ class ExpenseClaimViewSet(TabularExportMixin, HRModelViewSet):
 
     @action(detail=True, methods=["post"], url_path="pay-now")
     def pay_now(self, request, pk=None):
-        """Immediately pay out an Approved ExpenseClaim from Cash/Bank and post a balanced GL payment voucher."""
-        from apps.finance.models import Account
+        """Immediately pay out an ExpenseClaim from Cash/Bank and post a balanced GL payment voucher."""
+        from apps.finance.models import Account, FinanceSequence
         from apps.finance.services import post_expense_claim_to_gl
 
         instance = self.get_object()
@@ -2215,9 +2286,9 @@ class ExpenseClaimViewSet(TabularExportMixin, HRModelViewSet):
                 {"detail": "This expense claim is already marked Paid."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
-        if instance.status != "Approved":
+        if instance.status not in ("Submitted", "Approved", "Voucher Issued"):
             return Response(
-                {"detail": "Only Approved expense claims can be paid out."},
+                {"detail": f"Cannot pay claim in '{instance.status}' status."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
         if instance.payroll_run_id is not None:
@@ -2246,11 +2317,17 @@ class ExpenseClaimViewSet(TabularExportMixin, HRModelViewSet):
 
         with transaction.atomic():
             instance = ExpenseClaim.objects.select_for_update(of=("self",)).select_related("employee").get(pk=instance.pk)
-            if instance.status != "Approved" or instance.payroll_run_id is not None:
+            if instance.status not in ("Submitted", "Approved", "Voucher Issued") or instance.payroll_run_id is not None:
                 return Response(
                     {"detail": "Claim status changed before payment completed."},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
+            if not instance.voucher_code:
+                instance.voucher_code = FinanceSequence.next_code("VCH")
+            instance.settlement_mode = "Instant Voucher"
+            if not instance.approved_by:
+                instance.approved_by = getattr(request.user, "name", "") or getattr(request.user, "email", "") or str(request.user)
+                instance.approved_at = timezone.now()
             jv = post_expense_claim_to_gl(
                 instance,
                 payment_account=selected_account,
@@ -2266,10 +2343,55 @@ class ExpenseClaimViewSet(TabularExportMixin, HRModelViewSet):
                     instance.payment_account = cr.account
             if jv is not None:
                 instance.journal_entry = jv
-            instance.save(update_fields=["status", "paid_at", "payment_account", "journal_entry", "updated_at"])
+            instance.save(
+                update_fields=[
+                    "status",
+                    "settlement_mode",
+                    "voucher_code",
+                    "approved_by",
+                    "approved_at",
+                    "paid_at",
+                    "payment_account",
+                    "journal_entry",
+                    "updated_at",
+                ]
+            )
             _sync_draft_slip_additions(instance.employee, instance.expense_date)
 
         return Response(self.get_serializer(instance).data, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=["get"], url_path="voucher-pdf")
+    def voucher_pdf(self, request, pk=None):
+        """Render printable Petty Cash / Expense Claim Voucher PDF (A4/A5)."""
+        c = self.get_object()
+        paper = (request.query_params.get("paper") or "A4").upper()
+        emp = c.employee
+        party_lines = [emp.name] if emp else ["-"]
+        if emp:
+            party_lines.append(f"Employee ID: {emp.code}")
+            if emp.department:
+                party_lines.append(f"Department: {emp.department.name}")
+        return build_document_pdf_response(
+            doc_title="Expense Claim Voucher",
+            doc_number=c.voucher_code or c.code,
+            doc_date=str(c.expense_date),
+            status_label=f"{c.status} ({c.settlement_mode})",
+            party_heading="Claimant Employee",
+            party_lines=party_lines,
+            meta_pairs=[
+                ("Claim Code", c.code),
+                ("Voucher No.", c.voucher_code or "-"),
+                ("Settlement Mode", c.settlement_mode),
+                ("GL Entry", c.journal_entry.entry_number if c.journal_entry else (c.payroll_run.code if c.payroll_run else "Pending")),
+                ("Approved By", c.approved_by or "-"),
+            ],
+            columns=[("#", 0.5, "right"), ("Category", 2.0, "left"), ("Item / Purpose", 4.5, "left"), ("Amount", 1.7, "right")],
+            line_rows=[["1", c.category, c.title + (f" — {c.notes}" if c.notes else ""), fmt_inr_pdf(c.amount)]],
+            totals_rows=[("Total Claim Amount", fmt_inr_pdf(c.amount), True)],
+            filename=f"{c.voucher_code or c.code}_voucher.pdf",
+            notes=c.notes or "Authorized petty cash / company expense reimbursement voucher.",
+            paper_size=paper,
+        )
 
 
 class HolidayViewSet(viewsets.ModelViewSet):

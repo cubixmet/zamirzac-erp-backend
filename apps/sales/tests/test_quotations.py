@@ -263,14 +263,15 @@ class TestQuotations:
         inv_data = convert_res.json()
 
         # Check created invoice
-        assert inv_data["code"] == "INV-0001"
+        inv_code = inv_data["code"]
+        assert inv_code.startswith("INV-") and inv_code.endswith("-0001")
         assert Decimal(inv_data["total_amount"]) == Decimal("2360.00")
-        assert SalesInvoice.objects.filter(code="INV-0001").exists()
+        assert SalesInvoice.objects.filter(code=inv_code).exists()
 
         # Check quotation state
         quote = Quotation.objects.get(id=quote_id)
         assert quote.status == "Converted"
-        assert quote.converted_to == "INV-0001"
+        assert quote.converted_to == inv_code
 
     def test_double_conversion_rejected(self):
         """Attempting to convert an already converted quotation is rejected."""

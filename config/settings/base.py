@@ -606,6 +606,10 @@ GST_REGISTERED = env_bool("GST_REGISTERED", default=True)
 GST_LOOKUP_API_URL = os.getenv("GST_LOOKUP_API_URL", "").strip()
 GST_LOOKUP_API_KEY = os.getenv("GST_LOOKUP_API_KEY", "").strip()
 
+# Dynamic Company Branding Overrides from .env (supports URL or relative path for logo)
+COMPANY_NAME = env_str("COMPANY_NAME", default="")
+COMPANY_LOGO_URL = env_str("COMPANY_LOGO_URL", default="")
+
 
 
 
