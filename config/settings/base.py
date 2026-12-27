@@ -116,6 +116,13 @@ def build_postgres_options(extra_options: dict | None = None) -> dict:
     return options
 
 
+def _path_is_absolute(raw: str, path: Path) -> bool:
+    """True for POSIX absolutes and Windows drive paths (D:/...) on any OS."""
+    if path.is_absolute():
+        return True
+    return len(raw) >= 3 and raw[1] == ":" and raw[0].isalpha()
+
+
 def resolve_sqlite_name(default_name: Path | str | None = None) -> Path | str:
     """Resolve the SQLite database file path or ':memory:' target."""
     sqlite_path = os.getenv("SQLITE_DATABASE_PATH", "").strip()
@@ -123,7 +130,7 @@ def resolve_sqlite_name(default_name: Path | str | None = None) -> Path | str:
         if sqlite_path == ":memory:":
             return sqlite_path
         path = Path(sqlite_path)
-        return path if path.is_absolute() else BASE_DIR / path
+        return path if _path_is_absolute(sqlite_path, path) else BASE_DIR / path
 
     db_name = os.getenv("DB_NAME", "").strip()
     if db_name == ":memory:":
@@ -167,24 +174,11 @@ def build_database_config(
             "ATOMIC_REQUESTS": False,
         }
 
-    # Reject explicit SQLite configuration when PostgreSQL is mandatory.
-    if require_postgres and (use_sqlite or db_engine in sqlite_engines):
-        raise ImproperlyConfigured(
-            "SQLite is forbidden when PostgreSQL is required (ENVIRONMENT != 'development')."
-        )
-
-    # Explicit SQLite in local development.
-    if not require_postgres and (use_sqlite or db_engine in sqlite_engines):
-        return {
-            "ENGINE": "django.db.backends.sqlite3",
-            "NAME": resolve_sqlite_name(),
-            "ATOMIC_REQUESTS": False,
-            "CONN_MAX_AGE": int(os.getenv("DB_CONN_MAX_AGE", "0")),
-        }
-
     # Primary: build PostgreSQL configuration from DB_* env vars.
+    # A leftover local USE_SQLITE / sqlite DB_ENGINE must not override a complete Postgres config.
     has_pg_vars = bool(db_name and db_user and db_password and db_host)
-    if has_pg_vars and (not db_engine or db_engine in pg_engines):
+    sqlite_requested = use_sqlite or db_engine in sqlite_engines
+    if has_pg_vars and (require_postgres or not db_engine or db_engine in pg_engines):
         return {
             "ENGINE": "django.db.backends.postgresql",
             "NAME": db_name,
@@ -196,6 +190,22 @@ def build_database_config(
             "CONN_MAX_AGE": conn_max_age,
             "CONN_HEALTH_CHECKS": conn_health_checks,
             "OPTIONS": build_postgres_options(),
+        }
+
+    # Reject explicit SQLite when PostgreSQL is mandatory and neither DB_* nor a Postgres URL is set.
+    pg_url = database_url.startswith("postgres://") or database_url.startswith("postgresql://")
+    if require_postgres and sqlite_requested and not pg_url:
+        raise ImproperlyConfigured(
+            "SQLite is forbidden when PostgreSQL is required (ENVIRONMENT != 'development')."
+        )
+
+    # Explicit SQLite in local development.
+    if not require_postgres and sqlite_requested:
+        return {
+            "ENGINE": "django.db.backends.sqlite3",
+            "NAME": resolve_sqlite_name(),
+            "ATOMIC_REQUESTS": False,
+            "CONN_MAX_AGE": int(os.getenv("DB_CONN_MAX_AGE", "0")),
         }
 
     # Fallback: parse DATABASE_URL.
@@ -437,6 +447,9 @@ REST_FRAMEWORK = {
     "DEFAULT_PAGINATION_CLASS": "apps.common.pagination.StandardResultsSetPagination",
     "PAGE_SIZE": 25,
     "EXCEPTION_HANDLER": "apps.common.exceptions.custom_exception_handler",
+    "DEFAULT_THROTTLE_RATES": {
+        "auth": "10/min",
+    },
 }
 
 # SimpleJWT Configuration

@@ -4,7 +4,9 @@ Matches frontend DataTable and form field contracts.
 """
 
 import re
+import time
 
+from django.db import OperationalError
 from rest_framework import serializers
 from apps.parties.models import (
     Customer,
@@ -13,6 +15,18 @@ from apps.parties.models import (
     SupplierBankAccount,
     Transporter,
 )
+
+
+def _create_with_sqlite_retry(create, validated_data):
+    """Retry the INSERT when SQLite reports a transient write lock."""
+    for attempt in range(8):
+        try:
+            return create(validated_data)
+        except OperationalError as exc:
+            if "locked" not in str(exc).lower() or attempt == 7:
+                raise
+            time.sleep(0.05 * (attempt + 1))
+    return create(validated_data)
 
 
 class CustomerSerializer(serializers.ModelSerializer):
@@ -63,7 +77,7 @@ class CustomerSerializer(serializers.ModelSerializer):
             from apps.parties.models import Customer, PartySequence
 
             validated_data["code"] = PartySequence.next_code("CUST", Customer, digits=4)
-        return super().create(validated_data)
+        return _create_with_sqlite_retry(super().create, validated_data)
 
     def validate_gstin(self, value):
         if value:
@@ -244,7 +258,7 @@ class SupplierSerializer(serializers.ModelSerializer):
             from apps.parties.models import PartySequence, Supplier
 
             validated_data["code"] = PartySequence.next_code("SUP", Supplier, digits=3)
-        return super().create(validated_data)
+        return _create_with_sqlite_retry(super().create, validated_data)
 
     def validate_gstin(self, value):
         if value:

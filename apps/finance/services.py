@@ -852,7 +852,7 @@ def get_or_create_financial_period(t_date, branch=None):
     ).first()
     if not fy:
         start_year = t_date.year if t_date.month >= 4 else t_date.year - 1
-        fy, _ = FiscalYear.objects.get_or_create(
+        fy, fy_created = FiscalYear.objects.get_or_create(
             code=f"FY{start_year}-{str(start_year + 1)[-2:]}",
             defaults={
                 "name": f"Financial Year {start_year}-{start_year + 1}",
@@ -861,6 +861,8 @@ def get_or_create_financial_period(t_date, branch=None):
                 "is_closed": False,
             },
         )
+        if fy_created:
+            fy.refresh_from_db()  # defaults were strings; callers compare these as dates
     period = AccountingPeriod.objects.filter(
         fiscal_year=fy, start_date__lte=t_date, end_date__gte=t_date, is_locked=False
     ).first()
@@ -1148,7 +1150,7 @@ def post_purchase_bill_to_gl(bill, user=None) -> JournalEntry | None:
         # Retrieve or create leaf Chart of Accounts
         creditors_acct = get_or_create_gl_account("2110", "Sundry Creditors", "Liabilities")
         is_interstate = (bill.igst_amount or Decimal("0.00")) > Decimal("0.00")
-        purchase_acct = get_or_create_gl_account("5100", "Purchases", "Expense")
+        purchase_acct = get_or_create_gl_account("5100", "Purchases", "Expenses")
 
         entry_number = FinanceSequence.next_code("PUR")
         entry = JournalEntry.objects.create(

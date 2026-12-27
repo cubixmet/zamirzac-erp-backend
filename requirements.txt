@@ -18,6 +18,8 @@ ruff>=0.6,<0.7
 
 # Asynchronous Task Queue & Scheduling
 celery>=5.4,<5.5
+# kombu 5.6+ needs redis-py 6.1+; without this pin the Celery worker crashes on startup
+kombu>=5.5,<5.6
 redis>=5.0,<5.3
 
 # Static Files & Production WSGI Server

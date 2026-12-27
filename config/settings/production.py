@@ -31,6 +31,9 @@ DATABASES = {
     )
 }
 
+# Local .env often disables health checks for SQLite. Production Postgres always checks.
+DATABASES["default"]["CONN_HEALTH_CHECKS"] = True
+
 validate_production_guardrails("production", SECRET_KEY, DEBUG, DATABASES["default"])
 
 # 5. HTTPS, Cookies & Security Headers
