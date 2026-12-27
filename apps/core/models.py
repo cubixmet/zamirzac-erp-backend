@@ -280,7 +280,7 @@ class AuditLog(models.Model):
     user_name = models.CharField(max_length=150, blank=True)
     action = models.CharField(max_length=100, db_index=True)
     module = models.CharField(max_length=100, db_index=True)
-    record = models.CharField(max_length=100, blank=True)
+    record = models.CharField(max_length=100, blank=True, db_index=True)
     timestamp = models.DateTimeField(auto_now_add=True, db_index=True)
     ip_address = models.GenericIPAddressField(null=True, blank=True)
     device = models.CharField(max_length=255, blank=True)
@@ -339,6 +339,9 @@ class Notification(models.Model):
         ordering = ["-created_at"]
         verbose_name = "Notification"
         verbose_name_plural = "Notifications"
+        indexes = [
+            models.Index(fields=["user", "is_read", "-created_at"], name="idx_notif_user_read_time"),
+        ]
 
     def __str__(self):
         return f"[{self.category}] {self.title}"
@@ -380,7 +383,7 @@ class CompanyDocument(BaseERPModel):
     file = models.FileField(upload_to="documents/%Y/%m/", blank=True, null=True)
     file_type = models.CharField(max_length=20, choices=DOC_TYPES, default="PDF")
     category = models.CharField(max_length=50, choices=CATEGORY_CHOICES, default="Other", db_index=True)
-    related_record = models.CharField(max_length=100, blank=True, default="—")
+    related_record = models.CharField(max_length=100, blank=True, default="—", db_index=True)
     related_description = models.CharField(max_length=255, blank=True, default="")
     size_bytes = models.PositiveBigIntegerField(default=0)
     status = models.CharField(max_length=30, choices=STATUS_CHOICES, default="Pending review", db_index=True)
@@ -399,4 +402,55 @@ class CompanyDocument(BaseERPModel):
 
     def __str__(self):
         return f"{self.code} - {self.name} ({self.category})"
+
+
+class OrderHandoverNote(TimeStampedModel):
+    """
+    Append-only shift/designer handover documentation attached to a Sales Order
+    or Production Order so work-in-progress context is preserved across staff changes.
+    """
+
+    STAGE_CHOICES = [
+        ("Design", "Design"),
+        ("Proof Approval", "Proof Approval"),
+        ("Pre-Press", "Pre-Press"),
+        ("Production", "Production"),
+        ("QC", "QC"),
+        ("Packing", "Packing"),
+        ("Handover", "Handover"),
+    ]
+
+    sales_order = models.ForeignKey(
+        "sales.SalesOrder",
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name="handover_entries",
+    )
+    production_order = models.ForeignKey(
+        "manufacturing.ProductionOrder",
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name="handover_entries",
+    )
+    stage = models.CharField(max_length=30, choices=STAGE_CHOICES, default="Design", db_index=True)
+    note_html = models.TextField(help_text="Sanitized rich-text handover note")
+    author = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="order_handover_notes",
+    )
+    author_name = models.CharField(max_length=150, blank=True)
+
+    class Meta:
+        ordering = ["-created_at", "-id"]
+        verbose_name = "Order Handover Note"
+        verbose_name_plural = "Order Handover Notes"
+
+    def __str__(self):
+        ref = self.sales_order.code if self.sales_order else (self.production_order.code if self.production_order else "Order")
+        return f"[{self.stage}] {ref} by {self.author_name or 'Staff'}"
 

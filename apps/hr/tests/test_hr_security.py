@@ -143,6 +143,9 @@ class TestHRSecurityHardening(APITestCase):
     def test_punch_saves_valid_selfie_and_rejects_disguised_html_or_oversized(self):
         self.client.force_authenticate(user=self.user_a)
 
+        from apps.core.models import SystemSetting
+
+        SystemSetting.objects.update_or_create(section="hr", defaults={"data": {"auto_checkout_enabled": False}})  # keep the test independent of the time of day
         # 1. Valid PNG selfie is saved on check-in (regression fix for `if selfie_file and record.selfie`)
         res_ok = self.client.post(
             "/api/v1/hr/attendance/punch/",
@@ -162,7 +165,8 @@ class TestHRSecurityHardening(APITestCase):
         )
         assert res_out.status_code == status.HTTP_200_OK
         rec.refresh_from_db()
-        assert rec.selfie.name.endswith(".jpg")
+        assert rec.check_out_selfie.name.endswith(".jpg")
+        assert rec.selfie.name.endswith(".png")
 
         # 3. HTML payload disguised as image/jpeg data URI must return 400
         html_b64 = "data:image/jpeg;base64," + base64.b64encode(b"<html><script>alert(1)</script></html>").decode("ascii")

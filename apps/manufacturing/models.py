@@ -134,6 +134,14 @@ class ProductionOrder(BaseERPModel):
         related_name="production_orders",
         help_text="Target customer if made-to-order, or null for stock replenishment",
     )
+    sales_order = models.ForeignKey(
+        "sales.SalesOrder",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="production_orders",
+        help_text="Optional upstream Sales Order linked to this production run",
+    )
     purpose_notes = models.CharField(
         max_length=255,
         blank=True,
@@ -158,6 +166,11 @@ class ProductionOrder(BaseERPModel):
     notes = models.TextField(
         blank=True,
         help_text="Artwork instructions, machine specifications, or run notes",
+    )
+    handover_doc = models.TextField(
+        blank=True,
+        default="",
+        help_text="Rich-text design-to-production handover specification and instructions",
     )
 
     class Meta:

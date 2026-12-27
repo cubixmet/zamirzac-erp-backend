@@ -177,6 +177,12 @@ class Item(BaseERPModel):
         choices=TAX_SLABS,
         help_text="Default GST slab rate percentage",
     )
+    hsn_code = models.CharField(
+        max_length=16,
+        blank=True,
+        default="",
+        help_text="HSN code for goods (e.g. 3926) or SAC code for services (e.g. 9989)",
+    )
 
     min_stock_alert = models.DecimalField(
         max_digits=10,
@@ -200,6 +206,12 @@ class Item(BaseERPModel):
         blank=True,
         related_name="supplied_items",
         help_text="Preferred supplier for procurement",
+    )
+    image = models.ImageField(
+        upload_to="catalog/items/%Y/%m/",
+        null=True,
+        blank=True,
+        help_text="Optional product or raw material image",
     )
 
     status = models.CharField(
@@ -329,6 +341,9 @@ class StockMovement(TimeStampedModel):
         ("Stock Adjustment", "Stock Adjustment"),
         ("Transfer In", "Transfer In"),
         ("Transfer Out", "Transfer Out"),
+        ("Loan Out", "Loan Out"),
+        ("Loan In", "Loan In"),
+        ("Loan Return", "Loan Return"),
     ]
 
     DIRECTIONS = [
@@ -438,9 +453,16 @@ class WarehouseStock(TimeStampedModel):
 
 class StockTransfer(BaseERPModel):
     """
-    Inter-branch stock transfer document.
-    Executes an atomic transfer OUT of source branch and transfer IN to destination branch.
+    Inter-branch stock transfer and external company stock loan/returnable challan document.
+    Executes atomic stock movements with optional loan challan bill metadata.
     """
+
+    TRANSFER_TYPES = [
+        ("Internal", "Internal"),
+        ("Loan Out", "Loan Out"),
+        ("Loan In", "Loan In"),
+        ("Loan Return", "Loan Return"),
+    ]
 
     TRANSFER_STATUSES = [
         ("Draft", "Draft"),
@@ -455,6 +477,12 @@ class StockTransfer(BaseERPModel):
         db_index=True,
         help_text="Unique transfer reference, e.g. TRF-2026-0001",
     )
+    transfer_type = models.CharField(
+        max_length=20,
+        choices=TRANSFER_TYPES,
+        default="Internal",
+        db_index=True,
+    )
     item = models.ForeignKey(
         Item,
         on_delete=models.PROTECT,
@@ -464,14 +492,40 @@ class StockTransfer(BaseERPModel):
     from_branch = models.ForeignKey(
         "core.Branch",
         on_delete=models.PROTECT,
+        null=True,
+        blank=True,
         related_name="transfers_out",
         help_text="Source warehouse",
     )
     to_branch = models.ForeignKey(
         "core.Branch",
         on_delete=models.PROTECT,
+        null=True,
+        blank=True,
         related_name="transfers_in",
         help_text="Destination warehouse",
+    )
+    party_name = models.CharField(
+        max_length=200,
+        blank=True,
+        help_text="External company / party name for loan or returnable challans",
+    )
+    party_phone = models.CharField(max_length=30, blank=True)
+    party_gstin = models.CharField(max_length=15, blank=True)
+    party_address = models.TextField(blank=True)
+    expected_return_date = models.DateField(null=True, blank=True)
+    unit_value = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        default=Decimal("0.00"),
+        validators=[MinValueValidator(Decimal("0.00"))],
+        help_text="Declared unit value for loan challan/bill",
+    )
+    returned_quantity = models.DecimalField(
+        max_digits=12,
+        decimal_places=4,
+        default=Decimal("0.0000"),
+        validators=[MinValueValidator(Decimal("0.0000"))],
     )
     quantity = models.DecimalField(
         max_digits=12,
@@ -504,5 +558,140 @@ class StockTransfer(BaseERPModel):
         verbose_name_plural = "Stock Transfers"
 
     def __str__(self):
-        return f"{self.code}: {self.quantity} of {self.item.code} from {self.from_branch.code} to {self.to_branch.code} ({self.status})"
+        src = self.from_branch.code if self.from_branch else (self.party_name or "External")
+        dst = self.to_branch.code if self.to_branch else (self.party_name or "External")
+        return f"{self.code} ({self.transfer_type}): {self.quantity} of {self.item.code} from {src} to {dst} ({self.status})"
+
+
+class CustomerReserveStock(BaseERPModel):
+    """
+    Tracks customer-owned extra/buffer stock held in physical store boxes or racks
+    (e.g. 1100 college ID cards produced, 1000 delivered, 100 stored in Rack A2 Box #14
+    for future replacement/late-admission issue without polluting general inventory).
+    """
+
+    STATUS_CHOICES = [
+        ("Stored", "Stored"),
+        ("Partially Issued", "Partially Issued"),
+        ("Exhausted", "Exhausted"),
+    ]
+
+    code = models.CharField(max_length=30, unique=True, blank=True, db_index=True)
+    customer = models.ForeignKey(
+        "parties.Customer",
+        on_delete=models.PROTECT,
+        related_name="reserve_stocks",
+    )
+    item = models.ForeignKey(
+        Item,
+        on_delete=models.PROTECT,
+        related_name="reserve_stocks",
+    )
+    branch = models.ForeignKey(
+        "core.Branch",
+        on_delete=models.PROTECT,
+        related_name="reserve_stocks",
+    )
+    sales_order = models.ForeignKey(
+        "sales.SalesOrder",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="reserve_stocks",
+    )
+    production_order = models.ForeignKey(
+        "manufacturing.ProductionOrder",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="reserve_stocks",
+    )
+    storage_location = models.CharField(
+        max_length=120,
+        db_index=True,
+        help_text="Physical box, rack, or shelf identifier (e.g. Rack A2 · Box #14)",
+    )
+    initial_quantity = models.DecimalField(
+        max_digits=12,
+        decimal_places=4,
+        validators=[MinValueValidator(Decimal("0.0001"))],
+    )
+    issued_quantity = models.DecimalField(
+        max_digits=12,
+        decimal_places=4,
+        default=Decimal("0.0000"),
+        validators=[MinValueValidator(Decimal("0.0000"))],
+    )
+    remaining_quantity = models.DecimalField(
+        max_digits=12,
+        decimal_places=4,
+        default=Decimal("0.0000"),
+        validators=[MinValueValidator(Decimal("0.0000"))],
+    )
+    status = models.CharField(
+        max_length=30,
+        choices=STATUS_CHOICES,
+        default="Stored",
+        db_index=True,
+    )
+    notes = models.TextField(blank=True)
+
+    class Meta:
+        ordering = ["-id"]
+        verbose_name = "Customer Reserve Stock"
+        verbose_name_plural = "Customer Reserve Stocks"
+
+    def __str__(self):
+        return f"{self.code} · {self.customer.name} ({self.remaining_quantity}/{self.initial_quantity} @ {self.storage_location})"
+
+    def recompute_status(self):
+        if self.remaining_quantity <= Decimal("0.0000"):
+            self.status = "Exhausted"
+        elif self.issued_quantity > Decimal("0.0000"):
+            self.status = "Partially Issued"
+        else:
+            self.status = "Stored"
+
+
+class CustomerReserveMovement(TimeStampedModel):
+    """Immutable movement ledger for every customer reserve box store/issue/return."""
+
+    MOVEMENT_TYPES = [
+        ("Store In", "Store In"),
+        ("Issue to Customer", "Issue to Customer"),
+        ("Return to Box", "Return to Box"),
+        ("Write-off", "Write-off"),
+    ]
+
+    reserve = models.ForeignKey(
+        CustomerReserveStock,
+        on_delete=models.CASCADE,
+        related_name="movements",
+    )
+    movement_type = models.CharField(max_length=30, choices=MOVEMENT_TYPES)
+    quantity = models.DecimalField(
+        max_digits=12,
+        decimal_places=4,
+        validators=[MinValueValidator(Decimal("0.0001"))],
+    )
+    balance_after = models.DecimalField(max_digits=12, decimal_places=4)
+    handover_to = models.CharField(max_length=150, blank=True)
+    reference = models.CharField(max_length=100, blank=True)
+    notes = models.TextField(blank=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="reserve_movements",
+    )
+    created_by_name = models.CharField(max_length=150, blank=True)
+
+    class Meta:
+        ordering = ["-created_at", "-id"]
+        verbose_name = "Customer Reserve Movement"
+        verbose_name_plural = "Customer Reserve Movements"
+
+    def __str__(self):
+        return f"{self.reserve.code} {self.movement_type}: {self.quantity} (bal {self.balance_after})"
 

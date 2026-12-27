@@ -15,6 +15,7 @@ from apps.hr.models import (
     Department,
     Designation,
     Employee,
+    ExpenseClaim,
     LeaveRequest,
     LeaveType,
     PayrollRun,
@@ -150,3 +151,10 @@ class SalaryRevisionAdmin(admin.ModelAdmin):
     list_display = ("employee", "effective_date", "change_type", "previous_gross", "new_gross", "approved_by")
     list_filter = ("change_type", "effective_date")
     search_fields = ("employee__name", "employee__code", "reason")
+
+
+@admin.register(ExpenseClaim)
+class ExpenseClaimAdmin(admin.ModelAdmin):
+    list_display = ("code", "employee", "expense_date", "category", "title", "amount", "status", "payroll_run")
+    list_filter = ("status", "category")
+    search_fields = ("code", "employee__name", "title")

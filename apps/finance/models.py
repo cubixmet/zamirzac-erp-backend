@@ -733,7 +733,7 @@ class JournalEntry(BaseERPModel):
     )
 
     class Meta:
-        ordering = ["-date", "-entry_number"]
+        ordering = ["-date", "-id"]
         verbose_name = "Journal Entry"
         verbose_name_plural = "Journal Entries"
         indexes = [
@@ -1049,6 +1049,8 @@ class JournalEntryLine(models.Model):
         blank=True,
         related_name="journal_lines",
     )
+    is_reconciled = models.BooleanField(default=False, db_index=True)
+    reconciled_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         ordering = ["journal_entry", "line_number"]

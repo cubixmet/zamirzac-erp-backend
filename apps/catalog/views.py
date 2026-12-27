@@ -6,6 +6,7 @@ Conforms strictly to frontend contracts in src/data/ops.ts.
 from django.db.models import Count, Max, Prefetch, ProtectedError, Q, Sum
 from django.utils import timezone
 from rest_framework import status, viewsets
+from rest_framework.decorators import action
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -14,6 +15,8 @@ from apps.catalog.models import (
     BillOfMaterials,
     BOMLine,
     Category,
+    CustomerReserveMovement,
+    CustomerReserveStock,
     Item,
     StockMovement,
     StockTransfer,
@@ -23,6 +26,7 @@ from apps.catalog.models import (
 from apps.catalog.serializers import (
     BillOfMaterialsSerializer,
     CategorySerializer,
+    CustomerReserveStockSerializer,
     ItemSerializer,
     StockMovementCreateSerializer,
     StockMovementSerializer,
@@ -379,15 +383,77 @@ class StockMovementViewSet(TabularExportMixin, viewsets.ModelViewSet):
 
 class StockTransferViewSet(viewsets.ModelViewSet):
     """
-    ViewSet for inter-warehouse stock transfers.
+    ViewSet for inter-warehouse stock transfers and external stock loan challans.
     Atomic ledger postings are coordinated on create.
     """
 
-    queryset = StockTransfer.objects.select_related("item", "from_branch", "to_branch", "created_by").all()
+    queryset = StockTransfer.objects.select_related("item", "item__uom", "from_branch", "to_branch", "created_by").all()
     serializer_class = StockTransferSerializer
     permission_classes = [IsAuthenticated, HasERPModulePermission]
     erp_module = "Inventory"
     http_method_names = ["get", "post", "head", "options"]
+
+    @action(detail=True, methods=["get"], url_path="pdf")
+    def pdf(self, request, pk=None):
+        from decimal import Decimal
+        from apps.common.exports import build_document_pdf_response, fmt_inr_pdf
+
+        trf = self.get_object()
+        paper = (request.query_params.get("paper") or "A4").upper()
+        unit_val = trf.unit_value or Decimal("0.00")
+        total_val = (trf.quantity or Decimal("0")) * unit_val
+        title_map = {
+            "Internal": "Stock Transfer Challan",
+            "Loan Out": "Stock Loan Issue Bill / Challan",
+            "Loan In": "Borrowed Stock Receipt Challan",
+            "Loan Return": "Stock Loan Return Challan",
+        }
+        party_lines = []
+        if trf.party_name:
+            party_lines.append(trf.party_name)
+            if trf.party_address:
+                party_lines.append(trf.party_address)
+            if trf.party_gstin:
+                party_lines.append(f"GSTIN: {trf.party_gstin}")
+            if trf.party_phone:
+                party_lines.append(f"Phone: {trf.party_phone}")
+        else:
+            party_lines.append(trf.to_branch.name if trf.to_branch else "Destination Warehouse")
+
+        return build_document_pdf_response(
+            doc_title=title_map.get(trf.transfer_type, "Stock Transfer Challan"),
+            doc_number=trf.code,
+            doc_date=str(trf.transfer_date or ""),
+            status_label=trf.transfer_type,
+            party_heading="External Company / Destination" if trf.party_name else "To Warehouse",
+            party_lines=party_lines,
+            meta_pairs=[
+                ("Type", trf.transfer_type),
+                ("From Warehouse", trf.from_branch.name if trf.from_branch else (trf.party_name or "-")),
+                ("To Warehouse", trf.to_branch.name if trf.to_branch else (trf.party_name or "-")),
+                ("Expected Return", str(trf.expected_return_date or "-")),
+            ],
+            columns=[
+                ("#", 0.5, "right"),
+                ("Item", 3.5, "left"),
+                ("Qty", 1.0, "right"),
+                ("Unit", 0.8, "left"),
+                ("Declared Value", 1.4, "right"),
+                ("Total Value", 1.5, "right"),
+            ],
+            line_rows=[[
+                "1",
+                f"{trf.item.name} ({trf.item.code})",
+                f"{trf.quantity:.2f}",
+                trf.item.uom.code if trf.item.uom else "Nos",
+                fmt_inr_pdf(unit_val),
+                fmt_inr_pdf(total_val),
+            ]],
+            totals_rows=[("Total Declared Value", fmt_inr_pdf(total_val), True)],
+            filename=f"{trf.code}.pdf",
+            notes=trf.notes or "Returnable stock transfer challan.",
+            paper_size=paper,
+        )
 
     def get_queryset(self):
         qs = super().get_queryset()
@@ -570,4 +636,176 @@ class StockValuationView(APIView):
             "by_type": by_type,
             "items": results,
         })
+
+
+class CustomerReserveStockViewSet(TabularExportMixin, viewsets.ModelViewSet):
+    """
+    Manages customer-owned extra/buffer stock stored in physical boxes/racks
+    with atomic issue/return movements and box location tracking.
+    """
+
+    queryset = (
+        CustomerReserveStock.objects.select_related(
+            "customer", "item", "item__uom", "branch", "sales_order", "production_order"
+        )
+        .prefetch_related("movements")
+        .all()
+    )
+    serializer_class = CustomerReserveStockSerializer
+    permission_classes = [IsAuthenticated, HasERPModulePermission]
+    erp_module = "Inventory"
+    action_permissions_map = {
+        "issue": "Edit",
+        "return_units": "Edit",
+        "update_location": "Edit",
+    }
+    export_title = "Customer Reserve Stock"
+    export_filename = "customer_reserve_stock"
+    export_headers = ["Code", "Customer", "Item", "Warehouse", "Box / Location", "Initial", "Issued", "Remaining", "Status"]
+
+    def get_export_rows(self, queryset):
+        from decimal import Decimal
+
+        return [
+            [
+                r.code,
+                r.customer.name if r.customer else "",
+                f"{r.item.code} {r.item.name}" if r.item else "",
+                r.branch.name if r.branch else "",
+                r.storage_location,
+                r.initial_quantity or Decimal("0"),
+                r.issued_quantity or Decimal("0"),
+                r.remaining_quantity or Decimal("0"),
+                r.status,
+            ]
+            for r in queryset
+        ]
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        customer_id = safe_int_param(self.request.query_params.get("customer"))
+        branch_id = safe_int_param(self.request.query_params.get("branch"))
+        status_filter = self.request.query_params.get("status")
+        q = self.request.query_params.get("q")
+        if customer_id is not None:
+            qs = qs.filter(customer_id=customer_id)
+        if branch_id is not None:
+            qs = qs.filter(branch_id=branch_id)
+        if status_filter:
+            qs = qs.filter(status=status_filter)
+        if q:
+            qs = qs.filter(
+                Q(code__icontains=q)
+                | Q(storage_location__icontains=q)
+                | Q(customer__name__icontains=q)
+                | Q(item__name__icontains=q)
+                | Q(item__code__icontains=q)
+            )
+        return qs
+
+    @action(detail=True, methods=["post"], url_path="issue")
+    def issue(self, request, pk=None):
+        """Issue units out of a customer's stored reserve box."""
+        from decimal import Decimal, InvalidOperation
+        from django.db import transaction
+
+        try:
+            qty = Decimal(str(request.data.get("quantity") or "0"))
+        except (InvalidOperation, ValueError, TypeError):
+            qty = Decimal("0")
+        if qty <= Decimal("0"):
+            return Response({"error": "Quantity must be greater than zero."}, status=status.HTTP_400_BAD_REQUEST)
+
+        handover_to = str(request.data.get("handover_to") or "").strip()
+        reference = str(request.data.get("reference") or "").strip()
+        notes = str(request.data.get("notes") or "").strip()
+
+        with transaction.atomic():
+            reserve = CustomerReserveStock.objects.select_for_update().get(pk=self.get_object().pk)
+            if qty > reserve.remaining_quantity:
+                return Response(
+                    {"error": f"Only {reserve.remaining_quantity} remaining in {reserve.storage_location}."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            reserve.issued_quantity += qty
+            reserve.remaining_quantity -= qty
+            reserve.recompute_status()
+            reserve.save(update_fields=["issued_quantity", "remaining_quantity", "status", "updated_at"])
+
+            CustomerReserveMovement.objects.create(
+                reserve=reserve,
+                movement_type="Issue to Customer",
+                quantity=qty,
+                balance_after=reserve.remaining_quantity,
+                handover_to=handover_to,
+                reference=reference,
+                notes=notes,
+                created_by=request.user if request.user.is_authenticated else None,
+                created_by_name=getattr(request.user, "name", "") or "System",
+            )
+        reserve.refresh_from_db()
+        return Response(CustomerReserveStockSerializer(reserve).data, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=["post"], url_path="return-units")
+    def return_units(self, request, pk=None):
+        """Return unused units back into the customer's reserve box."""
+        from decimal import Decimal, InvalidOperation
+        from django.db import transaction
+
+        try:
+            qty = Decimal(str(request.data.get("quantity") or "0"))
+        except (InvalidOperation, ValueError, TypeError):
+            qty = Decimal("0")
+        if qty <= Decimal("0"):
+            return Response({"error": "Quantity must be greater than zero."}, status=status.HTTP_400_BAD_REQUEST)
+
+        notes = str(request.data.get("notes") or "").strip()
+        with transaction.atomic():
+            reserve = CustomerReserveStock.objects.select_for_update().get(pk=self.get_object().pk)
+            reserve.issued_quantity = max(Decimal("0.0000"), reserve.issued_quantity - qty)
+            reserve.remaining_quantity += qty
+            if reserve.remaining_quantity > reserve.initial_quantity:
+                reserve.initial_quantity = reserve.remaining_quantity
+            reserve.recompute_status()
+            reserve.save(update_fields=["initial_quantity", "issued_quantity", "remaining_quantity", "status", "updated_at"])
+
+            CustomerReserveMovement.objects.create(
+                reserve=reserve,
+                movement_type="Return to Box",
+                quantity=qty,
+                balance_after=reserve.remaining_quantity,
+                notes=notes or f"Returned to {reserve.storage_location}",
+                created_by=request.user if request.user.is_authenticated else None,
+                created_by_name=getattr(request.user, "name", "") or "System",
+            )
+        reserve.refresh_from_db()
+        return Response(CustomerReserveStockSerializer(reserve).data, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=["post"], url_path="update-location")
+    def update_location(self, request, pk=None):
+        """Update the physical box/rack location of a reserve stock batch."""
+        reserve = self.get_object()
+        new_loc = str(request.data.get("storage_location") or "").strip()
+        if not new_loc:
+            return Response({"error": "Storage box/rack location is required."}, status=status.HTTP_400_BAD_REQUEST)
+        old_loc = reserve.storage_location
+        reserve.storage_location = new_loc
+        if "notes" in request.data:
+            reserve.notes = str(request.data.get("notes") or "").strip()
+        reserve.save(update_fields=["storage_location", "notes", "updated_at"])
+
+        from apps.core.models import AuditLog
+        try:
+            AuditLog.objects.create(
+                user=request.user if request.user.is_authenticated else None,
+                user_name=getattr(request.user, "name", "System"),
+                action="Relocate Reserve Stock",
+                module="Inventory",
+                record=reserve.code,
+                description=f"Moved {reserve.code} from '{old_loc}' to '{new_loc}'.",
+            )
+        except Exception:
+            pass
+
+        return Response(CustomerReserveStockSerializer(reserve).data, status=status.HTTP_200_OK)
 

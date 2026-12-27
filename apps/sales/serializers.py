@@ -124,6 +124,7 @@ class QuotationLineSerializer(SalesLineValidationMixin, serializers.ModelSeriali
 
     item_code = serializers.CharField(source="item.code", read_only=True)
     item_name = serializers.CharField(source="item.name", read_only=True)
+    hsn_code = serializers.CharField(source="item.hsn_code", read_only=True, default="")
 
     class Meta:
         model = QuotationLine
@@ -132,6 +133,7 @@ class QuotationLineSerializer(SalesLineValidationMixin, serializers.ModelSeriali
             "item",
             "item_code",
             "item_name",
+            "hsn_code",
             "description",
             "quantity",
             "unit_price",
@@ -217,6 +219,35 @@ class QuotationSerializer(serializers.ModelSerializer):
             "updated_at",
         ]
 
+    def validate_handover_doc(self, value):
+        from apps.common.utils import sanitize_rich_html
+        return sanitize_rich_html(value)
+
+    def get_handover_notes_count(self, obj) -> int:
+        return obj.handover_entries.count()
+
+    def get_latest_handover_note(self, obj):
+        latest = obj.handover_entries.first()
+        if not latest:
+            return None
+        return {
+            "stage": latest.stage,
+            "author_name": latest.author_name,
+            "note_html": latest.note_html,
+            "created_at": latest.created_at.isoformat() if latest.created_at else None,
+        }
+
+    def get_linked_production_orders(self, obj):
+        return [
+            {
+                "id": po.id,
+                "code": po.code,
+                "status": po.status,
+                "planned_quantity": str(po.planned_quantity),
+            }
+            for po in obj.production_orders.all()[:10]
+        ]
+
     def validate_code(self, value):
         if value:
             code = value.strip().upper()
@@ -292,6 +323,7 @@ class SalesOrderLineSerializer(SalesLineValidationMixin, serializers.ModelSerial
 
     item_code = serializers.CharField(source="item.code", read_only=True)
     item_name = serializers.CharField(source="item.name", read_only=True)
+    hsn_code = serializers.CharField(source="item.hsn_code", read_only=True, default="")
 
     class Meta:
         model = SalesOrderLine
@@ -300,6 +332,7 @@ class SalesOrderLineSerializer(SalesLineValidationMixin, serializers.ModelSerial
             "item",
             "item_code",
             "item_name",
+            "hsn_code",
             "description",
             "quantity",
             "unit_price",
@@ -332,6 +365,9 @@ class SalesOrderSerializer(serializers.ModelSerializer):
 
     customer_name = serializers.CharField(source="customer.name", read_only=True)
     code = serializers.CharField(required=False, allow_blank=True)
+    handover_notes_count = serializers.SerializerMethodField()
+    latest_handover_note = serializers.SerializerMethodField()
+    linked_production_orders = serializers.SerializerMethodField()
     lines = SalesOrderLineSerializer(many=True, required=False)
 
     class Meta:
@@ -348,6 +384,10 @@ class SalesOrderSerializer(serializers.ModelSerializer):
             "delivery_date",
             "status",
             "notes",
+            "handover_doc",
+            "handover_notes_count",
+            "latest_handover_note",
+            "linked_production_orders",
             "gross_amount",
             "discount_amount",
             "taxable_amount",
@@ -373,6 +413,35 @@ class SalesOrderSerializer(serializers.ModelSerializer):
             "total_amount",
             "created_at",
             "updated_at",
+        ]
+
+    def validate_handover_doc(self, value):
+        from apps.common.utils import sanitize_rich_html
+        return sanitize_rich_html(value)
+
+    def get_handover_notes_count(self, obj) -> int:
+        return obj.handover_entries.count()
+
+    def get_latest_handover_note(self, obj):
+        latest = obj.handover_entries.first()
+        if not latest:
+            return None
+        return {
+            "stage": latest.stage,
+            "author_name": latest.author_name,
+            "note_html": latest.note_html,
+            "created_at": latest.created_at.isoformat() if latest.created_at else None,
+        }
+
+    def get_linked_production_orders(self, obj):
+        return [
+            {
+                "id": po.id,
+                "code": po.code,
+                "status": po.status,
+                "planned_quantity": str(po.planned_quantity),
+            }
+            for po in obj.production_orders.all()[:10]
         ]
 
     def validate_code(self, value):
@@ -450,6 +519,8 @@ class SalesInvoiceLineSerializer(SalesLineValidationMixin, serializers.ModelSeri
 
     item_code = serializers.CharField(source="item.code", read_only=True)
     item_name = serializers.CharField(source="item.name", read_only=True)
+    uom_code = serializers.CharField(source="item.uom.code", read_only=True, default="NOS")
+    hsn_code = serializers.CharField(source="item.hsn_code", read_only=True, default="")
 
     class Meta:
         model = SalesInvoiceLine
@@ -458,6 +529,8 @@ class SalesInvoiceLineSerializer(SalesLineValidationMixin, serializers.ModelSeri
             "item",
             "item_code",
             "item_name",
+            "uom_code",
+            "hsn_code",
             "description",
             "quantity",
             "unit_price",
@@ -486,6 +559,8 @@ class SalesInvoiceLineSerializer(SalesLineValidationMixin, serializers.ModelSeri
 
 
 class InvoicePaymentSerializer(serializers.ModelSerializer):
+    bank_account_name = serializers.CharField(source="bank_account.name", read_only=True)
+
     class Meta:
         model = CustomerPayment
         fields = [
@@ -494,6 +569,8 @@ class InvoicePaymentSerializer(serializers.ModelSerializer):
             "payment_date",
             "amount",
             "payment_mode",
+            "bank_account",
+            "bank_account_name",
             "reference_number",
             "status",
         ]
@@ -515,6 +592,12 @@ class SalesInvoiceSerializer(serializers.ModelSerializer):
     customer_city = serializers.CharField(source="customer.city", read_only=True)
     customer_address = serializers.CharField(
         source="customer.address", read_only=True
+    )
+    transporter_name = serializers.CharField(
+        source="transporter.name", read_only=True, default=""
+    )
+    quotation_code = serializers.CharField(
+        source="quotation.code", read_only=True, default=""
     )
     code = serializers.CharField(required=False, allow_blank=True)
     round_off = serializers.DecimalField(
@@ -540,12 +623,29 @@ class SalesInvoiceSerializer(serializers.ModelSerializer):
             "customer_address",
             "sales_order",
             "quotation",
+            "quotation_code",
             "branch",
             "customer_po_ref",
             "invoice_date",
             "due_date",
             "status",
             "salesperson",
+            "order_source",
+            "delivery_mode",
+            "transporter",
+            "transporter_name",
+            "transport_name",
+            "vehicle_number",
+            "delivery_person",
+            "delivery_person_phone",
+            "delivery_date",
+            "delivery_location",
+            "tracking_ref",
+            "ship_to_address",
+            "payment_mode",
+            "extra_field_5",
+            "show_previous_balance",
+            "previous_balance_snapshot",
             "gross_amount",
             "discount_amount",
             "taxable_amount",
@@ -583,6 +683,35 @@ class SalesInvoiceSerializer(serializers.ModelSerializer):
             "reminder_count",
             "created_at",
             "updated_at",
+        ]
+
+    def validate_handover_doc(self, value):
+        from apps.common.utils import sanitize_rich_html
+        return sanitize_rich_html(value)
+
+    def get_handover_notes_count(self, obj) -> int:
+        return obj.handover_entries.count()
+
+    def get_latest_handover_note(self, obj):
+        latest = obj.handover_entries.first()
+        if not latest:
+            return None
+        return {
+            "stage": latest.stage,
+            "author_name": latest.author_name,
+            "note_html": latest.note_html,
+            "created_at": latest.created_at.isoformat() if latest.created_at else None,
+        }
+
+    def get_linked_production_orders(self, obj):
+        return [
+            {
+                "id": po.id,
+                "code": po.code,
+                "status": po.status,
+                "planned_quantity": str(po.planned_quantity),
+            }
+            for po in obj.production_orders.all()[:10]
         ]
 
     def validate_code(self, value):
@@ -720,6 +849,18 @@ class SalesInvoiceSerializer(serializers.ModelSerializer):
         branch_state, customer_state = self._resolve_states(branch, customer)
 
         with transaction.atomic():
+            if "previous_balance_snapshot" not in validated_data and customer is not None:
+                from django.db.models import Sum
+
+                prev_bal = (
+                    SalesInvoice.objects.filter(
+                        customer=customer,
+                        is_non_gst=is_non_gst,
+                        balance_amount__gt=Decimal("0.00"),
+                    ).aggregate(total=Sum("balance_amount"))["total"]
+                    or Decimal("0.00")
+                )
+                validated_data["previous_balance_snapshot"] = prev_bal
             invoice = SalesInvoice.objects.create(**validated_data)
             for line_data in lines_data:
                 prepared = self._prepare_line_data(line_data, is_non_gst=is_non_gst)
@@ -800,6 +941,7 @@ class SalesReturnLineSerializer(SalesLineValidationMixin, serializers.ModelSeria
     has_discount = False
     item_code = serializers.CharField(source="item.code", read_only=True)
     item_name = serializers.CharField(source="item.name", read_only=True)
+    hsn_code = serializers.CharField(source="item.hsn_code", read_only=True, default="")
 
     class Meta:
         model = SalesReturnLine
@@ -808,6 +950,7 @@ class SalesReturnLineSerializer(SalesLineValidationMixin, serializers.ModelSeria
             "item",
             "item_code",
             "item_name",
+            "hsn_code",
             "quantity",
             "unit_price",
             "tax_rate",
@@ -858,6 +1001,35 @@ class SalesReturnSerializer(serializers.ModelSerializer):
             "total_amount",
             "created_at",
             "updated_at",
+        ]
+
+    def validate_handover_doc(self, value):
+        from apps.common.utils import sanitize_rich_html
+        return sanitize_rich_html(value)
+
+    def get_handover_notes_count(self, obj) -> int:
+        return obj.handover_entries.count()
+
+    def get_latest_handover_note(self, obj):
+        latest = obj.handover_entries.first()
+        if not latest:
+            return None
+        return {
+            "stage": latest.stage,
+            "author_name": latest.author_name,
+            "note_html": latest.note_html,
+            "created_at": latest.created_at.isoformat() if latest.created_at else None,
+        }
+
+    def get_linked_production_orders(self, obj):
+        return [
+            {
+                "id": po.id,
+                "code": po.code,
+                "status": po.status,
+                "planned_quantity": str(po.planned_quantity),
+            }
+            for po in obj.production_orders.all()[:10]
         ]
 
     def validate_code(self, value):
@@ -983,6 +1155,7 @@ class CustomerPaymentSerializer(serializers.ModelSerializer):
 
     customer_name = serializers.CharField(source="customer.name", read_only=True)
     invoice_code = serializers.CharField(source="invoice.code", read_only=True)
+    bank_account_name = serializers.CharField(source="bank_account.name", read_only=True)
     code = serializers.CharField(required=False, allow_blank=True)
 
     class Meta:
@@ -997,6 +1170,8 @@ class CustomerPaymentSerializer(serializers.ModelSerializer):
             "payment_date",
             "amount",
             "payment_mode",
+            "bank_account",
+            "bank_account_name",
             "reference_number",
             "status",
             "notes",
@@ -1035,23 +1210,36 @@ class CustomerPaymentSerializer(serializers.ModelSerializer):
         return attrs
 
     @staticmethod
+    def _get_adjusted_credits(inv: SalesInvoice) -> Decimal:
+        return (
+            inv.credit_notes.filter(status="Adjusted").aggregate(
+                t=Sum("adjusted_amount")
+            )["t"]
+            or Decimal("0.00")
+        )
+
+    @staticmethod
     def sync_invoice_receipt_totals(inv: SalesInvoice, new_received: Decimal) -> None:
+        adjusted = CustomerPaymentSerializer._get_adjusted_credits(inv)
         inv.received_amount = max(Decimal("0.00"), new_received)
         inv.balance_amount = max(
-            Decimal("0.00"), (inv.total_amount or Decimal("0.00")) - inv.received_amount
+            Decimal("0.00"),
+            (inv.total_amount or Decimal("0.00")) - inv.received_amount - adjusted,
         )
+        settled = inv.received_amount + adjusted
         if inv.balance_amount == Decimal("0.00") and (inv.total_amount or Decimal("0.00")) > Decimal("0.00"):
             inv.status = "Paid"
-        elif inv.received_amount > Decimal("0.00"):
+        elif settled > Decimal("0.00"):
             inv.status = "Partial"
         elif inv.status in ("Paid", "Partial"):
             inv.status = "Pending"
         inv.save(update_fields=["received_amount", "balance_amount", "status", "updated_at"])
 
     def _apply_cleared_payment_to_invoice(self, inv: SalesInvoice, amount: Decimal) -> None:
+        adjusted = self._get_adjusted_credits(inv)
         outstanding = max(
             Decimal("0.00"),
-            (inv.total_amount or Decimal("0.00")) - (inv.received_amount or Decimal("0.00")),
+            (inv.total_amount or Decimal("0.00")) - (inv.received_amount or Decimal("0.00")) - adjusted,
         )
         if amount > outstanding:
             raise serializers.ValidationError(
@@ -1271,6 +1459,7 @@ class SalesFollowUpSerializer(serializers.ModelSerializer):
     type = serializers.CharField(source="follow_up_type", required=False)
     iso = serializers.DateField(source="scheduled_date", required=False)
     date = serializers.SerializerMethodField()
+    quotation_code = serializers.CharField(source="quotation.code", read_only=True, default="")
 
     class Meta:
         model = SalesFollowUp
@@ -1280,8 +1469,12 @@ class SalesFollowUpSerializer(serializers.ModelSerializer):
             "code",
             "customer",
             "lead",
+            "quotation",
+            "quotation_code",
             "contact",
             "scheduled_date",
+            "scheduled_time",
+            "reminder_sent",
             "iso",
             "date",
             "type",

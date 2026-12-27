@@ -109,6 +109,7 @@ class PurchaseOrderViewSet(TabularExportMixin, viewsets.ModelViewSet):
     @action(detail=True, methods=["get"], url_path="pdf")
     def pdf(self, request, pk=None):
         po = self.get_object()
+        paper_size = (request.query_params.get("paper") or "A4").upper()
         return render_gst_voucher_pdf(
             po,
             doc_title="Purchase Order",
@@ -122,6 +123,7 @@ class PurchaseOrderViewSet(TabularExportMixin, viewsets.ModelViewSet):
                 ("Prepared By", po.created_by.name if po.created_by else "-"),
             ],
             filename=f"{po.code}.pdf",
+            paper_size=paper_size,
         )
 
     def perform_create(self, serializer):
@@ -226,6 +228,7 @@ class PurchaseBillViewSet(TabularExportMixin, viewsets.ModelViewSet):
     @action(detail=True, methods=["get"], url_path="pdf")
     def pdf(self, request, pk=None):
         b = self.get_object()
+        paper_size = (request.query_params.get("paper") or "A4").upper()
         return render_gst_voucher_pdf(
             b,
             doc_title="Purchase Bill",
@@ -244,6 +247,7 @@ class PurchaseBillViewSet(TabularExportMixin, viewsets.ModelViewSet):
                 ("Paid", fmt_inr_pdf(b.paid_amount or Decimal("0.00")), False),
                 ("Balance Due", fmt_inr_pdf(b.balance_amount or Decimal("0.00")), False),
             ],
+            paper_size=paper_size,
         )
 
     def get_object(self):
@@ -793,6 +797,7 @@ class PurchaseReturnViewSet(TabularExportMixin, viewsets.ModelViewSet):
     serializer_class = PurchaseReturnSerializer
     permission_classes = [IsAuthenticated, HasERPModulePermission]
     erp_module = "Purchase"
+    action_permissions_map = {"approve": "Edit"}
     export_title = "Purchase Returns"
     export_filename = "purchase_returns"
     export_headers = ["Code", "Return Date", "Purchase Bill", "Supplier", "Reason", "Status", "Total Amount"]
@@ -844,4 +849,83 @@ class PurchaseReturnViewSet(TabularExportMixin, viewsets.ModelViewSet):
                 | Q(bill__supplier__name__icontains=q)
             )
         return qs
+
+    def perform_create(self, serializer):
+        from django.core.exceptions import ValidationError as DjangoValidationError
+        from rest_framework.exceptions import ValidationError as DRFValidationError
+        from apps.purchases.services.posting import approve_purchase_return
+
+        requested_status = serializer.validated_data.get("status", "Pending")
+        if requested_status in ("Approved", "Debit note issued"):
+            pr = serializer.save(status="Pending")
+            try:
+                approve_purchase_return(pr, user=self.request.user)
+            except DjangoValidationError as exc:
+                raise DRFValidationError({"status": exc.message if hasattr(exc, "message") else str(exc)})
+        else:
+            serializer.save()
+
+    def perform_update(self, serializer):
+        from django.core.exceptions import ValidationError as DjangoValidationError
+        from rest_framework.exceptions import ValidationError as DRFValidationError
+        from apps.purchases.services.posting import approve_purchase_return
+
+        if serializer.instance.status in ("Approved", "Debit note issued"):
+            raise DRFValidationError(
+                {"status": "Approved purchase returns are posted records and cannot be modified."}
+            )
+        requested_status = serializer.validated_data.get("status", serializer.instance.status)
+        if requested_status in ("Approved", "Debit note issued"):
+            pr = serializer.save(status="Pending")
+            try:
+                approve_purchase_return(pr, user=self.request.user)
+            except DjangoValidationError as exc:
+                raise DRFValidationError({"status": exc.message if hasattr(exc, "message") else str(exc)})
+        else:
+            serializer.save()
+
+    def destroy(self, request, *args, **kwargs):
+        from apps.finance.models import JournalEntry
+
+        instance = self.get_object()
+        has_gl = JournalEntry.objects.filter(
+            source_document_type="PurchaseReturn", source_document_id=instance.id
+        ).exists()
+        if instance.status in ("Approved", "Debit note issued") or has_gl:
+            return Response(
+                {
+                    "error": {
+                        "message": "Approved or GL-posted purchase returns cannot be deleted."
+                    }
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        return super().destroy(request, *args, **kwargs)
+
+    @action(detail=True, methods=["post"], url_path="approve")
+    def approve(self, request, pk=None):
+        """Approves a Pending Purchase Return: dispatches WarehouseStock OUT, posts Debit Note GL, reduces bill balance."""
+        from django.core.exceptions import ValidationError as DjangoValidationError
+        from apps.purchases.services.posting import approve_purchase_return
+
+        pr = self.get_object()
+        try:
+            approved_pr, gl_entry = approve_purchase_return(pr, user=request.user)
+        except DjangoValidationError as exc:
+            return Response(
+                {"error": {"message": exc.message if hasattr(exc, "message") else str(exc)}},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        return Response(
+            {
+                "success": True,
+                "purchase_return": self.get_serializer(approved_pr).data,
+                "entry_number": gl_entry.entry_number if gl_entry else None,
+                "message": (
+                    f"Purchase return {approved_pr.code} approved: stock deducted"
+                    + (f" and Debit Note GL voucher {gl_entry.entry_number} posted." if gl_entry else ".")
+                ),
+            },
+            status=status.HTTP_200_OK,
+        )
 

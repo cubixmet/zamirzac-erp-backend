@@ -182,3 +182,126 @@ class TestAuthentication:
         names = [u["name"] for u in rows]
         assert "Mfg Operator" in names
         assert all("email" not in u for u in rows)
+
+    def test_forgot_and_reset_password_flow_single_use_and_revokes_sessions(self, client):
+        """
+        Forgot password never leaks token/enumeration in HTTP response, dispatches signed link via email,
+        resets password once (invalidating token reuse), and revokes existing refresh tokens.
+        """
+        import re
+        from django.core import mail
+        from django.core.cache import cache
+
+        cache.clear()
+        mail.outbox.clear()
+
+        # Login first to create an active session refresh token
+        login_res = client.post(
+            self.login_url,
+            {"email": "admin@zamirzac.com", "password": self.password},
+            content_type="application/json",
+        )
+        assert login_res.status_code == status.HTTP_200_OK
+        old_refresh = login_res.json()["refresh"]
+
+        # 1. Unknown email -> still returns generic 200 and sends NO email (anti-enumeration)
+        unknown_res = client.post(
+            reverse("forgot_password"),
+            {"email": "nobody@zamirzac.com"},
+            content_type="application/json",
+        )
+        assert unknown_res.status_code == status.HTTP_200_OK
+        assert len(mail.outbox) == 0
+
+        # 2. Known active user -> returns identical generic 200, never returns uid/token in JSON, emails link
+        req_res = client.post(
+            reverse("forgot_password"),
+            {"email": "admin@zamirzac.com"},
+            content_type="application/json",
+        )
+        assert req_res.status_code == status.HTTP_200_OK
+        assert req_res.json() == unknown_res.json()
+        assert "uid" not in req_res.json() and "token" not in req_res.json()
+        assert len(mail.outbox) == 1
+
+        # 3. Cooldown prevents repeat inbox flooding within 60s
+        dup_res = client.post(
+            reverse("forgot_password"),
+            {"email": "admin@zamirzac.com"},
+            content_type="application/json",
+        )
+        assert dup_res.status_code == status.HTTP_200_OK
+        assert len(mail.outbox) == 1
+
+        email_body = mail.outbox[0].body
+        m = re.search(r"/reset-password\?uid=([^&\s]+)&token=([^\s&]+)", email_body)
+        assert m is not None
+        uid, token = m.group(1), m.group(2)
+
+        # 4. Weak password or tampered token must fail
+        weak_res = client.post(
+            reverse("reset_password_confirm"),
+            {"uid": uid, "token": token, "new_password": "short", "confirm_password": "short"},
+            content_type="application/json",
+        )
+        assert weak_res.status_code == status.HTTP_400_BAD_REQUEST
+
+        bad_tok_res = client.post(
+            reverse("reset_password_confirm"),
+            {"uid": uid, "token": "tampered-token", "new_password": "ValidNew#2027", "confirm_password": "ValidNew#2027"},
+            content_type="application/json",
+        )
+        assert bad_tok_res.status_code == status.HTTP_400_BAD_REQUEST
+
+        # 5. Valid reset updates password & blacklists prior refresh token
+        ok_res = client.post(
+            reverse("reset_password_confirm"),
+            {"uid": uid, "token": token, "new_password": "ValidNew#2027", "confirm_password": "ValidNew#2027"},
+            content_type="application/json",
+        )
+        assert ok_res.status_code == status.HTTP_200_OK
+
+        self.user.refresh_from_db()
+        assert self.user.check_password("ValidNew#2027")
+
+        # Old refresh token must now be blacklisted
+        refresh_after = client.post(
+            self.refresh_url,
+            {"refresh": old_refresh},
+            content_type="application/json",
+        )
+        assert refresh_after.status_code in (status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN)
+
+        # 6. Same single-use reset link cannot be reused again
+        reuse_res = client.post(
+            reverse("reset_password_confirm"),
+            {"uid": uid, "token": token, "new_password": "AnotherNew#2027", "confirm_password": "AnotherNew#2027"},
+            content_type="application/json",
+        )
+        assert reuse_res.status_code == status.HTTP_400_BAD_REQUEST
+
+    def test_admin_send_reset_link_dispatches_email(self, client):
+        """Admin send-reset-link endpoint sends reset email cleanly."""
+        from django.core import mail
+        from django.core.cache import cache
+        from rest_framework_simplejwt.tokens import RefreshToken
+
+        cache.clear()
+        mail.outbox.clear()
+
+        target = User.objects.create_user(
+            email="staff_reset@zamirzac.com",
+            name="Staff Target",
+            password=self.password,
+            role=self.role,
+        )
+        admin_token = str(RefreshToken.for_user(self.user).access_token)
+        res = client.post(
+            f"/api/v1/users/{target.id}/send-reset-link/",
+            {},
+            content_type="application/json",
+            HTTP_AUTHORIZATION=f"Bearer {admin_token}",
+        )
+        assert res.status_code == status.HTTP_200_OK
+        assert len(mail.outbox) == 1
+        assert "/reset-password?uid=" in mail.outbox[0].body

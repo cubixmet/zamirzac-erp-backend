@@ -3,16 +3,21 @@ API views and ViewSets for authentication, users, roles, branches, and company c
 """
 
 import logging
+import re
 import secrets
 import string
 import uuid
+from urllib.parse import urlparse
 from django.conf import settings
 from django.contrib.auth.password_validation import validate_password
+from django.contrib.auth.tokens import default_token_generator
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.signing import BadSignature, SignatureExpired, TimestampSigner
 from django.core.validators import validate_email
 from django.db import connection, models, transaction
 from django.http import FileResponse, Http404
+from django.utils.encoding import force_bytes, force_str
+from django.utils.http import urlsafe_base64_decode, urlsafe_base64_encode
 from rest_framework import mixins, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied, ValidationError
@@ -364,6 +369,169 @@ class ChangePasswordView(APIView):
         return Response({"success": True, "message": "Password changed successfully."})
 
 
+def _resolve_safe_frontend_url(request) -> str:
+    """
+    Resolve frontend base URL for email links without trusting arbitrary Host/Origin headers
+    (prevents host-header poisoning attacks on password reset links).
+    """
+    configured = (getattr(settings, "FRONTEND_URL", "") or "http://localhost:8080").rstrip("/")
+    origin = (request.headers.get("Origin") or "").strip().rstrip("/")
+    if not origin:
+        return configured
+
+    allowed_origins = {o.rstrip("/") for o in getattr(settings, "CORS_ALLOWED_ORIGINS", [])}
+    if origin in allowed_origins or origin == configured:
+        return origin
+
+    parsed = urlparse(origin)
+    if parsed.scheme in ("http", "https") and parsed.hostname in ("localhost", "127.0.0.1"):
+        return origin
+
+    return configured
+
+
+def _revoke_user_sessions(user) -> None:
+    """Blacklist all active JWT refresh tokens for `user` so compromised sessions are terminated."""
+    try:
+        from rest_framework_simplejwt.token_blacklist.models import BlacklistedToken, OutstandingToken
+
+        for token_obj in OutstandingToken.objects.filter(user=user):
+            BlacklistedToken.objects.get_or_create(token=token_obj)
+    except Exception as exc:
+        logger.warning("Failed to revoke sessions for user %s: %s", getattr(user, "id", user), exc)
+
+
+def _validate_strong_password(new_password: str, user=None) -> str | None:
+    """Enforce at least 8 chars, one digit, one special symbol, plus Django's password validators."""
+    if not new_password or len(new_password) < 8:
+        return "Password must be at least 8 characters long."
+    if not re.search(r"\d", new_password):
+        return "Password must contain at least one number."
+    if not re.search(r"[^A-Za-z0-9]", new_password):
+        return "Password must contain at least one special symbol."
+    try:
+        validate_password(new_password, user=user)
+    except DjangoValidationError as exc:
+        return " ".join(exc.messages)
+    return None
+
+
+class ForgotPasswordView(APIView):
+    """
+    Public password-reset request endpoint.
+    Follows OWASP Forgot Password best practices:
+    - Never reveals whether an email exists (anti-enumeration 200 response).
+    - Enforces per-email cooldown throttling to prevent email flooding.
+    - Dispatches a single-use cryptographic link strictly via email (never returned in HTTP response).
+    """
+
+    permission_classes = [AllowAny]
+
+    GENERIC_RESPONSE = {
+        "success": True,
+        "message": "If an account exists for that email address, a password reset link will arrive shortly.",
+    }
+
+    def post(self, request):
+        from apps.hr.services.email_notifications import (
+            claim_password_reset_slot,
+            release_password_reset_slot,
+            send_password_reset_email,
+        )
+
+        raw_email = str(request.data.get("email") or "").strip().lower()
+        try:
+            validate_email(raw_email)
+        except DjangoValidationError:
+            return Response(
+                {"error": "Please enter a valid email address."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        user = User.objects.filter(email__iexact=raw_email, is_active=True).first()
+        if not user:
+            return Response(self.GENERIC_RESPONSE, status=status.HTTP_200_OK)
+
+        if not claim_password_reset_slot(raw_email):
+            return Response(self.GENERIC_RESPONSE, status=status.HTTP_200_OK)
+
+        uid = urlsafe_base64_encode(force_bytes(user.pk))
+        token = default_token_generator.make_token(user)
+        base_url = _resolve_safe_frontend_url(request)
+        reset_url = f"{base_url}/reset-password?uid={uid}&token={token}"
+
+        res = send_password_reset_email(user=user, reset_url=reset_url)
+        if not res.get("success"):
+            release_password_reset_slot(raw_email)
+
+        return Response(self.GENERIC_RESPONSE, status=status.HTTP_200_OK)
+
+
+class ResetPasswordConfirmView(APIView):
+    """
+    Public endpoint completing password reset from an emailed single-use link.
+    Verifies uid + Django cryptographic token, updates password, invalidates link,
+    and revokes all active JWT refresh tokens.
+    """
+
+    permission_classes = [AllowAny]
+
+    INVALID_LINK_MSG = "This password reset link is invalid or has expired. Please request a new reset link."
+
+    def post(self, request):
+        uid = str(request.data.get("uid") or "").strip()
+        token = str(request.data.get("token") or "").strip()
+        new_password = request.data.get("new_password") or ""
+        confirm_password = request.data.get("confirm_password")
+
+        if not uid or not token:
+            return Response({"error": self.INVALID_LINK_MSG}, status=status.HTTP_400_BAD_REQUEST)
+
+        if confirm_password is not None and new_password != confirm_password:
+            return Response(
+                {"error": "New password and confirmation do not match."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            user_id = force_str(urlsafe_base64_decode(uid))
+            user = User.objects.filter(pk=user_id, is_active=True).first()
+        except Exception:
+            user = None
+
+        if not user or not default_token_generator.check_token(user, token):
+            return Response({"error": self.INVALID_LINK_MSG}, status=status.HTTP_400_BAD_REQUEST)
+
+        pwd_err = _validate_strong_password(new_password, user=user)
+        if pwd_err:
+            return Response({"error": pwd_err}, status=status.HTTP_400_BAD_REQUEST)
+
+        with transaction.atomic():
+            user.set_password(new_password)
+            user.save(update_fields=["password"])
+            _revoke_user_sessions(user)
+
+        try:
+            AuditLog.objects.create(
+                user=user,
+                user_name=user.name,
+                action="Password Reset",
+                module="Authentication",
+                record=user.email,
+                description=f"User {user.name} ({user.email}) completed self-service password reset.",
+            )
+        except Exception:
+            pass
+
+        return Response(
+            {
+                "success": True,
+                "message": "Your password has been updated. Please sign in with your new password.",
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
 def sync_user_to_employee(user, raw_password=None, frontend_url=None, request_user=None, send_email=True):
     """
     Ensures an Employee record exists in apps.hr.models.Employee matching the User account,
@@ -683,6 +851,56 @@ class UserViewSet(viewsets.ModelViewSet):
             status=status.HTTP_200_OK,
         )
 
+    @action(detail=True, methods=["post"], url_path="send-reset-link")
+    def send_reset_link(self, request, pk=None):
+        """Admin-triggered password reset email dispatch that also revokes active sessions."""
+        from apps.hr.services.email_notifications import (
+            claim_password_reset_slot,
+            release_password_reset_slot,
+            send_password_reset_email,
+        )
+
+        target = self.get_object()
+        actor = request.user
+        if not getattr(actor, "is_superuser", False) and _user_exceeds_actor(target, actor):
+            raise PermissionDenied("You cannot reset the password of a superuser or higher-privilege account.")
+
+        email = (target.email or "").strip().lower()
+        if not email or "@" not in email:
+            return Response(
+                {"success": False, "error": "User does not have a valid email configured."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if not claim_password_reset_slot(email):
+            return Response(
+                {"success": False, "error": "Reset link was sent recently. Please wait 60 seconds."},
+                status=status.HTTP_429_TOO_MANY_REQUESTS,
+            )
+
+        uid = urlsafe_base64_encode(force_bytes(target.pk))
+        token = default_token_generator.make_token(target)
+        base_url = _resolve_safe_frontend_url(request)
+        reset_url = f"{base_url}/reset-password?uid={uid}&token={token}"
+
+        res = send_password_reset_email(user=target, reset_url=reset_url, request_user=actor)
+        if not res.get("success"):
+            release_password_reset_slot(email)
+            return Response(
+                {"success": False, "error": res.get("error") or "Failed to send password reset email via SMTP."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        _revoke_user_sessions(target)
+        return Response(
+            {
+                "success": True,
+                "recipient": email,
+                "message": f"Password reset link sent to {email} and active sessions terminated.",
+            },
+            status=status.HTTP_200_OK,
+        )
+
     @action(
         detail=False,
         methods=["get"],
@@ -850,13 +1068,45 @@ def get_default_setting_data(section: str) -> dict:
             "return_filing": "Monthly (GSTR-1 & 3B)",
             "einvoicing": "Enabled",
             "eway_bill": "Above ₹50,000",
-            "invoice_template": "Classic — navy header",
+            "invoice_template": "Classic — blue structured",
+            "billing_address": "",
+            "shipping_address": "",
             "bank_details": "Federal Bank · A/c 102100004821 · FDRL0001021",
-            "footer_note": f"Thank you for choosing {company_name}. Goods once printed cannot be returned except for printing defects.",
+            "bank_name": "",
+            "bank_account_number": "",
+            "bank_ifsc": "",
+            "bank_branch": "",
+            "upi_id": "",
+            "authorized_signatory_label": "Authorized Signatory",
+            "transport_field_5_label": "Field 5",
+            "default_paper_size": "A4",
+            "show_previous_balance_default": True,
+            "footer_note": f"Thanks for doing business with us!",
             "financial_year": "FY 2026-27 (Apr–Mar)",
             "books_begin_from": "2026-04-01",
             "currency": "INR — Indian Rupee (₹)",
             "number_format": "Indian (12,34,567.00)",
+        },
+        "hr": {
+            "late_deduction_enabled": True,
+            "late_grace_minutes": 5,
+            "late_deduction_mode": "per_minute",
+            "late_fixed_rate_per_minute": "5.00",
+            "auto_checkout_enabled": True,
+            "default_shift_end": "17:30",
+            "overtime_enabled": True,
+            "overtime_grace_minutes": 60,
+            "overtime_rate_mode": "multiplier",
+            "overtime_rate_multiplier": "1.50",
+            "overtime_fixed_hourly_rate": "100.00",
+            "clockin_mobile_only": False,
+            "sandwich_leave_enabled": False,
+            "sandwich_apply_weekly_off": True,
+            "sandwich_apply_holidays": True,
+            "weekly_off_days": ["Sunday"],
+            "own_vehicle_rate_per_km": "6.00",
+            "company_vehicle_rate_per_km": "0.00",
+            "role_salary_splits": {},
         },
         "sales": {
             "invoice_prefix": "INV-",
@@ -1246,7 +1496,7 @@ class AuditLogViewSet(TabularExportMixin, viewsets.ReadOnlyModelViewSet):
     def get_export_rows(self, queryset):
         return [
             [
-                log.created_at.strftime("%Y-%m-%d %H:%M") if log.created_at else "",
+                log.timestamp.strftime("%Y-%m-%d %H:%M") if log.timestamp else "",
                 log.user_name,
                 log.module,
                 log.action,
@@ -1361,7 +1611,7 @@ class NotificationViewSet(mixins.DestroyModelMixin, viewsets.ReadOnlyModelViewSe
                         user=None,
                         category="Low stock",
                         title=title,
-                        body=f"{ws.item.code} · {float(ws.quantity)} {ws.item.unit_of_measure} left at {ws.branch.name if ws.branch else 'Kalamassery'} (min {float(ws.item.min_stock_alert or 10)})",
+                        body=f"{ws.item.code} · {float(ws.quantity)} {ws.item.uom.code if getattr(ws.item, 'uom', None) else 'Nos'} left at {ws.branch.name if ws.branch else 'Warehouse'} (min {float(ws.item.min_stock_alert or 10)})",
                         link="/inventory/alerts",
                     )
                     created += 1
@@ -1450,7 +1700,7 @@ class NotificationViewSet(mixins.DestroyModelMixin, viewsets.ReadOnlyModelViewSe
         try:
             from apps.hr.models import LeaveRequest
 
-            pending_leaves = LeaveRequest.objects.filter(status="Pending").count()
+            pending_leaves = LeaveRequest.objects.filter(status__in=["Requested", "Pending"]).count()
             if pending_leaves > 0:
                 title = f"{pending_leaves} leave request{'s' if pending_leaves > 1 else ''} pending approval"
                 if not Notification.objects.filter(title=title, is_read=False).exists():
@@ -1460,6 +1710,30 @@ class NotificationViewSet(mixins.DestroyModelMixin, viewsets.ReadOnlyModelViewSe
                         title=title,
                         body="Employee leave applications awaiting manager approval",
                         link="/attendance/leave",
+                    )
+                    created += 1
+        except Exception:
+            pass
+
+        # 7. Due CRM Meetings & Follow-ups (today or overdue)
+        try:
+            from apps.sales.models import SalesFollowUp
+
+            today = timezone.localdate()
+            due_meetings = SalesFollowUp.objects.filter(
+                status="Scheduled",
+                scheduled_date__lte=today,
+            ).order_by("scheduled_date", "scheduled_time")[:5]
+            for fu in due_meetings:
+                time_part = f" at {fu.scheduled_time.strftime('%H:%M')}" if fu.scheduled_time else ""
+                title = f"{fu.follow_up_type} due: {fu.customer}"
+                if not Notification.objects.filter(title=title, is_read=False).exists():
+                    Notification.objects.create(
+                        user=None,
+                        category="Automation",
+                        title=title,
+                        body=f"{fu.code} scheduled on {fu.scheduled_date}{time_part} ({fu.assigned})",
+                        link="/crm/follow-ups",
                     )
                     created += 1
         except Exception:
@@ -1487,8 +1761,11 @@ class DashboardSummaryView(APIView):
         from apps.purchases.models import PurchaseBill
         from apps.sales.models import SalesInvoice
 
-        period = request.query_params.get("period", "month")
-        today = timezone.now().date()
+        period = (request.query_params.get("period") or "month").strip().lower()
+        month_param = (request.query_params.get("month") or "").strip()
+        from_param = (request.query_params.get("from_date") or "").strip()
+        to_param = (request.query_params.get("to_date") or "").strip()
+        today = timezone.localdate()
 
         user = request.user
         role_name = getattr(getattr(user, "role", None), "name", "")
@@ -1521,20 +1798,51 @@ class DashboardSummaryView(APIView):
                 }
             )
 
-        if period == "today":
+        import calendar as pycal
+        from django.utils.dateparse import parse_date
+
+        end_date = today
+        if month_param and len(month_param) == 7 and "-" in month_param:
+            try:
+                y_str, m_str = month_param.split("-", 1)
+                yr, mo = int(y_str), int(m_str)
+                _, last_d = pycal.monthrange(yr, mo)
+                start_date = date(yr, mo, 1)
+                end_date = date(yr, mo, last_d)
+                period = "month_pick"
+            except Exception:
+                start_date = today.replace(day=1)
+        elif period == "today":
             start_date = today
+            end_date = today
         elif period == "week":
-            start_date = today - timedelta(days=7)
+            start_date = today - timedelta(days=6)
+            end_date = today
+        elif period == "last_month":
+            first_this = today.replace(day=1)
+            last_prev = first_this - timedelta(days=1)
+            start_date = last_prev.replace(day=1)
+            end_date = last_prev
         elif period == "month":
             start_date = today.replace(day=1)
+            end_date = today
         elif period == "year":
             start_date = (
                 today.replace(month=4, day=1)
                 if today.month >= 4
                 else date(today.year - 1, 4, 1)
             )
+            end_date = today
+        elif period == "custom":
+            parsed_from = parse_date(from_param) if from_param else None
+            parsed_to = parse_date(to_param) if to_param else None
+            start_date = parsed_from or (today - timedelta(days=30))
+            end_date = parsed_to or today
+            if end_date < start_date:
+                start_date, end_date = end_date, start_date
         else:
             start_date = today - timedelta(days=30)
+            end_date = today
 
         # 1. Total Sales in period
         # Normal Mode never includes Non-GST bills in statutory / default KPIs.
@@ -1544,19 +1852,17 @@ class DashboardSummaryView(APIView):
             sales_qs = sales_qs.filter(is_non_gst=True)
         else:
             sales_qs = sales_qs.filter(is_non_gst=False)
+        period_sales_qs = sales_qs.filter(invoice_date__gte=start_date, invoice_date__lte=end_date)
         period_sales = (
-            sales_qs.filter(invoice_date__gte=start_date).aggregate(
-                total=Sum("total_amount")
-            )["total"]
+            period_sales_qs.aggregate(total=Sum("total_amount"))["total"]
             or Decimal("0.00")
         )
 
         # 2. Total Purchases in period
         purchases_qs = PurchaseBill.objects.exclude(stage__in=["Draft", "Cancelled"])
+        period_purchases_qs = purchases_qs.filter(bill_date__gte=start_date, bill_date__lte=end_date)
         period_purchases = (
-            purchases_qs.filter(bill_date__gte=start_date).aggregate(
-                total=Sum("total_amount")
-            )["total"]
+            period_purchases_qs.aggregate(total=Sum("total_amount"))["total"]
             or Decimal("0.00")
         )
 
@@ -1572,24 +1878,42 @@ class DashboardSummaryView(APIView):
             or Decimal("0.00")
         )
 
-        # 5. Cash & Bank Balances
-        cash_balance = (
-            CashAccount.objects.filter(is_active=True).aggregate(
-                total=Sum("gl_account__opening_balance")
-            )["total"]
-            or Decimal("0.00")
+        # 5. Cash & Bank Balances (live GL: opening + Posted debits - Posted credits)
+        from apps.finance.models import Account, JournalEntryLine
+
+        def _live_gl_group_balance(gl_ids: list[int], fallback_code: str) -> Decimal:
+            unique_ids = sorted(set(i for i in gl_ids if i))
+            if not unique_ids:
+                unique_ids = list(
+                    Account.objects.filter(code=fallback_code, is_active=True).values_list("id", flat=True)
+                )
+            if not unique_ids:
+                return Decimal("0.00")
+            opening = (
+                Account.objects.filter(id__in=unique_ids).aggregate(total=Sum("opening_balance"))["total"]
+                or Decimal("0.00")
+            )
+            agg = JournalEntryLine.objects.filter(
+                account_id__in=unique_ids,
+                journal_entry__status="Posted",
+            ).aggregate(dr=Sum("debit_amount"), cr=Sum("credit_amount"))
+            dr = agg["dr"] or Decimal("0.00")
+            cr = agg["cr"] or Decimal("0.00")
+            return opening + dr - cr
+
+        cash_gl_ids = list(
+            CashAccount.objects.filter(is_active=True).values_list("gl_account_id", flat=True)
         )
-        bank_balance = (
-            BankAccount.objects.filter(is_active=True).aggregate(
-                total=Sum("gl_account__opening_balance")
-            )["total"]
-            or Decimal("0.00")
+        bank_gl_ids = list(
+            BankAccount.objects.filter(is_active=True).values_list("gl_account_id", flat=True)
         )
+        cash_balance = _live_gl_group_balance(cash_gl_ids, "1110")
+        bank_balance = _live_gl_group_balance(bank_gl_ids, "1120")
 
         # 6. Net Profit
         net_profit = period_sales - period_purchases
 
-        # 7. Recent 5 Sales
+        # 7. Recent 5 Sales (within selected range)
         recent_sales = [
             {
                 "id": inv.code or f"INV-{inv.id}",
@@ -1598,12 +1922,12 @@ class DashboardSummaryView(APIView):
                 "total": float(inv.total_amount),
                 "status": inv.status,
             }
-            for inv in sales_qs.select_related("customer").order_by(
+            for inv in period_sales_qs.select_related("customer").order_by(
                 "-invoice_date", "-id"
             )[:5]
         ]
 
-        # 8. Recent 5 Purchases
+        # 8. Recent 5 Purchases (within selected range)
         recent_purchases = [
             {
                 "id": bill.code or bill.supplier_bill_no or f"BILL-{bill.id}",
@@ -1612,7 +1936,7 @@ class DashboardSummaryView(APIView):
                 "total": float(bill.total_amount),
                 "status": bill.payment_status,
             }
-            for bill in purchases_qs.select_related("supplier").order_by(
+            for bill in period_purchases_qs.select_related("supplier").order_by(
                 "-bill_date", "-id"
             )[:5]
         ]
@@ -1648,61 +1972,47 @@ class DashboardSummaryView(APIView):
                 for it in items_sample
             ]
 
-        # 10. Generate chart series for the requested period
-        if period == "today":
-            labels = [
-                "9am",
-                "10am",
-                "11am",
-                "12pm",
-                "1pm",
-                "2pm",
-                "3pm",
-                "4pm",
-                "5pm",
-                "6pm",
-            ]
-        elif period == "week":
-            labels = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
-        elif period == "year":
-            labels = [
-                "Apr",
-                "May",
-                "Jun",
-                "Jul",
-                "Aug",
-                "Sep",
-                "Oct",
-                "Nov",
-                "Dec",
-                "Jan",
-                "Feb",
-                "Mar",
-            ]
-        else:
-            labels = ["W1", "W2", "W3", "W4"]
-
-        count = len(labels)
-        base_sales = float(period_sales) / max(1, count)
-        base_purchases = float(period_purchases) / max(1, count)
+        # 10. Generate live chart series aggregated from actual Sales & Purchases in [start_date, end_date]
+        sales_rows_raw = list(period_sales_qs.values("invoice_date", "total_amount", "balance_amount"))
+        purch_rows_raw = list(period_purchases_qs.values("bill_date", "total_amount", "balance_amount"))
 
         series = []
-        for i, lbl in enumerate(labels):
-            s_val = round(base_sales * (0.85 + 0.3 * ((i % 3) / 3.0)))
-            p_val = round(base_purchases * (0.8 + 0.3 * (((i + 1) % 3) / 3.0)))
-            exp = round(p_val + s_val * 0.15)
-            series.append(
-                {
-                    "label": lbl,
-                    "sales": s_val,
-                    "purchase": p_val,
-                    "revenue": s_val,
-                    "expenses": exp,
-                    "profit": s_val - exp,
-                    "receivable": round(s_val * 0.25),
-                    "payable": round(p_val * 0.2),
-                }
-            )
+        if period == "year":
+            months_seq = []
+            cur_m = start_date.replace(day=1)
+            while cur_m <= end_date:
+                months_seq.append((cur_m.year, cur_m.month, cur_m.strftime("%b")))
+                next_m = cur_m.month + 1
+                cur_m = date(cur_m.year + (1 if next_m > 12 else 0), 1 if next_m > 12 else next_m, 1)
+            for yr, mo, lbl in months_seq:
+                s_val = sum(float(r["total_amount"] or 0) for r in sales_rows_raw if r["invoice_date"].year == yr and r["invoice_date"].month == mo)
+                p_val = sum(float(r["total_amount"] or 0) for r in purch_rows_raw if r["bill_date"].year == yr and r["bill_date"].month == mo)
+                rec_v = sum(float(r["balance_amount"] or 0) for r in sales_rows_raw if r["invoice_date"].year == yr and r["invoice_date"].month == mo)
+                pay_v = sum(float(r["balance_amount"] or 0) for r in purch_rows_raw if r["bill_date"].year == yr and r["bill_date"].month == mo)
+                series.append({"label": lbl, "sales": round(s_val), "purchase": round(p_val), "revenue": round(s_val), "expenses": round(p_val), "profit": round(s_val - p_val), "receivable": round(rec_v), "payable": round(pay_v)})
+        elif (end_date - start_date).days <= 14:
+            cur_d = start_date
+            while cur_d <= end_date:
+                s_val = sum(float(r["total_amount"] or 0) for r in sales_rows_raw if r["invoice_date"] == cur_d)
+                p_val = sum(float(r["total_amount"] or 0) for r in purch_rows_raw if r["bill_date"] == cur_d)
+                rec_v = sum(float(r["balance_amount"] or 0) for r in sales_rows_raw if r["invoice_date"] == cur_d)
+                pay_v = sum(float(r["balance_amount"] or 0) for r in purch_rows_raw if r["bill_date"] == cur_d)
+                series.append({"label": cur_d.strftime("%d %b"), "sales": round(s_val), "purchase": round(p_val), "revenue": round(s_val), "expenses": round(p_val), "profit": round(s_val - p_val), "receivable": round(rec_v), "payable": round(pay_v)})
+                cur_d += timedelta(days=1)
+        else:
+            # Split range into ~4-5 weekly buckets
+            cur_d = start_date
+            wk_idx = 1
+            while cur_d <= end_date:
+                wk_end = min(end_date, cur_d + timedelta(days=6))
+                lbl = f"{cur_d.day}-{wk_end.day} {wk_end.strftime('%b')}"
+                s_val = sum(float(r["total_amount"] or 0) for r in sales_rows_raw if cur_d <= r["invoice_date"] <= wk_end)
+                p_val = sum(float(r["total_amount"] or 0) for r in purch_rows_raw if cur_d <= r["bill_date"] <= wk_end)
+                rec_v = sum(float(r["balance_amount"] or 0) for r in sales_rows_raw if cur_d <= r["invoice_date"] <= wk_end)
+                pay_v = sum(float(r["balance_amount"] or 0) for r in purch_rows_raw if cur_d <= r["bill_date"] <= wk_end)
+                series.append({"label": lbl, "sales": round(s_val), "purchase": round(p_val), "revenue": round(s_val), "expenses": round(p_val), "profit": round(s_val - p_val), "receivable": round(rec_v), "payable": round(pay_v)})
+                cur_d = wk_end + timedelta(days=1)
+                wk_idx += 1
 
         # 10. Outstanding Invoices (Receivables ageing)
         outstanding_qs = sales_qs.filter(balance_amount__gt=0).select_related("customer").order_by("-invoice_date")[:5]
@@ -1869,6 +2179,7 @@ class TabularExportView(APIView):
         rows = data.get("rows") or []
         totals = data.get("totals")
         landscape_mode = data.get("landscape")
+        paper_size = str(data.get("paper") or "A4").strip().upper()
 
         if not isinstance(headers, list) or not headers or len(headers) > 40:
             return Response(
@@ -1896,9 +2207,259 @@ class TabularExportView(APIView):
                 filename_stem=filename,
                 totals=clean_totals,
                 landscape_mode=landscape_mode if isinstance(landscape_mode, bool) else None,
+                paper_size=paper_size,
             )
         except ValueError as exc:
             return Response({"error": {"message": str(exc)}}, status=status.HTTP_400_BAD_REQUEST)
+
+
+def handle_order_handover_request(request, *, sales_order=None, production_order=None):
+    """
+    Shared handler for GET/POST rich-text handover documentation on both
+    Sales Orders and Production Orders.
+    """
+    from apps.common.utils import sanitize_rich_html
+    from apps.core.models import OrderHandoverNote
+    from apps.core.serializers import OrderHandoverNoteSerializer
+
+    target = sales_order or production_order
+    entries_qs = (
+        OrderHandoverNote.objects.filter(sales_order=sales_order)
+        if sales_order is not None
+        else OrderHandoverNote.objects.filter(production_order=production_order)
+    )
+    if request.method == "GET":
+        return Response(
+            {
+                "handover_doc": target.handover_doc or "",
+                "entries": OrderHandoverNoteSerializer(entries_qs, many=True).data,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+    # POST: optionally update pinned handover_doc and/or append chronological note entry
+    if "handover_doc" in request.data:
+        target.handover_doc = sanitize_rich_html(request.data.get("handover_doc"))
+        target.save(update_fields=["handover_doc", "updated_at"])
+
+    note_raw = request.data.get("note_html")
+    stage = str(request.data.get("stage") or "Design").strip()
+    valid_stages = {c[0] for c in OrderHandoverNote.STAGE_CHOICES}
+    if stage not in valid_stages:
+        stage = "Design"
+
+    created_entry = None
+    cleaned_note = sanitize_rich_html(note_raw) if note_raw else ""
+    if cleaned_note:
+        author_name = (
+            getattr(request.user, "name", "")
+            or getattr(request.user, "email", "")
+            or "Staff"
+        )
+        created_entry = OrderHandoverNote.objects.create(
+            sales_order=sales_order,
+            production_order=production_order,
+            stage=stage,
+            note_html=cleaned_note,
+            author=request.user if request.user.is_authenticated else None,
+            author_name=author_name,
+        )
+
+    if not created_entry and "handover_doc" not in request.data:
+        return Response(
+            {"error": "Provide handover_doc or a non-empty note_html."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    return Response(
+        {
+            "success": True,
+            "handover_doc": target.handover_doc or "",
+            "entry": OrderHandoverNoteSerializer(created_entry).data if created_entry else None,
+            "entries": OrderHandoverNoteSerializer(entries_qs, many=True).data,
+        },
+        status=status.HTTP_201_CREATED if created_entry else status.HTTP_200_OK,
+    )
+
+
+def _user_has_perm(user, module: str, action: str) -> bool:
+    if not user or not user.is_authenticated:
+        return False
+    if getattr(user, "is_superuser", False):
+        return True
+    role = getattr(user, "role", None)
+    if not role or not isinstance(getattr(role, "matrix", None), dict):
+        return False
+    return bool(role.matrix.get(module, {}).get(action))
+
+
+class OrderTrackerView(APIView):
+    """
+    Centralized live order status feed combining Sales Orders, linked Production Orders,
+    and handover summaries for the topbar/dashboard Order Status Tracker.
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        from apps.manufacturing.models import ProductionOrder
+        from apps.sales.models import SalesOrder
+
+        can_view_sales = _user_has_perm(request.user, "Sales", "View")
+        can_view_mfg = _user_has_perm(request.user, "Manufacturing", "View")
+        if not can_view_sales and not can_view_mfg:
+            return Response({"results": [], "counts": {}}, status=status.HTTP_200_OK)
+
+        can_edit_sales = _user_has_perm(request.user, "Sales", "Edit")
+        can_edit_mfg = _user_has_perm(request.user, "Manufacturing", "Edit")
+        include_done = str(request.query_params.get("include_done") or "").lower() in ("1", "true")
+
+        results = []
+
+        if can_view_sales:
+            so_qs = SalesOrder.objects.select_related("customer").prefetch_related(
+                "production_orders", "handover_entries"
+            )
+            if not include_done:
+                so_qs = so_qs.exclude(status="Cancelled")
+            for so in so_qs.order_by("-order_date", "-id")[:100]:
+                linked_pos = list(so.production_orders.all())
+                latest = so.handover_entries.first()
+                results.append(
+                    {
+                        "uid": f"SO-{so.id}",
+                        "kind": "sales_order",
+                        "id": so.id,
+                        "code": so.code,
+                        "customer_name": so.customer.name if so.customer else "Customer",
+                        "date": str(so.order_date),
+                        "due_date": str(so.delivery_date or ""),
+                        "total_amount": float(so.total_amount or 0),
+                        "status": so.status,
+                        "has_handover_doc": bool((so.handover_doc or "").strip()),
+                        "latest_handover": (
+                            {
+                                "stage": latest.stage,
+                                "author_name": latest.author_name,
+                                "created_at": latest.created_at.isoformat() if latest.created_at else None,
+                            }
+                            if latest
+                            else None
+                        ),
+                        "linked_production": [
+                            {"id": po.id, "code": po.code, "status": po.status, "product_name": po.product.name}
+                            for po in linked_pos[:5]
+                        ],
+                        "can_edit": can_edit_sales,
+                        "route": "/sales/orders",
+                        "allowed_statuses": ["Confirmed", "In production", "Ready to dispatch", "Delivered", "Invoiced", "Cancelled"],
+                    }
+                )
+
+        if can_view_mfg:
+            po_qs = ProductionOrder.objects.select_related("product", "customer", "sales_order").prefetch_related(
+                "handover_entries"
+            )
+            if can_view_sales:
+                po_qs = po_qs.filter(sales_order__isnull=True)
+            if not include_done:
+                po_qs = po_qs.exclude(status="Cancelled")
+            for po in po_qs.order_by("-order_date", "-id")[:60]:
+                latest = po.handover_entries.first()
+                allowed = {
+                    "Draft": ["Draft", "Planned", "Cancelled"],
+                    "Planned": ["Draft", "Planned", "In Production", "Cancelled"],
+                    "In Production": ["In Production", "Completed", "Cancelled"],
+                    "Completed": ["Completed"],
+                    "Cancelled": ["Cancelled"],
+                }.get(po.status, [po.status])
+                results.append(
+                    {
+                        "uid": f"MO-{po.id}",
+                        "kind": "production_order",
+                        "id": po.id,
+                        "code": po.code,
+                        "customer_name": (po.customer.name if po.customer else po.purpose_notes or po.product.name),
+                        "date": str(po.order_date),
+                        "due_date": "",
+                        "total_amount": float(po.planned_quantity or 0),
+                        "status": po.status,
+                        "has_handover_doc": bool((po.handover_doc or "").strip()),
+                        "latest_handover": (
+                            {
+                                "stage": latest.stage,
+                                "author_name": latest.author_name,
+                                "created_at": latest.created_at.isoformat() if latest.created_at else None,
+                            }
+                            if latest
+                            else None
+                        ),
+                        "linked_production": [
+                            {"id": po.id, "code": po.code, "status": po.status, "product_name": po.product.name}
+                        ],
+                        "can_edit": can_edit_mfg,
+                        "route": "/manufacturing/orders",
+                        "allowed_statuses": allowed,
+                    }
+                )
+
+        return Response({"results": results}, status=status.HTTP_200_OK)
+
+
+class OrderTrackerStatusUpdateView(APIView):
+    """
+    Updates a Sales Order or Production Order status directly from the Order Tracker
+    while enforcing strict Sales/Manufacturing Edit RBAC permissions.
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        from apps.manufacturing.models import ProductionOrder
+        from apps.manufacturing.serializers import ProductionOrderSerializer
+        from apps.sales.models import SalesOrder
+        from apps.sales.services.order_fulfillment import convert_sales_order_to_invoice
+
+        kind = str(request.data.get("kind") or "").strip()
+        obj_id = request.data.get("id")
+        next_status = str(request.data.get("status") or "").strip()
+
+        if kind == "sales_order":
+            if not _user_has_perm(request.user, "Sales", "Edit"):
+                raise PermissionDenied("You do not have Edit permission for Sales.")
+            so = SalesOrder.objects.filter(pk=obj_id).first()
+            if not so:
+                return Response({"error": "Sales order not found."}, status=status.HTTP_404_NOT_FOUND)
+            valid = {c[0] for c in SalesOrder.STATUS_CHOICES}
+            if next_status not in valid:
+                return Response({"error": f"Invalid status '{next_status}'."}, status=status.HTTP_400_BAD_REQUEST)
+            prev_status = so.status
+            so.status = next_status
+            so.save(update_fields=["status", "updated_at"])
+            if prev_status != "Delivered" and next_status == "Delivered":
+                try:
+                    convert_sales_order_to_invoice(so, request_user=request.user)
+                except Exception as exc:
+                    logger.warning("Order tracker delivery auto-invoice trigger failed: %s", exc)
+            return Response({"success": True, "kind": kind, "id": so.id, "status": so.status}, status=status.HTTP_200_OK)
+
+        if kind == "production_order":
+            if not _user_has_perm(request.user, "Manufacturing", "Edit"):
+                raise PermissionDenied("You do not have Edit permission for Manufacturing.")
+            po = ProductionOrder.objects.filter(pk=obj_id).first()
+            if not po:
+                return Response({"error": "Production order not found."}, status=status.HTTP_404_NOT_FOUND)
+            if next_status == "Completed":
+                return Response(
+                    {"error": "Complete production batches from Production Orders to record actual output & reserve boxes."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            ser = ProductionOrderSerializer(po, data={"status": next_status}, partial=True, context={"request": request})
+            ser.is_valid(raise_exception=True)
+            ser.save()
+            return Response({"success": True, "kind": kind, "id": po.id, "status": next_status}, status=status.HTTP_200_OK)
+
+        return Response({"error": "Unsupported order kind."}, status=status.HTTP_400_BAD_REQUEST)
 
 
 

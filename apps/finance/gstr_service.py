@@ -14,8 +14,8 @@ from django.conf import settings
 from django.utils import timezone
 from django.core.mail import EmailMultiAlternatives
 from apps.common.utils import sanitize_csv_cell
-from apps.sales.models import SalesInvoice
-from apps.purchases.models import PurchaseBill
+from apps.sales.models import CreditNote, SalesInvoice, SalesReturn
+from apps.purchases.models import PurchaseBill, PurchaseReturn
 from apps.core.models import AuditLog, SystemSetting
 
 logger = logging.getLogger(__name__)
@@ -57,17 +57,17 @@ def compile_monthly_gst_data(year=None, month=None):
     """
     start_date, end_date, period_label, year, month = get_gst_period_dates(year, month)
 
-    # Non-GST bills are never included in statutory GST returns.
+    # Non-GST and Cancelled bills are never included in statutory GST returns.
     sales_qs = SalesInvoice.objects.filter(
         invoice_date__gte=start_date,
         invoice_date__lte=end_date,
         is_non_gst=False,
-    ).exclude(status="Draft").select_related("customer", "branch")
+    ).exclude(status__in=["Draft", "Cancelled"]).select_related("customer", "branch")
 
     purchases_qs = PurchaseBill.objects.filter(
         bill_date__gte=start_date,
         bill_date__lte=end_date,
-    ).exclude(stage="Draft").select_related("supplier", "branch")
+    ).exclude(stage__in=["Draft", "Cancelled"]).select_related("supplier", "branch")
 
     # Sales Aggregates (Outward Supplies / GSTR-1)
     outward_taxable = Decimal("0.00")
@@ -137,6 +137,91 @@ def compile_monthly_gst_data(year=None, month=None):
             "total_tax": tax,
             "total_amount": bill.total_amount or Decimal("0.00"),
         })
+
+    # Approved Sales Returns & Standalone Credit Notes reduce outward GST liability
+    sales_returns_qs = (
+        SalesReturn.objects.filter(
+            return_date__gte=start_date,
+            return_date__lte=end_date,
+            status="Approved",
+            invoice__is_non_gst=False,
+        )
+        .select_related("invoice")
+        .prefetch_related("lines")
+    )
+    for sr in sales_returns_qs:
+        sr_total = sr.total_amount or Decimal("0.00")
+        sr_tax = sum((ln.tax_amount or Decimal("0.00") for ln in sr.lines.all()), Decimal("0.00"))
+        sr_taxable = max(Decimal("0.00"), sr_total - sr_tax)
+        is_inter = (getattr(sr.invoice, "igst_amount", Decimal("0.00")) or Decimal("0.00")) > Decimal("0.00")
+        outward_taxable -= sr_taxable
+        outward_total_tax -= sr_tax
+        if is_inter:
+            outward_igst -= sr_tax
+        else:
+            half_tax = (sr_tax / Decimal("2")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            outward_cgst -= half_tax
+            outward_sgst -= (sr_tax - half_tax)
+
+    standalone_cns = CreditNote.objects.filter(
+        note_date__gte=start_date,
+        note_date__lte=end_date,
+        sales_return__isnull=True,
+        status__in=["Adjusted", "Refunded"],
+    ).select_related("invoice")
+    for cn in standalone_cns:
+        if cn.invoice and cn.invoice.is_non_gst:
+            continue
+        cn_amt = cn.amount or Decimal("0.00")
+        cn_tax = Decimal("0.00")
+        if cn.invoice and (cn.invoice.total_amount or Decimal("0.00")) > Decimal("0.00") and (cn.invoice.tax_amount or Decimal("0.00")) > Decimal("0.00"):
+            cn_tax = (cn_amt * cn.invoice.tax_amount / cn.invoice.total_amount).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            cn_tax = min(cn_tax, cn_amt)
+        cn_taxable = max(Decimal("0.00"), cn_amt - cn_tax)
+        is_inter = (getattr(cn.invoice, "igst_amount", Decimal("0.00")) or Decimal("0.00")) > Decimal("0.00") if cn.invoice else False
+        outward_taxable -= cn_taxable
+        outward_total_tax -= cn_tax
+        if is_inter:
+            outward_igst -= cn_tax
+        else:
+            half_tax = (cn_tax / Decimal("2")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            outward_cgst -= half_tax
+            outward_sgst -= (cn_tax - half_tax)
+
+    # Approved Purchase Returns / Debit Notes reduce eligible ITC (GSTR-2B)
+    purchase_returns_qs = (
+        PurchaseReturn.objects.filter(
+            return_date__gte=start_date,
+            return_date__lte=end_date,
+            status__in=["Approved", "Debit note issued"],
+        )
+        .select_related("bill")
+        .prefetch_related("lines")
+    )
+    for pr in purchase_returns_qs:
+        pr_total = pr.total_amount or Decimal("0.00")
+        pr_tax = sum((ln.tax_amount or Decimal("0.00") for ln in pr.lines.all()), Decimal("0.00"))
+        pr_taxable = max(Decimal("0.00"), pr_total - pr_tax)
+        is_inter = (getattr(pr.bill, "igst_amount", Decimal("0.00")) or Decimal("0.00")) > Decimal("0.00")
+        inward_taxable -= pr_taxable
+        inward_total_tax -= pr_tax
+        if is_inter:
+            inward_igst -= pr_tax
+        else:
+            half_tax = (pr_tax / Decimal("2")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            inward_cgst -= half_tax
+            inward_sgst -= (pr_tax - half_tax)
+
+    outward_taxable = max(Decimal("0.00"), outward_taxable)
+    outward_cgst = max(Decimal("0.00"), outward_cgst)
+    outward_sgst = max(Decimal("0.00"), outward_sgst)
+    outward_igst = max(Decimal("0.00"), outward_igst)
+    outward_total_tax = max(Decimal("0.00"), outward_total_tax)
+    inward_taxable = max(Decimal("0.00"), inward_taxable)
+    inward_cgst = max(Decimal("0.00"), inward_cgst)
+    inward_sgst = max(Decimal("0.00"), inward_sgst)
+    inward_igst = max(Decimal("0.00"), inward_igst)
+    inward_total_tax = max(Decimal("0.00"), inward_total_tax)
 
     net_payable = max(Decimal("0.00"), outward_total_tax - inward_total_tax)
 

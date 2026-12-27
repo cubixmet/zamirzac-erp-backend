@@ -4,8 +4,13 @@ Conforms strictly to frontend contracts in src/data/hr.ts and ERP RBAC matrix.
 """
 
 from decimal import Decimal
+import calendar
+import csv
+import datetime as dt
+import io
 from django.db import connection, transaction
 from django.db.models import Q, Sum
+from django.http import HttpResponse
 from django.utils import timezone
 from django.utils.dateparse import parse_date
 from typing import Any, cast
@@ -15,14 +20,16 @@ from rest_framework.exceptions import NotFound, ValidationError
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.request import Request
 from rest_framework.response import Response
+from rest_framework.views import APIView
 
 import hashlib
+import re
 import secrets
 import string
 from apps.common.exports import TabularExportMixin, build_document_pdf_response, fmt_inr_pdf
 from apps.common.permissions import HasERPModulePermission
 from apps.common.utils import haversine_distance_meters
-from apps.core.models import Branch, Role, User, UserManager
+from apps.core.models import Branch, Role, SystemSetting, User, UserManager
 from apps.hr.services.email_notifications import (
     claim_welcome_email_slot,
     release_welcome_email_slot,
@@ -35,6 +42,8 @@ from apps.hr.models import (
     Department,
     Designation,
     Employee,
+    ExpenseClaim,
+    Holiday,
     LeaveRequest,
     LeaveType,
     PayrollRun,
@@ -49,12 +58,16 @@ from apps.hr.serializers import (
     DepartmentSerializer,
     DesignationSerializer,
     EmployeeSerializer,
+    ExpenseClaimSerializer,
+    HolidaySerializer,
     LeaveRequestSerializer,
     LeaveTypeSerializer,
     PayrollRunSerializer,
     PayrollSlipSerializer,
     SalaryRevisionSerializer,
     TravelClaimSerializer,
+    compute_role_salary_split,
+    get_hr_policy_data,
     validate_and_decode_selfie,
 )
 
@@ -103,6 +116,71 @@ def _is_same_employee(user: Any, employee: Employee | None) -> bool:
     return bool(u_name and e_name and u_name == e_name)
 
 
+def _is_mobile_user_agent(request: Request) -> bool:
+    """Detect whether the HTTP request originates from a real mobile phone/tablet rather than a desktop/laptop OS."""
+    platform_hint = str(request.META.get("HTTP_SEC_CH_UA_PLATFORM", "") or "").strip().strip('"').lower()
+    mobile_hint = str(request.META.get("HTTP_SEC_CH_UA_MOBILE", "") or "").strip()
+    if platform_hint in {"windows", "macos", "mac os x", "chrome os", "chromium os"}:
+        return False
+    if platform_hint == "linux" and mobile_hint == "?0":
+        return False
+    ua = str(request.META.get("HTTP_USER_AGENT", "") or "")
+    if not re.search(r"android|iphone|ipad|ipod|mobile|blackberry|iemobile|opera mini", ua, re.I):
+        return False
+    if mobile_hint == "?0" and not re.search(r"android|iphone|ipad|ipod", ua, re.I):
+        return False
+    return True
+
+
+def _parse_hhmm_minutes(time_str: str | None) -> int | None:
+    """Convert 'HH:MM' string into minutes since midnight."""
+    if not time_str or ":" not in str(time_str):
+        return None
+    try:
+        parts = str(time_str).strip().split(":")[:2]
+        h, m = int(parts[0]), int(parts[1])
+        if 0 <= h <= 23 and 0 <= m <= 59:
+            return h * 60 + m
+    except Exception:
+        pass
+    return None
+
+
+def _apply_auto_checkout_if_due(records, policy: dict, now_dt=None) -> None:
+    """
+    Close open shifts automatically once default shift_end (e.g. 17:30) has passed.
+    Runs lazily on attendance list/today/punch & payroll runs so Celery is not required.
+    """
+    if not policy.get("auto_checkout_enabled", True):
+        return
+    if now_dt is None:
+        now_dt = timezone.localtime()
+    today_date = now_dt.date()
+    now_mins = now_dt.hour * 60 + now_dt.minute
+    policy_end = str(policy.get("default_shift_end") or "17:30").strip()
+
+    for rec in records:
+        if not rec or not rec.check_in or rec.check_in in ("", "—"):
+            continue
+        if rec.check_out and rec.check_out not in ("", "—"):
+            continue
+        shift_end_str = policy_end or (getattr(rec.employee, "shift_end", "") or "17:30").strip()
+        end_mins = _parse_hhmm_minutes(shift_end_str)
+        in_mins = _parse_hhmm_minutes(rec.check_in)
+        if end_mins is None or in_mins is None:
+            continue
+        is_due = (rec.date < today_date) or (rec.date == today_date and now_mins >= end_mins)
+        if not is_due:
+            continue
+        # Only clamp to shift_end if employee checked in at or before shift_end
+        close_mins = end_mins if end_mins >= in_mins else in_mins
+        close_str = f"{close_mins // 60:02d}:{close_mins % 60:02d}"
+        rec.check_out = close_str
+        rec.auto_clocked_out = True
+        rec.hours_worked = round(Decimal(max(0, close_mins - in_mins)) / Decimal("60.00"), 2)
+        rec.save(update_fields=["check_out", "auto_clocked_out", "hours_worked", "updated_at"])
+
+
 def _acquire_payroll_month_lock(code: str) -> None:
     """Acquire a transaction-scoped PostgreSQL advisory lock for uncreated payroll runs."""
     if connection.vendor == "postgresql":
@@ -123,6 +201,94 @@ def _filter_by_safe_date(qs, date_val: Any):
     if not parsed_date:
         return qs.none()
     return qs.filter(date=parsed_date)
+
+
+def _parse_payroll_year_month(month_str: str | None) -> tuple[int, int]:
+    """Parse human-readable month strings like 'December 2026' or '2026-12' into (year, month)."""
+    month_names = {
+        "january": 1, "jan": 1, "february": 2, "feb": 2, "march": 3, "mar": 3,
+        "april": 4, "apr": 4, "may": 5, "june": 6, "jun": 6, "july": 7, "jul": 7,
+        "august": 8, "aug": 8, "september": 9, "sep": 9, "october": 10, "oct": 10,
+        "november": 11, "nov": 11, "december": 12, "dec": 12,
+    }
+    now = timezone.now()
+    year = now.year
+    month_num = now.month
+    if not month_str:
+        return year, month_num
+    text = str(month_str).strip().lower()
+    if "-" in text and len(text.split("-")) >= 2:
+        bits = text.split("-")
+        if bits[0].isdigit() and len(bits[0]) == 4 and bits[1].isdigit():
+            y, m = int(bits[0]), int(bits[1])
+            if 1 <= m <= 12:
+                return y, m
+    for p in text.split():
+        if p.isdigit() and len(p) == 4:
+            year = int(p)
+        elif p in month_names:
+            month_num = month_names[p]
+    return year, month_num
+
+
+def _sync_draft_slip_additions(employee: Employee, ref_date: dt.date) -> None:
+    """Recompute travel allowance & expense reimbursement on a matching Draft PayrollSlip."""
+    year, month_num = ref_date.year, ref_date.month
+    month_end = dt.date(year, month_num, calendar.monthrange(year, month_num)[1])
+    abbr = ref_date.strftime("%b %Y")
+    full = ref_date.strftime("%B %Y")
+    slip = (
+        PayrollSlip.objects.select_for_update()
+        .select_related("payroll_run")
+        .filter(
+            employee=employee,
+            payroll_run__status="Draft",
+        )
+        .filter(Q(month__icontains=abbr) | Q(month__icontains=full) | Q(payroll_run__code=f"PR-{year}-{month_num:02d}"))
+        .first()
+    )
+    if not slip:
+        return
+
+    total_ta = TravelClaim.objects.filter(
+        employee=employee,
+        claim_date__year=year,
+        claim_date__month=month_num,
+        status__in=["Approved", "Paid"],
+    ).aggregate(total=Sum("allowance"))["total"] or Decimal("0.00")
+
+    total_reimb = ExpenseClaim.objects.filter(
+        Q(employee=employee, status="Approved", payroll_run__isnull=True, expense_date__lte=month_end)
+        | Q(employee=employee, payroll_run=slip.payroll_run, status__in=["Approved", "Paid"])
+    ).aggregate(total=Sum("amount"))["total"] or Decimal("0.00")
+
+    slip.ta = total_ta
+    slip.reimbursement = total_reimb
+    slip.gross = (
+        (slip.basic or Decimal("0.00"))
+        + (slip.role_allowance or Decimal("0.00"))
+        + (slip.hra or Decimal("0.00"))
+        + (slip.conveyance or Decimal("0.00"))
+        + (slip.special or Decimal("0.00"))
+        + (slip.overtime or Decimal("0.00"))
+        + slip.ta
+        + slip.reimbursement
+        + (slip.adjust or Decimal("0.00"))
+    )
+    slip.net = max(Decimal("0.00"), slip.gross - (slip.deductions or Decimal("0.00")))
+    slip.save(update_fields=["ta", "reimbursement", "gross", "net", "updated_at"])
+
+    if slip.payroll_run_id:
+        agg = PayrollSlip.objects.filter(payroll_run_id=slip.payroll_run_id).aggregate(
+            g=Sum("gross"),
+            d=Sum("deductions"),
+            n=Sum("net"),
+        )
+        PayrollRun.objects.filter(pk=slip.payroll_run_id).update(
+            gross_amount=agg["g"] or Decimal("0.00"),
+            deductions_amount=agg["d"] or Decimal("0.00"),
+            net_amount=agg["n"] or Decimal("0.00"),
+        )
 
 
 class HRModelViewSet(viewsets.ModelViewSet):
@@ -271,6 +437,14 @@ class EmployeeViewSet(TabularExportMixin, HRModelViewSet):
         headers = self.get_success_headers(serializer.data)
         return Response(serializer.data, status=status.HTTP_201_CREATED, headers=headers)
 
+    def perform_create(self, serializer):
+        if not _can_approve_expenses(self.request.user):
+            user_emp = get_user_employee(self.request.user)
+            if user_emp:
+                serializer.save(employee=user_emp)
+                return
+        serializer.save()
+
     def perform_update(self, serializer):
         old_gross = Decimal(str(serializer.instance.gross_salary or "0.00"))
         old_components = (
@@ -349,10 +523,16 @@ class EmployeeViewSet(TabularExportMixin, HRModelViewSet):
             return val.quantize(Decimal("0.01"))
 
         basic = _parse_non_neg("basic_salary", employee.basic_salary)
+        role_alw = _parse_non_neg("role_allowance", employee.role_allowance)
         hra = _parse_non_neg("hra", employee.hra)
         conveyance = _parse_non_neg("conveyance", employee.conveyance)
         special = _parse_non_neg("special_allowance", employee.special_allowance)
-        gross = (basic + hra + conveyance + special).quantize(Decimal("0.01"))
+        if payload.get("auto_split") and payload.get("gross_salary") is not None:
+            target_gross = _parse_non_neg("gross_salary", employee.gross_salary)
+            other = hra + conveyance + special
+            base_pool = max(Decimal("0.00"), target_gross - other)
+            basic, role_alw, _ = compute_role_salary_split(base_pool, designation=employee.designation)
+        gross = (basic + role_alw + hra + conveyance + special).quantize(Decimal("0.01"))
 
         def _parse_bool(key, fallback):
             if key not in payload:
@@ -371,6 +551,7 @@ class EmployeeViewSet(TabularExportMixin, HRModelViewSet):
             old_gross = Decimal(str(locked.gross_salary or "0.00"))
             changed = (
                 basic != locked.basic_salary
+                or role_alw != locked.role_allowance
                 or hra != locked.hra
                 or conveyance != locked.conveyance
                 or special != locked.special_allowance
@@ -378,6 +559,7 @@ class EmployeeViewSet(TabularExportMixin, HRModelViewSet):
                 or esi_app != locked.esi_applicable
             )
             locked.basic_salary = basic
+            locked.role_allowance = role_alw
             locked.hra = hra
             locked.conveyance = conveyance
             locked.special_allowance = special
@@ -387,6 +569,7 @@ class EmployeeViewSet(TabularExportMixin, HRModelViewSet):
             locked.save(
                 update_fields=[
                     "basic_salary",
+                    "role_allowance",
                     "hra",
                     "conveyance",
                     "special_allowance",
@@ -533,10 +716,22 @@ class AttendanceRecordViewSet(TabularExportMixin, HRModelViewSet):
                 qs = qs.filter(employee__code__iexact=emp)
         return qs
 
+    def list(self, request, *args, **kwargs):
+        policy = get_hr_policy_data()
+        if policy.get("auto_checkout_enabled", True):
+            open_recs = list(
+                self.filter_queryset(self.get_queryset())
+                .filter(Q(check_out="") | Q(check_out="—"))
+                .select_related("employee")[:200]
+            )
+            if open_recs:
+                _apply_auto_checkout_if_due(open_recs, policy)
+        return super().list(request, *args, **kwargs)
+
     @action(detail=False, methods=["get"], url_path="today")
     def today(self, request):
         """
-        Returns today's attendance status, active branch geofence, and employee details
+        Returns today's attendance status, active branch geofence, policy, and overtime state
         for the currently authenticated user.
         """
         user = request.user
@@ -554,10 +749,33 @@ class AttendanceRecordViewSet(TabularExportMixin, HRModelViewSet):
             or Branch.objects.filter(is_active=True).first()
         )
 
-        today_date = timezone.localdate()
+        policy = get_hr_policy_data()
+        now_dt = timezone.localtime()
+        today_date = now_dt.date()
         record = None
         if employee:
-            record = AttendanceRecord.objects.filter(employee=employee, date=today_date).first()
+            record = AttendanceRecord.objects.select_related("employee").filter(employee=employee, date=today_date).first()
+            if record:
+                _apply_auto_checkout_if_due([record], policy, now_dt=now_dt)
+
+        ot_grace = int(policy.get("overtime_grace_minutes") or 60)
+        ot_enabled = bool(policy.get("overtime_enabled", True))
+        ot_eligible = False
+        ot_state = "none"  # none | eligible | active | completed | expired
+        if record and record.check_out and record.check_out not in ("", "—"):
+            if record.ot_check_out and record.ot_check_out not in ("", "—"):
+                ot_state = "completed"
+            elif record.ot_check_in and record.ot_check_in not in ("", "—"):
+                ot_state = "active"
+                ot_eligible = True
+            elif ot_enabled:
+                ref_mins = _parse_hhmm_minutes(record.check_out)
+                now_mins = now_dt.hour * 60 + now_dt.minute
+                if ref_mins is not None and 0 <= (now_mins - ref_mins) <= ot_grace:
+                    ot_eligible = True
+                    ot_state = "eligible"
+                else:
+                    ot_state = "expired"
 
         return Response(
             {
@@ -574,7 +792,17 @@ class AttendanceRecordViewSet(TabularExportMixin, HRModelViewSet):
                 }
                 if branch
                 else None,
-                "server_time": timezone.localtime().strftime("%H:%M:%S"),
+                "policy": {
+                    "auto_checkout_enabled": bool(policy.get("auto_checkout_enabled", True)),
+                    "default_shift_end": str(policy.get("default_shift_end") or "17:30"),
+                    "overtime_enabled": ot_enabled,
+                    "overtime_grace_minutes": ot_grace,
+                    "clockin_mobile_only": bool(policy.get("clockin_mobile_only", False)),
+                },
+                "is_mobile_device": _is_mobile_user_agent(request),
+                "ot_eligible": ot_eligible,
+                "ot_state": ot_state,
+                "server_time": now_dt.strftime("%H:%M:%S"),
             },
             status=status.HTTP_200_OK,
         )
@@ -582,12 +810,25 @@ class AttendanceRecordViewSet(TabularExportMixin, HRModelViewSet):
     @action(detail=False, methods=["post"], url_path="punch")
     def punch(self, request):
         """
-        Records daily mobile/web employee attendance punch validated against
-        the branch physical geofence (150m radius).
+        Records daily mobile/web employee attendance punch & overtime punch validated against
+        device policy and branch physical geofence.
         """
         serializer = AttendancePunchSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         data = cast(dict[str, Any], serializer.validated_data)
+
+        policy = get_hr_policy_data()
+        if policy.get("clockin_mobile_only", False) and not _is_mobile_user_agent(request):
+            return Response(
+                {
+                    "success": False,
+                    "error": {
+                        "code": "MOBILE_DEVICE_REQUIRED",
+                        "message": "Attendance clock-in is restricted to mobile phones only by company policy. Open on your mobile phone inside the office.",
+                    },
+                },
+                status=status.HTTP_403_FORBIDDEN,
+            )
 
         user = request.user
         employee_id = data.get("employee_id")
@@ -678,16 +919,42 @@ class AttendanceRecordViewSet(TabularExportMixin, HRModelViewSet):
                 filename_prefix=f"selfie_{employee.code}_{today}_{now_time_str.replace(':', '')}",
             )
 
+        grace_mins = int(policy.get("late_grace_minutes") or 5)
+        punch_action = data.get("action") or "auto"
+
         with transaction.atomic():
             record = (
                 AttendanceRecord.objects.select_for_update()
                 .filter(employee=employee, date=today)
                 .first()
             )
+            if record:
+                _apply_auto_checkout_if_due([record], policy, now_dt=now_dt)
 
             if not record:
-                # Check-in
-                status_val = "Late" if now_time_str > "09:30" else "Present"
+                if punch_action in ("ot_in", "ot_out"):
+                    return Response(
+                        {
+                            "success": False,
+                            "error": {
+                                "code": "NO_SHIFT_CHECKIN",
+                                "message": "Please clock in for your regular shift before starting Overtime.",
+                            },
+                        },
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                # Check-in: compute late_minutes against Employee.shift_start + configured grace
+                shift_start_str = (employee.shift_start or "09:30").strip()
+                late_mins = 0
+                try:
+                    sh_h, sh_m = [int(p) for p in shift_start_str.split(":")[:2]]
+                    nw_h, nw_m = [int(p) for p in now_time_str.split(":")[:2]]
+                    diff = (nw_h * 60 + nw_m) - (sh_h * 60 + sh_m)
+                    if diff > grace_mins:
+                        late_mins = diff
+                except Exception:
+                    late_mins = 0
+                status_val = "Late" if late_mins > 0 else "Present"
                 loc_label = f"{branch.name} (Verified GPS)" if dist is not None else branch.name
                 record = AttendanceRecord.objects.create(
                     employee=employee,
@@ -695,6 +962,7 @@ class AttendanceRecordViewSet(TabularExportMixin, HRModelViewSet):
                     status=status_val,
                     check_in=now_time_str,
                     check_out="—",
+                    late_minutes=late_mins,
                     location=loc_label,
                     latitude=data.get("latitude"),
                     longitude=data.get("longitude"),
@@ -703,8 +971,18 @@ class AttendanceRecordViewSet(TabularExportMixin, HRModelViewSet):
                 if selfie_file:
                     record.selfie.save(selfie_file.name or f"selfie_{record.pk}.jpg", selfie_file, save=True)
                 action_taken = "Check-in"
-            else:
-                # Check-out or update check-out
+            elif not record.check_out or record.check_out in ("", "—"):
+                if punch_action in ("ot_in", "ot_out"):
+                    return Response(
+                        {
+                            "success": False,
+                            "error": {
+                                "code": "SHIFT_NOT_CLOSED",
+                                "message": "Your normal shift has not clocked out yet. Clock out first before starting Overtime.",
+                            },
+                        },
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
                 record.check_out = now_time_str
                 record.latitude = data.get("latitude")
                 record.longitude = data.get("longitude")
@@ -721,10 +999,75 @@ class AttendanceRecordViewSet(TabularExportMixin, HRModelViewSet):
                     except Exception:
                         pass
                 record.location = f"{branch.name} (Verified GPS)" if dist is not None else branch.name
+                update_cols = ["check_out", "hours_worked", "location", "latitude", "longitude", "accuracy_meters", "updated_at"]
                 if selfie_file:
-                    record.selfie.save(selfie_file.name or f"selfie_{record.pk}.jpg", selfie_file, save=False)
-                record.save(update_fields=["check_out", "hours_worked", "location", "latitude", "longitude", "accuracy_meters", "selfie", "updated_at"])
+                    record.check_out_selfie.save(selfie_file.name or f"checkout_{record.pk}.jpg", selfie_file, save=False)
+                    update_cols.append("check_out_selfie")
+                record.save(update_fields=update_cols)
                 action_taken = "Check-out"
+            elif punch_action == "ot_in":
+                if not policy.get("overtime_enabled", True):
+                    return Response(
+                        {"success": False, "error": {"code": "OT_DISABLED", "message": "Overtime clock-in is disabled in HR policy."}},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                if record.ot_check_in and record.ot_check_in not in ("", "—"):
+                    return Response(
+                        {"success": False, "error": {"code": "OT_ALREADY_STARTED", "message": f"Overtime already started today at {record.ot_check_in}."}},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                ot_grace = int(policy.get("overtime_grace_minutes") or 60)
+                ref_mins = _parse_hhmm_minutes(record.check_out)
+                now_mins = now_dt.hour * 60 + now_dt.minute
+                if ref_mins is None or (now_mins - ref_mins) < 0 or (now_mins - ref_mins) > ot_grace:
+                    return Response(
+                        {
+                            "success": False,
+                            "error": {
+                                "code": "OT_GRACE_EXPIRED",
+                                "message": f"Overtime clock-in window ({ot_grace} min after {record.check_out}) has expired.",
+                            },
+                        },
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                record.ot_check_in = now_time_str
+                record.latitude = data.get("latitude")
+                record.longitude = data.get("longitude")
+                if data.get("accuracy"):
+                    record.accuracy_meters = data.get("accuracy")
+                record.location = f"{branch.name} (Verified OT GPS)" if dist is not None else branch.name
+                record.save(update_fields=["ot_check_in", "latitude", "longitude", "accuracy_meters", "location", "updated_at"])
+                action_taken = "OT Check-in"
+            elif punch_action == "ot_out":
+                if not record.ot_check_in or record.ot_check_in in ("", "—"):
+                    return Response(
+                        {"success": False, "error": {"code": "OT_NOT_STARTED", "message": "You have not started Overtime today."}},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                if record.ot_check_out and record.ot_check_out not in ("", "—"):
+                    return Response(
+                        {"success": False, "error": {"code": "OT_ALREADY_ENDED", "message": f"Overtime already ended today at {record.ot_check_out}."}},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                ot_in_mins = _parse_hhmm_minutes(record.ot_check_in) or 0
+                now_mins = now_dt.hour * 60 + now_dt.minute
+                ot_elapsed = max(0, now_mins - ot_in_mins)
+                record.ot_check_out = now_time_str
+                record.ot_hours = round(Decimal(ot_elapsed) / Decimal("60.00"), 2)
+                record.save(update_fields=["ot_check_out", "ot_hours", "updated_at"])
+                action_taken = "OT Check-out"
+            else:
+                # Default duplicate check-out guard (preserves existing security behavior)
+                return Response(
+                    {
+                        "success": False,
+                        "error": {
+                            "code": "ALREADY_CLOCKED_OUT",
+                            "message": f"You already clocked out today at {record.check_out}.",
+                        },
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
 
         return Response(
             {
@@ -1078,6 +1421,16 @@ class PayrollRunViewSet(HRModelViewSet):
                             "updated_at",
                         ]
                     )
+                    yr, mo = _parse_payroll_year_month(instance.month)
+                    month_end = dt.date(yr, mo, calendar.monthrange(yr, mo)[1])
+                    emp_ids = list(instance.slips.values_list("employee_id", flat=True))
+                    if emp_ids:
+                        ExpenseClaim.objects.filter(
+                            employee_id__in=emp_ids,
+                            status="Approved",
+                            payroll_run__isnull=True,
+                            expense_date__lte=month_end,
+                        ).update(status="Paid", payroll_run=instance)
                 else:
                     instance.save(update_fields=["status", "updated_at"])
 
@@ -1092,21 +1445,7 @@ class PayrollRunViewSet(HRModelViewSet):
         applies Kerala statutory deductions (PF, ESI, PT, TDS), and updates PayrollRun atomically.
         """
         month_str = request.data.get("month") or timezone.now().strftime("%B %Y")
-        
-        month_names = {
-            "january": 1, "jan": 1, "february": 2, "feb": 2, "march": 3, "mar": 3,
-            "april": 4, "apr": 4, "may": 5, "june": 6, "jun": 6, "july": 7, "jul": 7,
-            "august": 8, "aug": 8, "september": 9, "sep": 9, "october": 10, "oct": 10,
-            "november": 11, "nov": 11, "december": 12, "dec": 12
-        }
-        parts = month_str.lower().split()
-        year = timezone.now().year
-        month_num = timezone.now().month
-        for p in parts:
-            if p.isdigit() and len(p) == 4:
-                year = int(p)
-            elif p in month_names:
-                month_num = month_names[p]
+        year, month_num = _parse_payroll_year_month(month_str)
 
         with transaction.atomic():
             code = f"PR-{year}-{month_num:02d}"
@@ -1130,6 +1469,23 @@ class PayrollRunViewSet(HRModelViewSet):
                 )
 
             active_emps = Employee.objects.filter(is_active=True).order_by("code")
+            hr_policy = get_hr_policy_data()
+            late_enabled = bool(hr_policy.get("late_deduction_enabled", True))
+            late_grace = int(hr_policy.get("late_grace_minutes") or 5)
+            late_mode = str(hr_policy.get("late_deduction_mode") or "per_minute")
+            late_fixed_rate = float(hr_policy.get("late_fixed_rate_per_minute") or 5.0)
+            sandwich_enabled = bool(hr_policy.get("sandwich_leave_enabled", False))
+            sandwich_weekly = bool(hr_policy.get("sandwich_apply_weekly_off", True))
+            sandwich_holidays = bool(hr_policy.get("sandwich_apply_holidays", True))
+            weekly_off_names = {str(w).strip().lower() for w in (hr_policy.get("weekly_off_days") or ["Sunday"])}
+
+            _, days_in_month = calendar.monthrange(year, month_num)
+            month_start = dt.date(year, month_num, 1)
+            month_end = dt.date(year, month_num, days_in_month)
+            holiday_dates = set(
+                Holiday.objects.filter(is_active=True, date__gte=month_start - dt.timedelta(days=3), date__lte=month_end + dt.timedelta(days=3))
+                .values_list("date", flat=True)
+            )
             # Pre-aggregate approved travel allowances in one query to avoid N+1 lookups
             travel_map = {
                 row["employee_id"]: float(row["total"] or 0)
@@ -1143,18 +1499,31 @@ class PayrollRunViewSet(HRModelViewSet):
                     .annotate(total=Sum("allowance"))
                 )
             }
+            # Pre-aggregate approved company-expense reimbursements eligible up to month_end
+            expense_map = {
+                row["employee_id"]: float(row["total"] or 0)
+                for row in (
+                    ExpenseClaim.objects.filter(
+                        Q(status="Approved", payroll_run__isnull=True, expense_date__lte=month_end)
+                        | Q(payroll_run=payroll_run, status__in=["Approved", "Paid"])
+                    )
+                    .values("employee_id")
+                    .annotate(total=Sum("amount"))
+                )
+            }
             total_gross = Decimal("0.00")
             total_deductions = Decimal("0.00")
             total_net = Decimal("0.00")
 
             for emp in active_emps:
                 basic = float(emp.basic_salary or 0)
+                role_alw = float(emp.role_allowance or 0)
                 hra = float(emp.hra or 0)
                 conveyance = float(emp.conveyance or 0)
                 special = float(emp.special_allowance or 0)
-                gross = float(emp.gross_salary or (basic + hra + conveyance + special))
-                if gross <= 0 and (basic + hra + conveyance + special) > 0:
-                    gross = basic + hra + conveyance + special
+                gross = float(emp.gross_salary or (basic + role_alw + hra + conveyance + special))
+                if gross <= 0 and (basic + role_alw + hra + conveyance + special) > 0:
+                    gross = basic + role_alw + hra + conveyance + special
 
                 # Attendance records for month
                 att_qs = AttendanceRecord.objects.filter(
@@ -1162,33 +1531,118 @@ class PayrollRunViewSet(HRModelViewSet):
                     date__year=year,
                     date__month=month_num
                 )
+                _apply_auto_checkout_if_due(list(att_qs), hr_policy)
                 absent_days = att_qs.filter(status="Absent").count()
                 half_days = att_qs.filter(status="Half Day").count()
                 att_lop = float(absent_days) + (float(half_days) * 0.5)
+                emp_ot_hours = sum(float(r.ot_hours or 0) for r in att_qs)
+
+                # Late minutes sum (stored late_minutes or derived from check_in vs shift_start for status=Late)
+                emp_late_mins = 0
+                if late_enabled:
+                    shift_str = (emp.shift_start or "09:30").strip()
+                    try:
+                        sh_h, sh_m = [int(p) for p in shift_str.split(":")[:2]]
+                        shift_total_m = sh_h * 60 + sh_m
+                    except Exception:
+                        shift_total_m = 9 * 60 + 30
+                    for rec in att_qs:
+                        if rec.late_minutes and rec.late_minutes > 0:
+                            emp_late_mins += int(rec.late_minutes)
+                        elif rec.status == "Late" and rec.check_in and ":" in rec.check_in:
+                            try:
+                                ch, cm = [int(p) for p in rec.check_in.split(":")[:2]]
+                                diff = (ch * 60 + cm) - shift_total_m
+                                if diff > late_grace:
+                                    emp_late_mins += diff
+                            except Exception:
+                                pass
 
                 # Approved LOP leaves for month
                 leave_qs = LeaveRequest.objects.filter(
                     employee=emp,
-                    status="Approved",
+                    status__in=["Approved", "Completed"],
                     leave_type__in=["LOP", "Unpaid"],
                     from_date__year=year,
                     from_date__month=month_num
                 )
                 leave_lop = sum(float(leave_req.days) for leave_req in leave_qs)
 
-                total_lop = min(30.0, att_lop + leave_lop)
+                # Sandwich Leave rule: off-days/holidays sandwiched between leave/absent days count as LOP
+                sandwich_lop = 0.0
+                if sandwich_enabled and (sandwich_weekly or sandwich_holidays):
+                    non_working_absent_dates: set[dt.date] = set(
+                        att_qs.filter(status="Absent").values_list("date", flat=True)
+                    )
+                    all_emp_leaves = LeaveRequest.objects.filter(
+                        employee=emp,
+                        status__in=["Approved", "Completed"],
+                        to_date__gte=month_start - dt.timedelta(days=5),
+                        from_date__lte=month_end + dt.timedelta(days=5),
+                    )
+                    for lv in all_emp_leaves:
+                        cur = lv.from_date
+                        while cur <= lv.to_date:
+                            non_working_absent_dates.add(cur)
+                            cur += dt.timedelta(days=1)
+
+                    def _is_off_day(d: dt.date) -> bool:
+                        is_wk = sandwich_weekly and (d.strftime("%A").lower() in weekly_off_names)
+                        is_hol = sandwich_holidays and (d in holiday_dates)
+                        return is_wk or is_hol
+
+                    d_idx = 1
+                    while d_idx <= days_in_month:
+                        cur_d = dt.date(year, month_num, d_idx)
+                        if _is_off_day(cur_d) and cur_d not in non_working_absent_dates:
+                            block = [cur_d]
+                            nxt = d_idx + 1
+                            while nxt <= days_in_month and _is_off_day(dt.date(year, month_num, nxt)):
+                                block.append(dt.date(year, month_num, nxt))
+                                nxt += 1
+                            day_before = cur_d - dt.timedelta(days=1)
+                            day_after = block[-1] + dt.timedelta(days=1)
+                            if day_before in non_working_absent_dates and day_after in non_working_absent_dates:
+                                sandwich_lop += float(len(block))
+                            d_idx = nxt
+                        else:
+                            d_idx += 1
+
+                total_lop = min(30.0, att_lop + leave_lop + sandwich_lop)
                 paid_days = max(0.0, 30.0 - total_lop)
 
                 # Pro-rated earnings based on paid days + approved travel allowance
                 rate_ratio = paid_days / 30.0
                 earned_basic = round(basic * rate_ratio, 2)
+                earned_role = round(role_alw * rate_ratio, 2)
                 earned_hra = round(hra * rate_ratio, 2)
                 earned_conveyance = round(conveyance * rate_ratio, 2)
                 earned_special = round(special * rate_ratio, 2)
                 approved_ta = round(travel_map.get(emp.pk, 0.0), 2)
+                approved_reimb = round(expense_map.get(emp.pk, 0.0), 2)
+                ot_enabled = bool(hr_policy.get("overtime_enabled", True))
+                ot_mode = str(hr_policy.get("overtime_rate_mode") or "multiplier")
+                ot_mult = float(hr_policy.get("overtime_rate_multiplier") or 1.5)
+                ot_fixed_hr = float(hr_policy.get("overtime_fixed_hourly_rate") or 100.0)
+                overtime_pay = 0.0
+                if ot_enabled and emp_ot_hours > 0 and gross > 0:
+                    if ot_mode == "fixed_hourly":
+                        overtime_pay = round(emp_ot_hours * ot_fixed_hr, 2)
+                    else:
+                        overtime_pay = round(emp_ot_hours * (gross / (30.0 * 8.0)) * ot_mult, 2)
+
                 lop_deduction = round(gross * (total_lop / 30.0), 2)
                 earned_salary = round(gross - lop_deduction, 2)
-                earned_gross = round(earned_salary + approved_ta, 2)
+                earned_gross = round(earned_salary + overtime_pay + approved_ta + approved_reimb, 2)
+
+                # Minute-based late salary deduction
+                late_deduction = 0.0
+                if late_enabled and emp_late_mins > 0 and gross > 0:
+                    if late_mode == "fixed_per_minute":
+                        late_deduction = round(late_fixed_rate * emp_late_mins, 2)
+                    else:
+                        per_minute_rate = gross / (30.0 * 480.0)
+                        late_deduction = round(per_minute_rate * emp_late_mins, 2)
 
                 # Statutory deductions
                 pf = (
@@ -1203,7 +1657,7 @@ class PayrollRunViewSet(HRModelViewSet):
                 )
                 pt = 208.0 if (gross > 20000.0 and earned_salary > 10000.0) else 0.0
                 tds = round((earned_salary - 62500.0) * 0.1, 2) if earned_salary > 62500.0 else 0.0
-                emp_deductions = round(min(earned_gross, pf + esi + pt + tds), 2)
+                emp_deductions = round(min(earned_gross, pf + esi + pt + tds + late_deduction), 2)
                 net = max(0.0, round(earned_gross - emp_deductions, 2))
 
                 clean_emp_code = (emp.code or str(emp.pk)).replace("EMP-", "")
@@ -1215,13 +1669,18 @@ class PayrollRunViewSet(HRModelViewSet):
                     "month": payroll_run.month,
                     "working_days": round(paid_days),
                     "lop_days": round(total_lop),
+                    "sandwich_lop_days": Decimal(str(round(sandwich_lop, 1))),
                     "basic": Decimal(str(earned_basic)),
+                    "role_allowance": Decimal(str(earned_role)),
                     "hra": Decimal(str(earned_hra)),
                     "conveyance": Decimal(str(earned_conveyance)),
                     "special": Decimal(str(earned_special)),
-                    "overtime": Decimal("0.00"),
+                    "overtime": Decimal(str(overtime_pay)),
                     "ta": Decimal(str(approved_ta)),
+                    "reimbursement": Decimal(str(approved_reimb)),
                     "adjust": Decimal("0.00"),
+                    "late_minutes": emp_late_mins,
+                    "late_deduction": Decimal(str(late_deduction)),
                     "pf": Decimal(str(pf)),
                     "esi": Decimal(str(esi)),
                     "pt": Decimal(str(pt)),
@@ -1308,6 +1767,7 @@ class PayrollSlipViewSet(TabularExportMixin, HRModelViewSet):
     @action(detail=True, methods=["get"], url_path="pdf")
     def pdf(self, request, pk=None):
         s = self.get_object()
+        paper = (request.query_params.get("paper") or "A4").upper()
         emp = s.employee
         party_lines = [emp.name] if emp else ["-"]
         if emp:
@@ -1318,11 +1778,24 @@ class PayrollSlipViewSet(TabularExportMixin, HRModelViewSet):
                 party_lines.append(" · ".join(p for p in [dept, desig] if p))
         earnings_deductions = [
             ["Basic Salary", fmt_inr_pdf(s.basic), "Provident Fund (PF)", fmt_inr_pdf(s.pf)],
-            ["House Rent Allowance (HRA)", fmt_inr_pdf(s.hra), "ESI", fmt_inr_pdf(s.esi)],
-            ["Conveyance", fmt_inr_pdf(s.conveyance), "Professional Tax (PT)", fmt_inr_pdf(s.pt)],
-            ["Special Allowance", fmt_inr_pdf(s.special), "Income Tax (TDS)", fmt_inr_pdf(s.tds)],
+            [
+                f"Role Allowance ({emp.designation.title})" if (emp and emp.designation) else "Role Allowance",
+                fmt_inr_pdf(s.role_allowance),
+                "ESI",
+                fmt_inr_pdf(s.esi),
+            ],
+            ["House Rent Allowance (HRA)", fmt_inr_pdf(s.hra), "Professional Tax (PT)", fmt_inr_pdf(s.pt)],
+            ["Conveyance", fmt_inr_pdf(s.conveyance), "Income Tax (TDS)", fmt_inr_pdf(s.tds)],
+            [
+                "Special Allowance",
+                fmt_inr_pdf(s.special),
+                f"Late Penalty ({s.late_minutes} min)" if s.late_minutes else "Late Penalty",
+                fmt_inr_pdf(s.late_deduction),
+            ],
             ["Overtime & Travel Allowance", fmt_inr_pdf((s.overtime or 0) + (s.ta or 0)), "Salary Advance", fmt_inr_pdf(s.advance)],
         ]
+        if s.reimbursement:
+            earnings_deductions.append(["Expense Reimbursements (Bills)", fmt_inr_pdf(s.reimbursement), "-", "-"])
         if s.adjust:
             earnings_deductions.append(["Adjustments", fmt_inr_pdf(s.adjust), "-", "-"])
         return build_document_pdf_response(
@@ -1335,7 +1808,7 @@ class PayrollSlipViewSet(TabularExportMixin, HRModelViewSet):
             meta_pairs=[
                 ("Pay Period", s.month),
                 ("Working Days", str(s.working_days)),
-                ("LOP Days", str(s.lop_days)),
+                ("LOP Days", f"{s.lop_days} (Sandwich: {s.sandwich_lop_days})" if s.sandwich_lop_days else str(s.lop_days)),
                 ("Bank", emp.bank_name if emp and emp.bank_name else "-"),
             ],
             columns=[("Earnings", 2.8, "left"), ("Amount", 1.7, "right"), ("Deductions", 2.8, "left"), ("Amount", 1.7, "right")],
@@ -1346,6 +1819,7 @@ class PayrollSlipViewSet(TabularExportMixin, HRModelViewSet):
                 ("Net Take-Home Pay", fmt_inr_pdf(s.net), True),
             ],
             filename=f"{s.code}_payslip.pdf",
+            paper_size=paper,
         )
 
     @action(detail=True, methods=["post"], url_path="send-email")
@@ -1513,21 +1987,7 @@ class TravelClaimViewSet(TabularExportMixin, HRModelViewSet):
             instance.save(update_fields=["status", "updated_at"])
 
             # Auto-credit approved allowance to employee's monthly PayrollSlip
-            month_str = instance.claim_date.strftime("%b %Y")
-            slip = PayrollSlip.objects.select_for_update().filter(employee=instance.employee, month__icontains=month_str).first()
-            if slip:
-                total_ta = TravelClaim.objects.filter(
-                    employee=instance.employee,
-                    claim_date__year=instance.claim_date.year,
-                    claim_date__month=instance.claim_date.month,
-                    status__in=["Approved", "Paid"],
-                ).aggregate(total=Sum("allowance"))["total"] or Decimal("0.00")
-                slip.ta = total_ta
-                slip.gross = (
-                    slip.basic + slip.hra + slip.conveyance + slip.special + slip.overtime + slip.ta + slip.adjust
-                )
-                slip.net = slip.gross - slip.deductions
-                slip.save(update_fields=["ta", "gross", "net", "updated_at"])
+            _sync_draft_slip_additions(instance.employee, instance.claim_date)
 
         return Response(self.get_serializer(instance).data, status=status.HTTP_200_OK)
 
@@ -1545,4 +2005,407 @@ class TravelClaimViewSet(TabularExportMixin, HRModelViewSet):
             instance.status = "Rejected"
             instance.save(update_fields=["status", "updated_at"])
         return Response(self.get_serializer(instance).data, status=status.HTTP_200_OK)
+
+
+def _can_approve_expenses(user: Any) -> bool:
+    """Return True if user holds HR Admin role OR Approve permission on Payroll/Employees/Accounting."""
+    if is_hr_admin_user(user, extra_roles=["Payroll Manager", "Accountant", "Accounts & Finance Manager"]):
+        return True
+    role = getattr(user, "role", None)
+    matrix = getattr(role, "matrix", {}) if role else {}
+    if not isinstance(matrix, dict):
+        return False
+    return any(
+        isinstance(matrix.get(mod), dict) and bool(matrix[mod].get("Approve", False))
+        for mod in ("Payroll", "Employees", "Accounting")
+    )
+
+
+class ExpenseClaimViewSet(TabularExportMixin, HRModelViewSet):
+    """CRUD ViewSet for out-of-pocket company expense bill claims reimbursed via payroll or direct GL payout."""
+
+    queryset = ExpenseClaim.objects.select_related("employee", "payroll_run", "payment_account", "journal_entry").all()
+    serializer_class = ExpenseClaimSerializer
+    permission_classes = [IsAuthenticated, HasERPModulePermission]
+    erp_modules = ["Attendance", "Employees", "Payroll", "Accounting"]
+    action_permissions_map = {
+        "approve": "Approve",
+        "reject": "Approve",
+        "pay_now": "Approve",
+    }
+
+    def get_permissions(self):
+        # Approval, rejection & direct GL payout strictly require Approve permission on Accounting/Payroll/Employees.
+        if getattr(self, "action", None) in ("approve", "reject", "pay_now"):
+            self.erp_modules = ["Accounting", "Payroll", "Employees"]
+        else:
+            self.erp_modules = ["Attendance", "Employees", "Payroll", "Accounting"]
+        return super().get_permissions()
+    export_title = "Employee Company Expense Claims"
+    export_filename = "expense_claims"
+    export_headers = [
+        "Code",
+        "Date",
+        "Time",
+        "Employee",
+        "Category",
+        "Item / Reason",
+        "Amount",
+        "Status",
+        "Settlement / Voucher",
+    ]
+    export_landscape = True
+
+    def get_export_rows(self, queryset):
+        return [
+            [
+                c.code,
+                c.expense_date,
+                c.expense_time or "-",
+                c.employee.name if c.employee else "",
+                c.category,
+                c.title,
+                c.amount or Decimal("0.00"),
+                c.status,
+                c.journal_entry.entry_number if c.journal_entry else (c.payroll_run.code if c.payroll_run else "-"),
+            ]
+            for c in queryset
+        ]
+
+    def get_object(self):
+        queryset = self.filter_queryset(self.get_queryset())
+        lookup = self.kwargs.get(self.lookup_url_kwarg or self.lookup_field)
+        if str(lookup).isdigit():
+            obj = queryset.filter(pk=lookup).first()
+        else:
+            obj = queryset.filter(code__iexact=lookup).first()
+        if not obj:
+            raise NotFound(f"Expense claim '{lookup}' not found.")
+        self.check_object_permissions(self.request, obj)
+        return obj
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        user = self.request.user
+        status_val = self.request.query_params.get("status")
+        category_val = self.request.query_params.get("category")
+        month_val = self.request.query_params.get("month")
+        emp = self.request.query_params.get("employee")
+        q = self.request.query_params.get("q")
+        my_only = self.request.query_params.get("my") in ["true", "1", True]
+
+        is_hr_manager = _can_approve_expenses(user)
+        if my_only or not is_hr_manager:
+            user_emp = get_user_employee(user)
+            if user_emp:
+                qs = qs.filter(employee=user_emp)
+            elif not is_hr_manager:
+                qs = qs.none()
+
+        if status_val:
+            qs = qs.filter(status=status_val)
+        if category_val:
+            qs = qs.filter(category=category_val)
+        if month_val and "-" in month_val:
+            bits = month_val.split("-")
+            if bits[0].isdigit() and bits[1].isdigit():
+                qs = qs.filter(expense_date__year=int(bits[0]), expense_date__month=int(bits[1]))
+        if emp and is_hr_manager:
+            if str(emp).isdigit():
+                qs = qs.filter(employee_id=emp)
+            else:
+                qs = qs.filter(employee__code__iexact=emp)
+        if q:
+            qs = qs.filter(
+                Q(code__icontains=q)
+                | Q(title__icontains=q)
+                | Q(notes__icontains=q)
+                | Q(category__icontains=q)
+                | Q(employee__name__icontains=q)
+                | Q(employee__code__icontains=q)
+            )
+        return qs
+
+    def perform_create(self, serializer):
+        if not _can_approve_expenses(self.request.user):
+            user_emp = get_user_employee(self.request.user)
+            if user_emp:
+                serializer.save(employee=user_emp)
+                return
+        serializer.save()
+
+    def perform_update(self, serializer):
+        if serializer.instance.status != "Submitted":
+            raise ValidationError("Only Submitted expense claims can be edited.")
+        serializer.save()
+
+    def destroy(self, request, *args, **kwargs):
+        instance = self.get_object()
+        if instance.status in ("Approved", "Paid"):
+            return Response(
+                {"detail": f"Cannot delete an {instance.status.lower()} expense claim."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        return super().destroy(request, *args, **kwargs)
+
+    @action(detail=True, methods=["post"], url_path="approve")
+    def approve(self, request, pk=None):
+        instance = self.get_object()
+        if _is_same_employee(request.user, instance.employee):
+            return Response(
+                {"detail": "Self-approval is prohibited. Expense claims must be approved by another manager or administrator."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        if instance.status == "Paid":
+            return Response(
+                {"detail": "This expense claim is already settled in a processed payroll run."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        with transaction.atomic():
+            instance = ExpenseClaim.objects.select_for_update(of=("self",)).select_related("employee").get(pk=instance.pk)
+            instance.status = "Approved"
+            instance.approved_by = getattr(request.user, "name", "") or getattr(request.user, "email", "") or str(request.user)
+            instance.approved_at = timezone.now()
+            instance.rejection_reason = ""
+            instance.save(update_fields=["status", "approved_by", "approved_at", "rejection_reason", "updated_at"])
+            _sync_draft_slip_additions(instance.employee, instance.expense_date)
+
+        return Response(self.get_serializer(instance).data, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=["post"], url_path="reject")
+    def reject(self, request, pk=None):
+        instance = self.get_object()
+        if _is_same_employee(request.user, instance.employee):
+            return Response(
+                {"detail": "Self-rejection is prohibited. Expense claims must be reviewed by another manager or administrator."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        if instance.status == "Paid":
+            return Response(
+                {"detail": "Cannot reject an expense claim that has already been paid in payroll."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        reason = ""
+        if isinstance(request.data, dict):
+            reason = str(request.data.get("reason") or request.data.get("rejection_reason") or "").strip()
+
+        with transaction.atomic():
+            instance = ExpenseClaim.objects.select_for_update(of=("self",)).select_related("employee").get(pk=instance.pk)
+            instance.status = "Rejected"
+            instance.rejection_reason = reason[:255]
+            instance.save(update_fields=["status", "rejection_reason", "updated_at"])
+            _sync_draft_slip_additions(instance.employee, instance.expense_date)
+
+        return Response(self.get_serializer(instance).data, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=["post"], url_path="pay-now")
+    def pay_now(self, request, pk=None):
+        """Immediately pay out an Approved ExpenseClaim from Cash/Bank and post a balanced GL payment voucher."""
+        from apps.finance.models import Account
+        from apps.finance.services import post_expense_claim_to_gl
+
+        instance = self.get_object()
+        if _is_same_employee(request.user, instance.employee):
+            return Response(
+                {"detail": "Self-payout is prohibited. Another authorized Accounts/HR officer must settle this claim."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        if instance.status == "Paid":
+            return Response(
+                {"detail": "This expense claim is already marked Paid."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if instance.status != "Approved":
+            return Response(
+                {"detail": "Only Approved expense claims can be paid out."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if instance.payroll_run_id is not None:
+            return Response(
+                {"detail": "This expense claim is already attached to a Payroll Run."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        acct_param = request.data.get("payment_account") if isinstance(request.data, dict) else None
+        selected_account = None
+        if acct_param not in (None, ""):
+            param_str = str(acct_param).strip()
+            if param_str.isdigit():
+                selected_account = Account.objects.filter(
+                    pk=int(param_str), account_type="Assets", is_group=False, is_active=True
+                ).first()
+            if selected_account is None:
+                selected_account = Account.objects.filter(
+                    code=param_str, account_type="Assets", is_group=False, is_active=True
+                ).first()
+            if selected_account is None:
+                return Response(
+                    {"detail": "Invalid Cash/Bank payment account."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+        with transaction.atomic():
+            instance = ExpenseClaim.objects.select_for_update(of=("self",)).select_related("employee").get(pk=instance.pk)
+            if instance.status != "Approved" or instance.payroll_run_id is not None:
+                return Response(
+                    {"detail": "Claim status changed before payment completed."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            jv = post_expense_claim_to_gl(
+                instance,
+                payment_account=selected_account,
+                user=request.user,
+            )
+            instance.status = "Paid"
+            instance.paid_at = timezone.now()
+            if selected_account is not None:
+                instance.payment_account = selected_account
+            elif jv is not None:
+                cr = jv.lines.filter(credit_amount__gt=0, account__account_type="Assets").select_related("account").first()
+                if cr:
+                    instance.payment_account = cr.account
+            if jv is not None:
+                instance.journal_entry = jv
+            instance.save(update_fields=["status", "paid_at", "payment_account", "journal_entry", "updated_at"])
+            _sync_draft_slip_additions(instance.employee, instance.expense_date)
+
+        return Response(self.get_serializer(instance).data, status=status.HTTP_200_OK)
+
+
+class HolidayViewSet(viewsets.ModelViewSet):
+    """
+    CRUD ViewSet for Holiday Calendar with sample CSV download and bulk CSV upload.
+    """
+
+    queryset = Holiday.objects.select_related("branch").all()
+    serializer_class = HolidaySerializer
+    permission_classes = [IsAuthenticated, HasERPModulePermission]
+    erp_modules = ["Attendance", "Payroll", "Employees", "Settings"]
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        year = self.request.query_params.get("year")
+        month = self.request.query_params.get("month")
+        if year and str(year).isdigit():
+            qs = qs.filter(date__year=int(year))
+        if month and str(month).isdigit():
+            qs = qs.filter(date__month=int(month))
+        return qs
+
+    @action(detail=False, methods=["get"], url_path="sample-csv")
+    def sample_csv(self, request):
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(["date", "name", "holiday_type", "description"])
+        writer.writerow(["2026-01-26", "Republic Day", "Public", "National Holiday"])
+        writer.writerow(["2026-08-15", "Independence Day", "Public", "National Holiday"])
+        writer.writerow(["2026-10-02", "Gandhi Jayanti", "Public", "National Holiday"])
+        res = HttpResponse(buf.getvalue(), content_type="text/csv; charset=utf-8")
+        res["Content-Disposition"] = 'attachment; filename="holidays_sample.csv"'
+        return res
+
+    @action(detail=False, methods=["post"], url_path="import-csv")
+    def import_csv(self, request):
+        csv_text = None
+        if "file" in request.FILES:
+            raw_file = request.FILES["file"]
+            csv_text = raw_file.read().decode("utf-8-sig", errors="replace")
+        elif isinstance(request.data, dict) and request.data.get("csv_text"):
+            csv_text = str(request.data["csv_text"])
+
+        if not csv_text or not csv_text.strip():
+            return Response(
+                {"detail": "Upload a valid CSV file (columns: date, name, holiday_type, description)."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        reader = csv.DictReader(io.StringIO(csv_text))
+        created_count = 0
+        updated_count = 0
+        errors = []
+        valid_types = {c[0] for c in Holiday.TYPE_CHOICES}
+
+        def _parse_any_date(val: str):
+            s = (val or "").strip()
+            if not s:
+                return None
+            d = parse_date(s)
+            if d:
+                return d
+            for fmt in ("%d-%m-%Y", "%d/%m/%Y", "%Y/%m/%d"):
+                try:
+                    return dt.datetime.strptime(s, fmt).date()
+                except ValueError:
+                    continue
+            return None
+
+        with transaction.atomic():
+            for idx, row in enumerate(reader, start=2):
+                norm = {str(k or "").strip().lower(): str(v or "").strip() for k, v in row.items()}
+                date_val = _parse_any_date(norm.get("date", ""))
+                name_val = norm.get("name", "")
+                if not date_val or not name_val:
+                    errors.append(f"Row {idx}: valid 'date' (YYYY-MM-DD or DD-MM-YYYY) and 'name' are required.")
+                    continue
+                h_type = norm.get("holiday_type") or norm.get("type") or "Public"
+                if h_type not in valid_types:
+                    h_type = "Public"
+                desc = norm.get("description", "")
+                _, was_created = Holiday.objects.update_or_create(
+                    date=date_val,
+                    branch=None,
+                    defaults={"name": name_val[:150], "holiday_type": h_type, "description": desc, "is_active": True},
+                )
+                if was_created:
+                    created_count += 1
+                else:
+                    updated_count += 1
+
+        return Response(
+            {
+                "success": True,
+                "created": created_count,
+                "updated": updated_count,
+                "errors": errors,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class HRPolicyView(APIView):
+    """
+    Retrieves and updates HR/Payroll/Attendance/Travel policies stored in SystemSetting('hr').
+    GET is available to HR/Attendance/Payroll/Travel/Settings viewers; PUT/PATCH requires Edit access.
+    """
+
+    permission_classes = [IsAuthenticated, HasERPModulePermission]
+    erp_modules = ["Payroll", "Attendance", "Employees", "Travel", "Settings"]
+
+    def get(self, request):
+        return Response(get_hr_policy_data(), status=status.HTTP_200_OK)
+
+    def put(self, request):
+        payload = request.data.get("data", request.data) if isinstance(request.data, dict) else {}
+        if not isinstance(payload, dict):
+            return Response({"detail": "Expected JSON object."}, status=status.HTTP_400_BAD_REQUEST)
+        merged = {**get_hr_policy_data(), **payload}
+        setting, _ = SystemSetting.objects.update_or_create(
+            section="hr",
+            defaults={"data": merged},
+        )
+        splits = merged.get("role_salary_splits")
+        if isinstance(splits, dict):
+            for title_key, cfg in splits.items():
+                if isinstance(cfg, dict):
+                    desig = Designation.objects.filter(title__iexact=str(title_key).strip()).first()
+                    if desig:
+                        desig.default_base_salary = Decimal(str(cfg.get("base_salary", 0) or 0))
+                        desig.default_role_allowance = Decimal(str(cfg.get("role_allowance", 0) or 0))
+                        desig.save(update_fields=["default_base_salary", "default_role_allowance", "updated_at"])
+        return Response(setting.data, status=status.HTTP_200_OK)
+
+    def patch(self, request):
+        return self.put(request)
 

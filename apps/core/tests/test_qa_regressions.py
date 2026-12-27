@@ -253,7 +253,7 @@ class TestQARegressions:
         res_post_patch = self.client.patch(f"/api/v1/purchases/bills/{bill_id}/", {"stage": "Posted"}, format="json")
         assert res_post_patch.status_code == status.HTTP_200_OK
         assert res_post_patch.data["stage"] == "Posted"
-        assert WarehouseStock.objects.get(item=item, branch=self.branch).quantity == Decimal("15.0000")
+        assert WarehouseStock.objects.get(item=item, branch=self.branch).quantity == Decimal("13.0000")  # 15 received less 2 dispatched by the confirmed invoice
         assert JournalEntry.objects.filter(idempotency_key=f"PURCHASE-BILL-{bill_id}").exists()
 
         # Unknown Lead / FollowUp returns 404 (not 500)

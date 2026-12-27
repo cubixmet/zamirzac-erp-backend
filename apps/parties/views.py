@@ -9,6 +9,7 @@ from rest_framework import status, viewsets
 from rest_framework.decorators import action
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
+from rest_framework.views import APIView
 
 from apps.common.exports import (
     TabularExportMixin,
@@ -123,6 +124,7 @@ class CustomerViewSet(TabularExportMixin, viewsets.ModelViewSet):
                 ("Outstanding Balance", fmt_inr_pdf(tot_balance), True),
             ],
             filename=f"{cust.code}_statement.pdf",
+            paper_size=(request.query_params.get("paper") or "A4").upper(),
         )
 
     def get_object(self):
@@ -386,13 +388,13 @@ class SupplierViewSet(TabularExportMixin, viewsets.ModelViewSet):
 
 class TransporterViewSet(viewsets.ModelViewSet):
     """
-    CRUD ViewSet for managing transporters.
+    CRUD ViewSet for managing transporters and courier agencies.
     """
 
     queryset = Transporter.objects.all()
     serializer_class = TransporterSerializer
     permission_classes = [IsAuthenticated, HasERPModulePermission]
-    erp_module = "Settings"
+    erp_modules = ["Settings", "Sales", "Purchase", "Inventory"]
 
 
 class SupplierBankAccountViewSet(viewsets.ModelViewSet):
@@ -753,3 +755,33 @@ class SupplierBankAccountViewSet(viewsets.ModelViewSet):
 
         serializer = self.get_serializer(account)
         return Response(serializer.data)
+
+
+class GstinLookupView(APIView):
+    """
+    Validates and decodes an Indian GSTIN offline (state, CGST+SGST vs IGST/UTGST/Central,
+    PAN, taxpayer entity type) and optionally queries a configured GST API provider.
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        from apps.common.gstin import inspect_gstin
+        from apps.core.models import Company
+
+        gstin = (request.query_params.get("gstin") or "").strip().upper()
+        remote_param = str(request.query_params.get("remote") or "").strip().lower()
+        fetch_remote: bool | str = (
+            "auto" if remote_param == "auto" else remote_param in ("1", "true", "yes")
+        )
+        company = Company.objects.first()
+        company_state = (getattr(company, "state_code", None) or "32").strip()
+        if not company_state and getattr(company, "gstin", None) and len(company.gstin) >= 2:
+            company_state = company.gstin[:2]
+
+        result = inspect_gstin(
+            gstin,
+            company_state_code=company_state or "32",
+            fetch_remote=fetch_remote,
+        )
+        return Response(result, status=status.HTTP_200_OK)

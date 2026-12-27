@@ -397,6 +397,11 @@ class SalesOrder(BaseERPModel):
         max_length=30, choices=STATUS_CHOICES, default="Confirmed", db_index=True
     )
     notes = models.TextField(blank=True)
+    handover_doc = models.TextField(
+        blank=True,
+        default="",
+        help_text="Rich-text design specs, production handover brief, and instructions",
+    )
 
     gross_amount = models.DecimalField(
         max_digits=12, decimal_places=2, default=Decimal("0.00")
@@ -673,6 +678,45 @@ class SalesInvoice(BaseERPModel):
         db_index=True,
         help_text="When True, this bill is excluded from GST returns, GST reports, and Normal Mode totals.",
     )
+    # Delivery, dispatch & invoice presentation fields
+    order_source = models.CharField(
+        max_length=60,
+        blank=True,
+        help_text="How the order came (Phone, WhatsApp, Walk-in, Email, Quotation, PO)",
+    )
+    delivery_mode = models.CharField(
+        max_length=60,
+        blank=True,
+        help_text="Delivery method (By Hand, Courier, Transport, Company Vehicle, Self Pickup)",
+    )
+    transporter = models.ForeignKey(
+        "parties.Transporter",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="sales_invoices",
+        help_text="Optional linked transporter or courier agency",
+    )
+    transport_name = models.CharField(max_length=150, blank=True)
+    vehicle_number = models.CharField(max_length=60, blank=True)
+    delivery_person = models.CharField(max_length=150, blank=True)
+    delivery_person_phone = models.CharField(max_length=30, blank=True)
+    delivery_date = models.DateField(null=True, blank=True)
+    delivery_location = models.CharField(max_length=255, blank=True)
+    tracking_ref = models.CharField(max_length=120, blank=True)
+    ship_to_address = models.TextField(blank=True)
+    payment_mode = models.CharField(max_length=50, blank=True, default="Credit")
+    extra_field_5 = models.CharField(max_length=150, blank=True)
+    show_previous_balance = models.BooleanField(
+        default=True,
+        help_text="Whether Previous/Current balance & previous price hints are visible on bill/print",
+    )
+    previous_balance_snapshot = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        default=Decimal("0.00"),
+        help_text="Customer balance prior to this invoice for print/PDF display",
+    )
 
     class Meta:
         ordering = ["-invoice_date", "-id"]
@@ -707,6 +751,13 @@ class SalesInvoice(BaseERPModel):
             igst += line.igst_amount
             total += line.line_total
 
+        adjusted_credits = (
+            self.credit_notes.filter(status="Adjusted").aggregate(
+                t=models.Sum("adjusted_amount")
+            )["t"]
+            or Decimal("0.00")
+        ) if self.pk else Decimal("0.00")
+
         self.gross_amount = gross
         self.discount_amount = disc
         self.taxable_amount = taxable
@@ -716,16 +767,17 @@ class SalesInvoice(BaseERPModel):
         self.igst_amount = igst
         self.total_amount = total
         self.balance_amount = max(
-            Decimal("0.00"), self.total_amount - self.received_amount
+            Decimal("0.00"),
+            self.total_amount - self.received_amount - adjusted_credits,
         )
-        if self.received_amount >= self.total_amount and self.total_amount > Decimal(
-            "0.00"
-        ):
+        settled_total = self.received_amount + adjusted_credits
+        if settled_total >= self.total_amount and self.total_amount > Decimal("0.00"):
             self.status = "Paid"
-        elif self.received_amount > Decimal("0.00"):
-            self.status = "Partial"
+        elif self.received_amount > Decimal("0.00") or adjusted_credits > Decimal("0.00"):
+            if self.status not in ["Cancelled"]:
+                self.status = "Partial"
         else:
-            if self.status not in ["Draft", "Overdue"]:
+            if self.status not in ["Draft", "Overdue", "Cancelled"]:
                 self.status = "Pending"
 
 
@@ -951,6 +1003,13 @@ class CustomerPayment(BaseERPModel):
         max_digits=12, decimal_places=2, validators=[MinValueValidator(Decimal("0.01"))]
     )
     payment_mode = models.CharField(max_length=20, choices=MODE_CHOICES, default="UPI")
+    bank_account = models.ForeignKey(
+        "finance.BankAccount",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="customer_payments",
+    )
     reference_number = models.CharField(max_length=100, blank=True)
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default="Cleared", db_index=True)
     notes = models.TextField(blank=True)
@@ -1120,6 +1179,15 @@ class SalesFollowUp(BaseERPModel):
     )
     contact = models.CharField(max_length=200, blank=True)
     scheduled_date = models.DateField(db_index=True)
+    scheduled_time = models.TimeField(null=True, blank=True)
+    quotation = models.ForeignKey(
+        Quotation,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="follow_ups",
+    )
+    reminder_sent = models.BooleanField(default=False, db_index=True)
     follow_up_type = models.CharField(max_length=50, choices=TYPE_CHOICES, default="Call")
     assigned = models.CharField(max_length=150, default="Sales Team")
     notes = models.TextField(blank=True)

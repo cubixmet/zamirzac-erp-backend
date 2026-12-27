@@ -7,8 +7,12 @@ from django.conf.urls.static import static
 from django.contrib import admin
 from django.urls import include, path
 
+from apps.parties.views import GstinLookupView
+
 urlpatterns = [
     path("admin/", admin.site.urls),
+    path("api/gst-lookup/", GstinLookupView.as_view(), name="api-gst-lookup"),
+    path("api/v1/gst-lookup/", GstinLookupView.as_view(), name="api-v1-gst-lookup"),
     path("api/v1/", include("apps.core.urls")),
     path("api/v1/parties/", include("apps.parties.urls")),
     path("api/v1/catalog/", include("apps.catalog.urls")),

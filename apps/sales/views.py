@@ -4,14 +4,17 @@ Requires appropriate Quotations or Sales module permissions.
 """
 
 from decimal import Decimal
+import logging
 
 from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
+from rest_framework.exceptions import ValidationError as DRFValidationError
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
+from django.core.exceptions import ValidationError as DjangoValidationError
 
 from apps.common.exports import (
     TabularExportMixin,
@@ -35,8 +38,16 @@ from apps.sales.services.email_notifications import (
     send_quotation_email,
     send_sales_invoice_email,
 )
+
+logger = logging.getLogger(__name__)
 from apps.sales.tasks import async_send_sales_invoice_email
-from apps.sales.services.order_fulfillment import convert_sales_order_to_invoice
+from apps.sales.services.order_fulfillment import (
+    approve_sales_return,
+    convert_sales_order_to_invoice,
+    dispatch_sales_invoice_stock,
+    post_or_adjust_credit_note,
+    reverse_sales_invoice_stock,
+)
 from apps.sales.models import (
     CreditNote,
     CustomerPayment,
@@ -82,6 +93,7 @@ class QuotationViewSet(TabularExportMixin, viewsets.ModelViewSet):
     erp_module = "Quotations"
     action_permissions_map = {
         "pdf": "View",
+        "price_history": "View",
         "send_email": "Edit",
         "convert_to_invoice": "Create",
         "convert_to_order": "Create",
@@ -108,6 +120,7 @@ class QuotationViewSet(TabularExportMixin, viewsets.ModelViewSet):
     @action(detail=True, methods=["get"], url_path="pdf")
     def pdf(self, request, pk=None):
         q = self.get_object()
+        paper = (request.query_params.get("paper") or "A4").upper()
         return render_gst_voucher_pdf(
             q,
             doc_title="Quotation",
@@ -121,7 +134,69 @@ class QuotationViewSet(TabularExportMixin, viewsets.ModelViewSet):
                 ("Prepared By", q.assigned_owner.name if q.assigned_owner else "-"),
             ],
             filename=f"{q.code}.pdf",
+            paper_size=paper,
         )
+
+    @action(detail=False, methods=["get"], url_path="price-history")
+    def price_history(self, request):
+        """
+        Returns historical quoted (and optionally invoiced) unit prices per customer & item
+        so staff can see what rate was quoted previously.
+        """
+        from apps.sales.models import QuotationLine
+
+        qs = QuotationLine.objects.select_related(
+            "quotation", "quotation__customer", "item", "item__uom"
+        ).order_by("-quotation__quotation_date", "-id")
+
+        customer_id = request.query_params.get("customer")
+        item_id = request.query_params.get("item")
+        q_search = (request.query_params.get("q") or "").strip()
+
+        if customer_id and str(customer_id) != "all":
+            parsed_cust = safe_int_param(customer_id)
+            if parsed_cust is not None:
+                qs = qs.filter(quotation__customer_id=parsed_cust)
+        if item_id and str(item_id) != "all":
+            parsed_item = safe_int_param(item_id)
+            if parsed_item is not None:
+                qs = qs.filter(item_id=parsed_item)
+            else:
+                qs = qs.filter(item__code__iexact=item_id)
+        if q_search:
+            qs = qs.filter(
+                Q(quotation__code__icontains=q_search)
+                | Q(quotation__customer__name__icontains=q_search)
+                | Q(item__name__icontains=q_search)
+                | Q(item__code__icontains=q_search)
+                | Q(description__icontains=q_search)
+            )
+
+        rows = []
+        for ln in qs[:150]:
+            q_obj = ln.quotation
+            rows.append({
+                "id": ln.id,
+                "quotation_id": q_obj.id,
+                "quotation_code": q_obj.code,
+                "quotation_date": str(q_obj.quotation_date),
+                "status": q_obj.status,
+                "customer_id": q_obj.customer_id,
+                "customer_name": q_obj.customer.name if q_obj.customer else "",
+                "item_id": ln.item_id,
+                "item_code": ln.item.code if ln.item else "",
+                "item_name": (ln.item.name if ln.item else "") or ln.description,
+                "uom": ln.item.uom.code if (ln.item and ln.item.uom) else "Nos",
+                "quantity": float(ln.quantity or 0),
+                "unit_price": float(ln.unit_price or 0),
+                "discount_percentage": float(ln.discount_percentage or 0),
+                "net_unit_price": round(
+                    float(ln.unit_price or 0) * (1 - float(ln.discount_percentage or 0) / 100.0), 2
+                ),
+                "tax_rate": float(ln.tax_rate or 0),
+                "line_total": float(ln.line_total or 0),
+            })
+        return Response({"results": rows}, status=status.HTTP_200_OK)
 
     def get_queryset(self):
         qs = super().get_queryset()
@@ -195,34 +270,98 @@ class QuotationViewSet(TabularExportMixin, viewsets.ModelViewSet):
 
             branch_state = quotation.branch.state_code if quotation.branch else None
             customer_state = quotation.customer.state_code
+            payload = request.data if isinstance(request.data, dict) else {}
 
             inv_code = SalesSequence.next_code("INV")
+            from django.db.models import Sum
+
+            prev_bal = (
+                SalesInvoice.objects.filter(
+                    customer=quotation.customer,
+                    is_non_gst=False,
+                    balance_amount__gt=Decimal("0.00"),
+                ).aggregate(total=Sum("balance_amount"))["total"]
+                or Decimal("0.00")
+            )
             invoice = SalesInvoice.objects.create(
                 code=inv_code,
                 customer=quotation.customer,
                 branch=quotation.branch,
                 quotation=quotation,
-                invoice_date=timezone.now().date(),
+                invoice_date=payload.get("invoice_date") or timezone.now().date(),
+                due_date=payload.get("due_date") or None,
                 status="Pending",
                 salesperson=quotation.assigned_owner,
-                notes=f"Converted from quotation {quotation.code}. {quotation.notes}".strip(),
+                order_source=payload.get("order_source", "Quotation"),
+                delivery_mode=payload.get("delivery_mode", ""),
+                transport_name=payload.get("transport_name", ""),
+                vehicle_number=payload.get("vehicle_number", ""),
+                delivery_person=payload.get("delivery_person", ""),
+                delivery_person_phone=payload.get("delivery_person_phone", ""),
+                delivery_location=payload.get("delivery_location", ""),
+                tracking_ref=payload.get("tracking_ref", ""),
+                ship_to_address=payload.get("ship_to_address", ""),
+                payment_mode=payload.get("payment_mode", "Credit"),
+                extra_field_5=payload.get("extra_field_5", ""),
+                show_previous_balance=payload.get("show_previous_balance", True),
+                previous_balance_snapshot=prev_bal,
+                notes=payload.get("notes") or f"Converted from quotation {quotation.code}. {quotation.notes}".strip(),
             )
 
-            for q_line in quotation.lines.all():
-                inv_line = SalesInvoiceLine(
-                    invoice=invoice,
-                    item=q_line.item,
-                    description=q_line.description,
-                    quantity=q_line.quantity,
-                    unit_price=q_line.unit_price,
-                    discount_percentage=q_line.discount_percentage,
-                    tax_rate=q_line.tax_rate,
-                )
-                inv_line.compute_amounts(branch_state, customer_state)
-                inv_line.save()
+            custom_lines = payload.get("lines")
+            if isinstance(custom_lines, list) and len(custom_lines) > 0:
+                from apps.catalog.models import Item as CatItem
+
+                for raw_ln in custom_lines:
+                    item_ref = raw_ln.get("item")
+                    item_obj = None
+                    if item_ref and str(item_ref).isdigit():
+                        item_obj = CatItem.objects.filter(pk=int(item_ref)).first()
+                    elif item_ref:
+                        item_obj = CatItem.objects.filter(code__iexact=str(item_ref).strip()).first()
+                    inv_line = SalesInvoiceLine(
+                        invoice=invoice,
+                        item=item_obj,
+                        description=raw_ln.get("description") or (item_obj.name if item_obj else "Item"),
+                        quantity=Decimal(str(raw_ln.get("quantity", 1))),
+                        unit_price=Decimal(str(raw_ln.get("unit_price", 0))),
+                        discount_percentage=Decimal(str(raw_ln.get("discount_percentage", 0))),
+                        tax_rate=Decimal(str(raw_ln.get("tax_rate", 18))),
+                    )
+                    inv_line.compute_amounts(branch_state, customer_state)
+                    inv_line.save()
+            else:
+                for q_line in quotation.lines.all():
+                    inv_line = SalesInvoiceLine(
+                        invoice=invoice,
+                        item=q_line.item,
+                        description=q_line.description,
+                        quantity=q_line.quantity,
+                        unit_price=q_line.unit_price,
+                        discount_percentage=q_line.discount_percentage,
+                        tax_rate=q_line.tax_rate,
+                    )
+                    inv_line.compute_amounts(branch_state, customer_state)
+                    inv_line.save()
 
             invoice.recalculate_totals()
             invoice.save()
+
+            if invoice.status in ["Pending", "Partial", "Paid"]:
+                dispatch_sales_invoice_stock(
+                    invoice,
+                    user=request.user,
+                    notes_prefix=f"Converted from {quotation.code} /",
+                )
+
+            if not invoice.is_non_gst and invoice.status in ["Pending", "Partial", "Paid"]:
+                try:
+                    post_sales_invoice_to_gl(invoice, request.user)
+                except (DjangoValidationError, ValueError) as exc:
+                    msg = exc.message if hasattr(exc, "message") else str(exc)
+                    raise DRFValidationError({"detail": f"GL auto-posting failed for {invoice.code}: {msg}"})
+                except Exception:
+                    logger.exception("Deferred GL auto-posting failure while converting quotation %s to %s", quotation.code, invoice.code)
 
             quotation.status = "Converted"
             quotation.converted_to = invoice.code
@@ -335,7 +474,7 @@ class SalesOrderViewSet(TabularExportMixin, viewsets.ModelViewSet):
 
     queryset = (
         SalesOrder.objects.select_related("customer", "quotation", "branch")
-        .prefetch_related("lines__item")
+        .prefetch_related("lines__item", "handover_entries", "production_orders")
         .all()
     )
     serializer_class = SalesOrderSerializer
@@ -362,6 +501,7 @@ class SalesOrderViewSet(TabularExportMixin, viewsets.ModelViewSet):
     @action(detail=True, methods=["get"], url_path="pdf")
     def pdf(self, request, pk=None):
         order = self.get_object()
+        paper_size = (request.query_params.get("paper") or "A4").upper()
         return render_gst_voucher_pdf(
             order,
             doc_title="Sales Order",
@@ -375,6 +515,7 @@ class SalesOrderViewSet(TabularExportMixin, viewsets.ModelViewSet):
                 ("Branch", order.branch.name if order.branch else "-"),
             ],
             filename=f"{order.code}.pdf",
+            paper_size=paper_size,
         )
 
     def get_queryset(self):
@@ -454,6 +595,14 @@ class SalesOrderViewSet(TabularExportMixin, viewsets.ModelViewSet):
             status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
         )
 
+    @action(detail=True, methods=["get", "post"], url_path="handover-notes")
+    def handover_notes(self, request, pk=None):
+        """View or append rich-text design/production handover notes for this Sales Order."""
+        from apps.core.views import handle_order_handover_request
+
+        order = self.get_object()
+        return handle_order_handover_request(request, sales_order=order)
+
 
 class SalesInvoiceViewSet(TabularExportMixin, viewsets.ModelViewSet):
     """
@@ -507,11 +656,45 @@ class SalesInvoiceViewSet(TabularExportMixin, viewsets.ModelViewSet):
     @action(detail=True, methods=["get"], url_path="pdf")
     def pdf(self, request, pk=None):
         inv = self.get_object()
+        paper = (request.query_params.get("paper") or "A4").upper()
+        show_prev_param = request.query_params.get("show_previous_balance")
+        show_prev = (
+            inv.show_previous_balance
+            if show_prev_param is None
+            else str(show_prev_param).lower() in ("1", "true", "yes")
+        )
         doc_title = "Invoice" if inv.is_non_gst else "Tax Invoice"
-        extra_totals = [
+        bal_due = inv.balance_amount or Decimal("0.00")
+        extra_totals: list[tuple[str, str, bool]] = [
             ("Received", fmt_inr_pdf(inv.received_amount or Decimal("0.00")), False),
-            ("Balance Due", fmt_inr_pdf(inv.balance_amount or Decimal("0.00")), False),
+            ("Balance Due", fmt_inr_pdf(bal_due), False),
         ]
+        if show_prev:
+            prev_bal = inv.previous_balance_snapshot or Decimal("0.00")
+            extra_totals.append(("Previous Balance", fmt_inr_pdf(prev_bal), False))
+            extra_totals.append(("Current Balance", fmt_inr_pdf(prev_bal + bal_due), True))
+
+        meta_pairs: list[tuple[str, str]] = [
+            ("Due Date", str(inv.due_date or "-")),
+            ("Customer PO", inv.customer_po_ref or "-"),
+            ("Branch", inv.branch.name if inv.branch else "-"),
+        ]
+        if inv.ship_to_address:
+            meta_pairs.append(("Ship To", inv.ship_to_address))
+        if inv.delivery_mode:
+            meta_pairs.append(("Dispatch Mode", inv.delivery_mode))
+        if inv.transport_name:
+            meta_pairs.append(("Carrier", inv.transport_name))
+        if inv.vehicle_number:
+            meta_pairs.append(("Vehicle No", inv.vehicle_number))
+        if inv.delivery_person:
+            person_str = inv.delivery_person + (f" ({inv.delivery_person_phone})" if inv.delivery_person_phone else "")
+            meta_pairs.append(("Delivery By", person_str))
+        if inv.delivery_location:
+            meta_pairs.append(("Destination", inv.delivery_location))
+        if inv.tracking_ref:
+            meta_pairs.append(("Tracking / LR", inv.tracking_ref))
+
         return render_gst_voucher_pdf(
             inv,
             doc_title=doc_title,
@@ -519,13 +702,10 @@ class SalesInvoiceViewSet(TabularExportMixin, viewsets.ModelViewSet):
             status_label=inv.status,
             party=inv.customer,
             party_heading="Bill To",
-            meta_pairs=[
-                ("Due Date", str(inv.due_date or "-")),
-                ("PO Ref", inv.customer_po_ref or "-"),
-                ("Branch", inv.branch.name if inv.branch else "-"),
-            ],
+            meta_pairs=meta_pairs,
             filename=f"{inv.code}.pdf",
             extra_totals=extra_totals,
+            paper_size=paper,
         )
 
     def get_object(self):
@@ -570,33 +750,39 @@ class SalesInvoiceViewSet(TabularExportMixin, viewsets.ModelViewSet):
             )
         return qs
 
-    def perform_create(self, serializer):
-        invoice = serializer.save()
+    def _sync_invoice_stock_and_gl(self, invoice) -> None:
+        """Atomically dispatches stock and posts GL entry for confirmed GST invoices, failing closed on GL errors."""
+        if invoice.status in ["Pending", "Partial", "Paid"]:
+            dispatch_sales_invoice_stock(invoice, user=self.request.user)
         # Non-GST bills stay off the GST-oriented GL posting and customer GST notifications.
         if invoice.is_non_gst:
             return
         if invoice.status in ["Pending", "Partial", "Paid"]:
             try:
                 post_sales_invoice_to_gl(invoice, self.request.user)
+            except (DjangoValidationError, ValueError) as exc:
+                msg = exc.message if hasattr(exc, "message") else str(exc)
+                raise DRFValidationError({"detail": f"GL auto-posting failed for {invoice.code}: {msg}"})
             except Exception:
-                pass
-            invoice_id = invoice.id
-            transaction.on_commit(lambda: async_send_sales_invoice_email.delay(invoice_id))
-            try:
-                from apps.communication.tasks import dispatch_invoice_whatsapp
-                transaction.on_commit(lambda: dispatch_invoice_whatsapp.delay(invoice_id))
-            except Exception:
-                pass
+                logger.exception("Deferred GL auto-posting failure for invoice %s", invoice.code)
+
+    def perform_create(self, serializer):
+        with transaction.atomic():
+            invoice = serializer.save()
+            self._sync_invoice_stock_and_gl(invoice)
+            if not invoice.is_non_gst and invoice.status in ["Pending", "Partial", "Paid"]:
+                invoice_id = invoice.id
+                transaction.on_commit(lambda: async_send_sales_invoice_email.delay(invoice_id))
+                try:
+                    from apps.communication.tasks import dispatch_invoice_whatsapp
+                    transaction.on_commit(lambda: dispatch_invoice_whatsapp.delay(invoice_id))
+                except Exception:
+                    logger.exception("WhatsApp dispatch scheduling failed on invoice create for %s", invoice.code)
 
     def perform_update(self, serializer):
-        invoice = serializer.save()
-        if invoice.is_non_gst:
-            return
-        if invoice.status in ["Pending", "Partial", "Paid"]:
-            try:
-                post_sales_invoice_to_gl(invoice, self.request.user)
-            except Exception:
-                pass
+        with transaction.atomic():
+            invoice = serializer.save()
+            self._sync_invoice_stock_and_gl(invoice)
 
     def destroy(self, request, *args, **kwargs):
         instance = self.get_object()
@@ -671,6 +857,8 @@ class SalesInvoiceViewSet(TabularExportMixin, viewsets.ModelViewSet):
                         status=status.HTTP_400_BAD_REQUEST,
                     )
 
+            reverse_sales_invoice_stock(locked_inv, reason=reason, user=request.user)
+
             locked_inv.status = "Cancelled"
             locked_inv.balance_amount = Decimal("0.00")
             prefix_note = f"[VOID] {reason}"
@@ -701,7 +889,7 @@ class SalesInvoiceViewSet(TabularExportMixin, viewsets.ModelViewSet):
 
     @action(detail=True, methods=["post"], url_path="post-to-gl")
     def post_to_gl(self, request, pk=None):
-        """Manually posts this sales invoice to the General Ledger."""
+        """Confirms Draft invoice if needed and posts it to the General Ledger."""
         invoice = self.get_object()
         if invoice.is_non_gst:
             return Response(
@@ -712,12 +900,26 @@ class SalesInvoiceViewSet(TabularExportMixin, viewsets.ModelViewSet):
                 },
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        if invoice.status == "Cancelled":
+            return Response(
+                {"error": {"message": "Cancelled invoices cannot be posted to the General Ledger."}},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         try:
-            entry = post_sales_invoice_to_gl(invoice, request.user)
+            with transaction.atomic():
+                locked = SalesInvoice.objects.select_for_update().get(pk=invoice.pk)
+                if locked.status == "Draft":
+                    rec = locked.received_amount or Decimal("0.00")
+                    tot = locked.total_amount or Decimal("0.00")
+                    locked.status = "Paid" if (rec >= tot and tot > Decimal("0.00")) else ("Partial" if rec > Decimal("0.00") else "Pending")
+                    locked.save(update_fields=["status", "updated_at"])
+                dispatch_sales_invoice_stock(locked, user=request.user)
+                entry = post_sales_invoice_to_gl(locked, request.user)
             if entry:
                 return Response({
                     "success": True,
-                    "message": f"Successfully posted to General Ledger (Voucher: {entry.entry_number}).",
+                    "status": locked.status,
+                    "message": f"Invoice {locked.code} confirmed and posted to General Ledger (Voucher: {entry.entry_number}).",
                     "entry_number": entry.entry_number,
                 })
             return Response({
@@ -725,6 +927,7 @@ class SalesInvoiceViewSet(TabularExportMixin, viewsets.ModelViewSet):
                 "message": "Invoice total amount is zero or already posted.",
             }, status=status.HTTP_400_BAD_REQUEST)
         except Exception as e:
+            logger.exception("Manual GL posting failed for invoice %s", invoice.code)
             return Response({
                 "success": False,
                 "error": str(e),
@@ -791,6 +994,7 @@ class SalesReturnViewSet(TabularExportMixin, viewsets.ModelViewSet):
     serializer_class = SalesReturnSerializer
     permission_classes = [IsAuthenticated, HasERPModulePermission]
     erp_module = "Sales"
+    action_permissions_map = {"approve": "Edit"}
     export_title = "Sales Returns"
     export_filename = "sales_returns"
     export_headers = ["Code", "Return Date", "Invoice", "Customer", "Status", "Total Amount"]
@@ -842,6 +1046,82 @@ class SalesReturnViewSet(TabularExportMixin, viewsets.ModelViewSet):
             )
         return qs
 
+    def perform_create(self, serializer):
+        from django.core.exceptions import ValidationError as DjangoValidationError
+        from rest_framework.exceptions import ValidationError as DRFValidationError
+
+        requested_status = serializer.validated_data.get("status", "Pending")
+        if requested_status == "Approved":
+            sr = serializer.save(status="Pending")
+            try:
+                approve_sales_return(sr, user=self.request.user)
+            except DjangoValidationError as exc:
+                raise DRFValidationError({"status": exc.message if hasattr(exc, "message") else str(exc)})
+        else:
+            serializer.save()
+
+    def perform_update(self, serializer):
+        from django.core.exceptions import ValidationError as DjangoValidationError
+        from rest_framework.exceptions import ValidationError as DRFValidationError
+
+        if serializer.instance.status == "Approved":
+            raise DRFValidationError(
+                {"status": "Approved sales returns are posted records and cannot be modified."}
+            )
+        requested_status = serializer.validated_data.get("status", serializer.instance.status)
+        if requested_status == "Approved":
+            sr = serializer.save(status="Pending")
+            try:
+                approve_sales_return(sr, user=self.request.user)
+            except DjangoValidationError as exc:
+                raise DRFValidationError({"status": exc.message if hasattr(exc, "message") else str(exc)})
+        else:
+            serializer.save()
+
+    def destroy(self, request, *args, **kwargs):
+        instance = self.get_object()
+        has_gl = JournalEntry.objects.filter(
+            source_document_type="SalesReturn", source_document_id=instance.id
+        ).exists()
+        if instance.status == "Approved" or has_gl:
+            return Response(
+                {
+                    "error": {
+                        "message": "Approved or GL-posted sales returns are immutable inventory/financial records and cannot be deleted."
+                    }
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        return super().destroy(request, *args, **kwargs)
+
+    @action(detail=True, methods=["post"], url_path="approve")
+    def approve(self, request, pk=None):
+        """Approves a Pending Sales Return: restores WarehouseStock, posts GL Credit Note & creates Credit Note."""
+        from django.core.exceptions import ValidationError as DjangoValidationError
+
+        sr = self.get_object()
+        try:
+            approved_sr, cn, gl_entry = approve_sales_return(sr, user=request.user)
+        except DjangoValidationError as exc:
+            return Response(
+                {"error": {"message": exc.message if hasattr(exc, "message") else str(exc)}},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        return Response(
+            {
+                "success": True,
+                "sales_return": self.get_serializer(approved_sr).data,
+                "credit_note": cn.code if cn else None,
+                "entry_number": gl_entry.entry_number if gl_entry else None,
+                "message": (
+                    f"Sales return {approved_sr.code} approved: stock restored"
+                    + (f", GL voucher {gl_entry.entry_number} posted" if gl_entry else "")
+                    + (f", Credit Note {cn.code} issued." if cn else ".")
+                ),
+            },
+            status=status.HTTP_200_OK,
+        )
+
 
 class CustomerPaymentViewSet(TabularExportMixin, viewsets.ModelViewSet):
     """
@@ -880,6 +1160,7 @@ class CustomerPaymentViewSet(TabularExportMixin, viewsets.ModelViewSet):
     @action(detail=True, methods=["get"], url_path="pdf")
     def pdf(self, request, pk=None):
         p = self.get_object()
+        paper_size = (request.query_params.get("paper") or "A4").upper()
         party = p.customer
         party_lines = [party.name] if party else ["-"]
         if party and getattr(party, "gstin", None):
@@ -910,6 +1191,7 @@ class CustomerPaymentViewSet(TabularExportMixin, viewsets.ModelViewSet):
             totals_rows=[("Amount Received", fmt_inr_pdf(p.amount), True)],
             filename=f"{p.code}_receipt.pdf",
             notes=p.notes or "",
+            paper_size=paper_size,
         )
 
     @action(detail=True, methods=["post"], url_path="void")
@@ -1036,8 +1318,11 @@ class CustomerPaymentViewSet(TabularExportMixin, viewsets.ModelViewSet):
     def _handle_cleared_payment(self, payment):
         try:
             post_customer_payment_to_gl(payment, self.request.user)
+        except (DjangoValidationError, ValueError) as exc:
+            msg = exc.message if hasattr(exc, "message") else str(exc)
+            raise DRFValidationError({"detail": f"GL auto-posting failed for receipt {payment.code}: {msg}"})
         except Exception:
-            pass
+            logger.exception("Deferred GL auto-posting failure for receipt %s", payment.code)
 
         from apps.core.models import SystemSetting
         sales_setting = SystemSetting.objects.filter(section="sales").first()
@@ -1045,25 +1330,33 @@ class CustomerPaymentViewSet(TabularExportMixin, viewsets.ModelViewSet):
         auto_receipt = setting_data.get("auto_send_payment_receipt", True)
 
         if auto_receipt:
-            try:
-                send_customer_payment_receipt_email(payment, request_user=self.request.user)
-            except Exception:
-                pass
-            try:
-                from apps.communication.tasks import dispatch_payment_receipt_whatsapp
-                dispatch_payment_receipt_whatsapp.delay(payment.id)
-            except Exception:
-                pass
+            payment_id = payment.id
+            req_user = self.request.user
+
+            def _notify():
+                try:
+                    send_customer_payment_receipt_email(payment, request_user=req_user)
+                except Exception:
+                    logger.exception("Payment receipt email failed for %s", payment_id)
+                try:
+                    from apps.communication.tasks import dispatch_payment_receipt_whatsapp
+                    dispatch_payment_receipt_whatsapp.delay(payment_id)
+                except Exception:
+                    logger.exception("WhatsApp payment receipt scheduling failed for %s", payment_id)
+
+            transaction.on_commit(_notify)
 
     def perform_create(self, serializer):
-        payment = serializer.save()
-        if payment.status == "Cleared":
-            self._handle_cleared_payment(payment)
+        with transaction.atomic():
+            payment = serializer.save()
+            if payment.status == "Cleared":
+                self._handle_cleared_payment(payment)
 
     def perform_update(self, serializer):
-        payment = serializer.save()
-        if payment.status == "Cleared":
-            self._handle_cleared_payment(payment)
+        with transaction.atomic():
+            payment = serializer.save()
+            if payment.status == "Cleared":
+                self._handle_cleared_payment(payment)
 
     def destroy(self, request, *args, **kwargs):
         target = self.get_object()
@@ -1144,7 +1437,7 @@ class CreditNoteViewSet(TabularExportMixin, viewsets.ModelViewSet):
     serializer_class = CreditNoteSerializer
     permission_classes = [IsAuthenticated, HasERPModulePermission]
     erp_module = "Sales"
-    action_permissions_map = {"pdf": "View"}
+    action_permissions_map = {"pdf": "View", "post_to_gl": "Edit"}
     export_title = "Credit Notes"
     export_filename = "credit_notes"
     export_headers = ["Code", "Issue Date", "Customer", "Invoice", "Reason", "Status", "Amount"]
@@ -1166,6 +1459,7 @@ class CreditNoteViewSet(TabularExportMixin, viewsets.ModelViewSet):
     @action(detail=True, methods=["get"], url_path="pdf")
     def pdf(self, request, pk=None):
         cn = self.get_object()
+        paper_size = (request.query_params.get("paper") or "A4").upper()
         party = cn.customer
         party_lines = [party.name] if party else ["-"]
         if party and getattr(party, "gstin", None):
@@ -1185,6 +1479,7 @@ class CreditNoteViewSet(TabularExportMixin, viewsets.ModelViewSet):
             line_rows=[[cn.reason or "Credit note adjustment", cn.status, fmt_inr_pdf(cn.amount)]],
             totals_rows=[("Total Credit", fmt_inr_pdf(cn.amount), True)],
             filename=f"{cn.code}.pdf",
+            paper_size=paper_size,
         )
 
     def get_object(self):
@@ -1227,6 +1522,83 @@ class CreditNoteViewSet(TabularExportMixin, viewsets.ModelViewSet):
                 | Q(reason__icontains=q)
             )
         return qs
+
+    def perform_create(self, serializer):
+        from django.core.exceptions import ValidationError as DjangoValidationError
+        from rest_framework.exceptions import ValidationError as DRFValidationError
+
+        requested_status = serializer.validated_data.get("status", "Pending")
+        if requested_status in ("Adjusted", "Refunded"):
+            cn = serializer.save(status="Pending")
+            try:
+                post_or_adjust_credit_note(cn, target_status=requested_status, user=self.request.user)
+            except DjangoValidationError as exc:
+                raise DRFValidationError({"status": exc.message if hasattr(exc, "message") else str(exc)})
+        else:
+            serializer.save()
+
+    def perform_update(self, serializer):
+        from django.core.exceptions import ValidationError as DjangoValidationError
+        from rest_framework.exceptions import ValidationError as DRFValidationError
+
+        if serializer.instance.status in ("Adjusted", "Refunded"):
+            raise DRFValidationError(
+                {"status": "Posted credit notes are immutable financial records and cannot be modified."}
+            )
+        requested_status = serializer.validated_data.get("status", serializer.instance.status)
+        if requested_status in ("Adjusted", "Refunded"):
+            cn = serializer.save(status="Pending")
+            try:
+                post_or_adjust_credit_note(cn, target_status=requested_status, user=self.request.user)
+            except DjangoValidationError as exc:
+                raise DRFValidationError({"status": exc.message if hasattr(exc, "message") else str(exc)})
+        else:
+            serializer.save()
+
+    def destroy(self, request, *args, **kwargs):
+        instance = self.get_object()
+        has_gl = JournalEntry.objects.filter(
+            source_document_type="CreditNote", source_document_id=instance.id
+        ).exists()
+        if instance.status in ("Adjusted", "Refunded") or has_gl:
+            return Response(
+                {
+                    "error": {
+                        "message": "Adjusted, refunded, or GL-posted credit notes cannot be deleted."
+                    }
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        return super().destroy(request, *args, **kwargs)
+
+    @action(detail=True, methods=["post"], url_path="post-to-gl")
+    def post_to_gl(self, request, pk=None):
+        """Confirms a Pending Credit Note as Adjusted/Refunded, updates invoice balance, and posts GL."""
+        from django.core.exceptions import ValidationError as DjangoValidationError
+
+        cn = self.get_object()
+        target_status = str(request.data.get("status") or "Adjusted").strip()
+        try:
+            posted_cn, gl_entry = post_or_adjust_credit_note(
+                cn, target_status=target_status, user=request.user
+            )
+        except DjangoValidationError as exc:
+            return Response(
+                {"error": {"message": exc.message if hasattr(exc, "message") else str(exc)}},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        return Response(
+            {
+                "success": True,
+                "credit_note": self.get_serializer(posted_cn).data,
+                "entry_number": gl_entry.entry_number if gl_entry else None,
+                "message": (
+                    f"Credit Note {posted_cn.code} marked {posted_cn.status}"
+                    + (f" and posted to General Ledger ({gl_entry.entry_number})." if gl_entry else ".")
+                ),
+            },
+            status=status.HTTP_200_OK,
+        )
 
 
 class SalesAttachmentViewSet(viewsets.ModelViewSet):

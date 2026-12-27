@@ -47,6 +47,7 @@ class PurchaseOrderLineSerializer(serializers.ModelSerializer):
 
     item_code = serializers.CharField(source="item.code", read_only=True)
     item_name = serializers.CharField(source="item.name", read_only=True)
+    hsn_code = serializers.CharField(source="item.hsn_code", read_only=True, default="")
 
     def validate(self, attrs):
         return _validate_purchase_line_amounts(attrs)
@@ -58,6 +59,7 @@ class PurchaseOrderLineSerializer(serializers.ModelSerializer):
             "item",
             "item_code",
             "item_name",
+            "hsn_code",
             "quantity",
             "unit_price",
             "discount_percentage",
@@ -213,6 +215,7 @@ class PurchaseBillLineSerializer(serializers.ModelSerializer):
 
     item_code = serializers.CharField(source="item.code", read_only=True)
     item_name = serializers.CharField(source="item.name", read_only=True)
+    hsn_code = serializers.CharField(source="item.hsn_code", read_only=True, default="")
 
     def validate(self, attrs):
         return _validate_purchase_line_amounts(attrs)
@@ -224,6 +227,7 @@ class PurchaseBillLineSerializer(serializers.ModelSerializer):
             "item",
             "item_code",
             "item_name",
+            "hsn_code",
             "quantity",
             "unit_price",
             "discount_percentage",

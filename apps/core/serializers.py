@@ -505,3 +505,32 @@ class CompanyDocumentSerializer(serializers.ModelSerializer):
         return super().create(validated_data)
 
 
+class OrderHandoverNoteSerializer(serializers.ModelSerializer):
+    """Serializes chronological rich-text handover entries for Sales & Production orders."""
+
+    class Meta:
+        from apps.core.models import OrderHandoverNote
+
+        model = OrderHandoverNote
+        fields = [
+            "id",
+            "sales_order",
+            "production_order",
+            "stage",
+            "note_html",
+            "author",
+            "author_name",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = ["id", "author", "author_name", "created_at", "updated_at"]
+
+    def validate_note_html(self, value):
+        from apps.common.utils import sanitize_rich_html
+
+        cleaned = sanitize_rich_html(value)
+        if not cleaned:
+            raise serializers.ValidationError("Handover note cannot be empty.")
+        return cleaned
+
+

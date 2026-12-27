@@ -357,7 +357,7 @@ class JournalEntryViewSet(TabularExportMixin, viewsets.ModelViewSet):
     serializer_class = JournalEntrySerializer
     permission_classes = [IsAuthenticated, HasERPModulePermission]
     erp_module = "Accounting"
-    action_permissions_map = {"pdf": "View"}
+    action_permissions_map = {"pdf": "View", "reconcile_lines": "Edit"}
     export_title = "Journal Entries"
     export_filename = "journal_entries"
     export_headers = ["Entry No", "Date", "Type", "Narration", "Status", "Total Debit", "Total Credit"]
@@ -413,6 +413,7 @@ class JournalEntryViewSet(TabularExportMixin, viewsets.ModelViewSet):
             ],
             filename=f"{je.entry_number}.pdf",
             notes=je.narration or "",
+            paper_size=(request.query_params.get("paper") or "A4").upper(),
         )
 
     def get_queryset(self):
@@ -550,6 +551,29 @@ class JournalEntryViewSet(TabularExportMixin, viewsets.ModelViewSet):
             self.get_serializer(rev_entry).data,
             status=status.HTTP_201_CREATED,
         )
+
+    @action(detail=False, methods=["post"], url_path="reconcile-lines")
+    def reconcile_lines(self, request):
+        """Persist bank reconciliation state on posted journal entry lines."""
+        from django.utils import timezone
+
+        raw_ids = request.data.get("line_ids") if isinstance(request.data, dict) else []
+        if not isinstance(raw_ids, list) or not raw_ids:
+            return Response(
+                {"error": {"message": "line_ids must be a non-empty list of journal line IDs."}},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        line_ids = []
+        for x in raw_ids:
+            try:
+                line_ids.append(int(x))
+            except (TypeError, ValueError):
+                return Response({"error": {"message": "Invalid journal line ID."}}, status=status.HTTP_400_BAD_REQUEST)
+
+        reconciled = bool(request.data.get("reconciled", True))
+        qs = JournalEntryLine.objects.filter(id__in=line_ids, journal_entry__status="Posted")
+        updated = qs.update(is_reconciled=reconciled, reconciled_at=timezone.now() if reconciled else None)
+        return Response({"success": True, "updated": updated, "reconciled": reconciled}, status=status.HTTP_200_OK)
 
 
 class PaymentBatchViewSet(viewsets.ModelViewSet):

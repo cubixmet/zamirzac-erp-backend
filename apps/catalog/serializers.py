@@ -9,6 +9,8 @@ from apps.catalog.models import (
     BillOfMaterials,
     BOMLine,
     Category,
+    CustomerReserveMovement,
+    CustomerReserveStock,
     Item,
     StockMovement,
     StockTransfer,
@@ -67,6 +69,12 @@ class ItemSerializer(serializers.ModelSerializer):
     current_stock = serializers.SerializerMethodField()
     last_movement_at = serializers.SerializerMethodField()
     used_in = serializers.SerializerMethodField()
+    opening_stock = serializers.DecimalField(
+        max_digits=12, decimal_places=4, required=False, write_only=True
+    )
+    opening_branch = serializers.CharField(
+        required=False, allow_blank=True, write_only=True
+    )
 
     class Meta:
         model = Item
@@ -84,10 +92,14 @@ class ItemSerializer(serializers.ModelSerializer):
             "selling_price",
             "min_selling_price",
             "default_tax_rate",
+            "hsn_code",
             "min_stock_alert",
             "max_stock_level",
             "primary_supplier",
             "supplier_name",
+            "image",
+            "opening_stock",
+            "opening_branch",
             "status",
             "is_active",
             "current_stock",
@@ -147,6 +159,43 @@ class ItemSerializer(serializers.ModelSerializer):
                 )
             return quantized
         return value
+
+    def create(self, validated_data):
+        from django.db import transaction
+
+        opening_stock = validated_data.pop("opening_stock", None)
+        opening_branch_val = validated_data.pop("opening_branch", None)
+        with transaction.atomic():
+            item = super().create(validated_data)
+            if opening_stock and opening_stock > Decimal("0"):
+                branch = None
+                if opening_branch_val:
+                    if str(opening_branch_val).isdigit():
+                        branch = Branch.objects.filter(pk=int(opening_branch_val)).first()
+                    else:
+                        branch = (
+                            Branch.objects.filter(code__iexact=str(opening_branch_val).strip()).first()
+                            or Branch.objects.filter(name__iexact=str(opening_branch_val).strip()).first()
+                        )
+                if not branch:
+                    branch = Branch.objects.filter(is_active=True).order_by("id").first()
+                if branch:
+                    request = self.context.get("request")
+                    user = getattr(request, "user", None) if request else None
+                    record_stock_movement(
+                        item=item,
+                        branch=branch,
+                        movement_type="Stock Adjustment",
+                        direction="IN",
+                        quantity=opening_stock,
+                        unit_cost=item.purchase_price or Decimal("0.00"),
+                        reference_document=f"OPEN-{item.code}",
+                        notes="Opening stock on item creation",
+                        user=user if user and getattr(user, "is_authenticated", False) else None,
+                        check_duplicate=False,
+                        allow_negative=False,
+                    )
+            return item
 
 
 class BOMLineSerializer(serializers.ModelSerializer):
@@ -440,30 +489,134 @@ class StockMovementCreateSerializer(serializers.Serializer):
             raise serializers.ValidationError({"detail": str(exc.message if hasattr(exc, "message") else exc)})
 
 
+class CustomerReserveMovementSerializer(serializers.ModelSerializer):
+    """Serializes immutable movements for customer-reserved store boxes."""
+
+    class Meta:
+        model = CustomerReserveMovement
+        fields = [
+            "id",
+            "movement_type",
+            "quantity",
+            "balance_after",
+            "handover_to",
+            "reference",
+            "notes",
+            "created_by",
+            "created_by_name",
+            "created_at",
+        ]
+        read_only_fields = fields
+
+
+class CustomerReserveStockSerializer(serializers.ModelSerializer):
+    """Serializes customer extra/buffer stock boxes with location & live remaining balance."""
+
+    customer_name = serializers.CharField(source="customer.name", read_only=True)
+    item_code = serializers.CharField(source="item.code", read_only=True)
+    item_name = serializers.CharField(source="item.name", read_only=True)
+    uom_code = serializers.CharField(source="item.uom.code", read_only=True)
+    branch_name = serializers.CharField(source="branch.name", read_only=True)
+    sales_order_code = serializers.CharField(source="sales_order.code", read_only=True)
+    production_order_code = serializers.CharField(source="production_order.code", read_only=True)
+    movements = CustomerReserveMovementSerializer(many=True, read_only=True)
+
+    class Meta:
+        model = CustomerReserveStock
+        fields = [
+            "id",
+            "uuid",
+            "code",
+            "customer",
+            "customer_name",
+            "item",
+            "item_code",
+            "item_name",
+            "uom_code",
+            "branch",
+            "branch_name",
+            "sales_order",
+            "sales_order_code",
+            "production_order",
+            "production_order_code",
+            "storage_location",
+            "initial_quantity",
+            "issued_quantity",
+            "remaining_quantity",
+            "status",
+            "notes",
+            "movements",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = [
+            "id",
+            "uuid",
+            "issued_quantity",
+            "remaining_quantity",
+            "status",
+            "movements",
+            "created_at",
+            "updated_at",
+        ]
+
+    def create(self, validated_data):
+        from django.db import transaction
+        from apps.finance.models import FinanceSequence
+
+        request = self.context.get("request")
+        user = request.user if request and getattr(request, "user", None) and request.user.is_authenticated else None
+
+        if not validated_data.get("code"):
+            validated_data["code"] = FinanceSequence.next_code("RES")
+
+        qty = validated_data["initial_quantity"]
+        validated_data["issued_quantity"] = Decimal("0.0000")
+        validated_data["remaining_quantity"] = qty
+        validated_data["status"] = "Stored"
+
+        with transaction.atomic():
+            reserve = CustomerReserveStock.objects.create(**validated_data)
+            CustomerReserveMovement.objects.create(
+                reserve=reserve,
+                movement_type="Store In",
+                quantity=qty,
+                balance_after=qty,
+                reference=reserve.sales_order.code if reserve.sales_order else (reserve.production_order.code if reserve.production_order else ""),
+                notes=f"Stored at {reserve.storage_location}. {reserve.notes}".strip(),
+                created_by=user,
+                created_by_name=getattr(user, "name", "") or "System",
+            )
+            return reserve
+
+
 class StockTransferSerializer(serializers.ModelSerializer):
     """
-    Serializes inter-warehouse Stock Transfers and coordinates atomic ledger entries.
+    Serializes inter-warehouse Stock Transfers and external company Loan/Returnable Challans.
+    Coordinates atomic ledger entries.
     """
 
     item_code = serializers.CharField(source="item.code", read_only=True)
     item_name = serializers.CharField(source="item.name", read_only=True)
-    from_branch_code = serializers.CharField(source="from_branch.code", read_only=True)
-    from_branch_name = serializers.CharField(source="from_branch.name", read_only=True)
-    to_branch_code = serializers.CharField(source="to_branch.code", read_only=True)
-    to_branch_name = serializers.CharField(source="to_branch.name", read_only=True)
+    from_branch_code = serializers.CharField(source="from_branch.code", read_only=True, default="")
+    from_branch_name = serializers.CharField(source="from_branch.name", read_only=True, default="")
+    to_branch_code = serializers.CharField(source="to_branch.code", read_only=True, default="")
+    to_branch_name = serializers.CharField(source="to_branch.name", read_only=True, default="")
     uom_code = serializers.CharField(source="item.uom.code", read_only=True)
-    created_by_name = serializers.CharField(source="created_by.name", read_only=True)
+    created_by_name = serializers.CharField(source="created_by.name", read_only=True, default="")
+    total_value = serializers.SerializerMethodField()
 
     # Input helpers
     item = serializers.CharField(write_only=True, required=False)
-    from_branch = serializers.CharField(write_only=True, required=False)
-    to_branch = serializers.CharField(write_only=True, required=False)
+    from_branch = serializers.CharField(write_only=True, required=False, allow_blank=True, allow_null=True)
+    to_branch = serializers.CharField(write_only=True, required=False, allow_blank=True, allow_null=True)
 
     class Meta:
         model = StockTransfer
         fields = [
             "id",
             "code",
+            "transfer_type",
             "item",
             "item_code",
             "item_name",
@@ -474,6 +627,14 @@ class StockTransferSerializer(serializers.ModelSerializer):
             "to_branch",
             "to_branch_code",
             "to_branch_name",
+            "party_name",
+            "party_phone",
+            "party_gstin",
+            "party_address",
+            "expected_return_date",
+            "unit_value",
+            "total_value",
+            "returned_quantity",
             "quantity",
             "transfer_date",
             "status",
@@ -492,7 +653,21 @@ class StockTransferSerializer(serializers.ModelSerializer):
             "updated_at",
         ]
 
+    def get_total_value(self, obj):
+        return float((obj.quantity or Decimal("0")) * (obj.unit_value or Decimal("0.00")))
+
+    def _resolve_branch(self, val):
+        if not val:
+            return None
+        if str(val).isdigit():
+            return Branch.objects.filter(pk=int(val)).first()
+        return (
+            Branch.objects.filter(code__iexact=str(val).strip()).first()
+            or Branch.objects.filter(name__iexact=str(val).strip()).first()
+        )
+
     def validate(self, attrs):
+        t_type = attrs.get("transfer_type") or "Internal"
         item_val = attrs.get("item")
         if not item_val:
             raise serializers.ValidationError({"item": "Item code or ID is required."})
@@ -504,36 +679,45 @@ class StockTransferSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError({"item": f"Item '{item_val}' not found."})
 
         from_val = attrs.get("from_branch")
-        if not from_val:
-            raise serializers.ValidationError({"from_branch": "Source warehouse is required."})
-        if str(from_val).isdigit():
-            from_branch_obj = Branch.objects.filter(pk=int(from_val)).first()
-        else:
-            from_branch_obj = Branch.objects.filter(code__iexact=str(from_val).strip()).first()
-            if not from_branch_obj:
-                from_branch_obj = Branch.objects.filter(name__iexact=str(from_val).strip()).first()
-        if not from_branch_obj:
-            raise serializers.ValidationError({"from_branch": f"Warehouse '{from_val}' not found."})
-
         to_val = attrs.get("to_branch")
-        if not to_val:
-            raise serializers.ValidationError({"to_branch": "Destination warehouse is required."})
-        if str(to_val).isdigit():
-            to_branch_obj = Branch.objects.filter(pk=int(to_val)).first()
-        else:
-            to_branch_obj = Branch.objects.filter(code__iexact=str(to_val).strip()).first()
-            if not to_branch_obj:
-                to_branch_obj = Branch.objects.filter(name__iexact=str(to_val).strip()).first()
-        if not to_branch_obj:
+        from_branch_obj = self._resolve_branch(from_val) if from_val else None
+        to_branch_obj = self._resolve_branch(to_val) if to_val else None
+
+        if from_val and not from_branch_obj:
+            raise serializers.ValidationError({"from_branch": f"Warehouse '{from_val}' not found."})
+        if to_val and not to_branch_obj:
             raise serializers.ValidationError({"to_branch": f"Warehouse '{to_val}' not found."})
 
-        if from_branch_obj.id == to_branch_obj.id:
-            raise serializers.ValidationError({"to_branch": "Source and destination warehouses cannot be the same."})
+        if t_type == "Internal":
+            if not from_branch_obj:
+                raise serializers.ValidationError({"from_branch": "Source warehouse is required."})
+            if not to_branch_obj:
+                raise serializers.ValidationError({"to_branch": "Destination warehouse is required."})
+            if from_branch_obj.id == to_branch_obj.id:
+                raise serializers.ValidationError({"to_branch": "Source and destination warehouses cannot be the same."})
+        elif t_type == "Loan Out":
+            if not from_branch_obj:
+                raise serializers.ValidationError({"from_branch": "Source warehouse is required when lending stock."})
+            if not (attrs.get("party_name") or "").strip():
+                raise serializers.ValidationError({"party_name": "External company / party name is required."})
+            to_branch_obj = None
+        elif t_type == "Loan In":
+            if not to_branch_obj:
+                raise serializers.ValidationError({"to_branch": "Receiving warehouse is required when borrowing stock."})
+            if not (attrs.get("party_name") or "").strip():
+                raise serializers.ValidationError({"party_name": "External company / party name is required."})
+            from_branch_obj = None
+        elif t_type == "Loan Return":
+            if not from_branch_obj and not to_branch_obj:
+                raise serializers.ValidationError({"detail": "Select either receiving warehouse (return from borrower) or source warehouse (return to lender)."})
+            if not (attrs.get("party_name") or "").strip():
+                raise serializers.ValidationError({"party_name": "External company / party name is required."})
 
         qty = attrs.get("quantity")
         if not qty or qty <= Decimal("0"):
             raise serializers.ValidationError({"quantity": "Quantity must be greater than zero."})
 
+        attrs["transfer_type"] = t_type
         attrs["resolved_item"] = item_obj
         attrs["resolved_from"] = from_branch_obj
         attrs["resolved_to"] = to_branch_obj
@@ -544,49 +728,120 @@ class StockTransferSerializer(serializers.ModelSerializer):
         from django.core.exceptions import ValidationError as DjangoValidationError
         import time
 
+        t_type = validated_data.get("transfer_type", "Internal")
         item = validated_data["resolved_item"]
         from_b = validated_data["resolved_from"]
         to_b = validated_data["resolved_to"]
         qty = validated_data["quantity"]
+        party_name = (validated_data.get("party_name") or "").strip()
         notes = validated_data.get("notes", "")
+        unit_val = validated_data.get("unit_value") or item.selling_price or item.purchase_price or Decimal("0.00")
         user = self.context.get("request").user if self.context.get("request") else None
 
-        code = f"TRF-{int(time.time())}"
+        prefix = "TRF" if t_type == "Internal" else "LN"
+        code = f"{prefix}-{int(time.time() * 1000) % 10000000}"
+        while StockTransfer.objects.filter(code=code).exists():
+            code = f"{prefix}-{int(time.time() * 1000) % 10000000}"
 
         try:
             with transaction.atomic():
-                # 1. Record Transfer Out from source branch
-                record_stock_movement(
-                    item=item,
-                    branch=from_b,
-                    movement_type="Transfer Out",
-                    direction="OUT",
-                    quantity=qty,
-                    reference_document=code,
-                    notes=f"Transfer to {to_b.name}. {notes}".strip(),
-                    user=user,
-                    check_duplicate=False,
-                    allow_negative=False,
-                )
-                # 2. Record Transfer In to destination branch
-                record_stock_movement(
-                    item=item,
-                    branch=to_b,
-                    movement_type="Transfer In",
-                    direction="IN",
-                    quantity=qty,
-                    reference_document=code,
-                    notes=f"Transfer from {from_b.name}. {notes}".strip(),
-                    user=user,
-                    check_duplicate=False,
-                    allow_negative=False,
-                )
-                # 3. Create StockTransfer record
+                if t_type == "Internal":
+                    record_stock_movement(
+                        item=item,
+                        branch=from_b,
+                        movement_type="Transfer Out",
+                        direction="OUT",
+                        quantity=qty,
+                        unit_cost=unit_val,
+                        reference_document=code,
+                        notes=f"Transfer to {to_b.name}. {notes}".strip(),
+                        user=user,
+                        check_duplicate=False,
+                        allow_negative=False,
+                    )
+                    record_stock_movement(
+                        item=item,
+                        branch=to_b,
+                        movement_type="Transfer In",
+                        direction="IN",
+                        quantity=qty,
+                        unit_cost=unit_val,
+                        reference_document=code,
+                        notes=f"Transfer from {from_b.name}. {notes}".strip(),
+                        user=user,
+                        check_duplicate=False,
+                        allow_negative=False,
+                    )
+                elif t_type == "Loan Out":
+                    record_stock_movement(
+                        item=item,
+                        branch=from_b,
+                        movement_type="Loan Out",
+                        direction="OUT",
+                        quantity=qty,
+                        unit_cost=unit_val,
+                        reference_document=code,
+                        notes=f"Loaned to {party_name}. {notes}".strip(),
+                        user=user,
+                        check_duplicate=False,
+                        allow_negative=False,
+                    )
+                elif t_type == "Loan In":
+                    record_stock_movement(
+                        item=item,
+                        branch=to_b,
+                        movement_type="Loan In",
+                        direction="IN",
+                        quantity=qty,
+                        unit_cost=unit_val,
+                        reference_document=code,
+                        notes=f"Borrowed from {party_name}. {notes}".strip(),
+                        user=user,
+                        check_duplicate=False,
+                        allow_negative=False,
+                    )
+                elif t_type == "Loan Return":
+                    if to_b:
+                        record_stock_movement(
+                            item=item,
+                            branch=to_b,
+                            movement_type="Loan Return",
+                            direction="IN",
+                            quantity=qty,
+                            unit_cost=unit_val,
+                            reference_document=code,
+                            notes=f"Loan returned by {party_name}. {notes}".strip(),
+                            user=user,
+                            check_duplicate=False,
+                            allow_negative=False,
+                        )
+                    elif from_b:
+                        record_stock_movement(
+                            item=item,
+                            branch=from_b,
+                            movement_type="Loan Return",
+                            direction="OUT",
+                            quantity=qty,
+                            unit_cost=unit_val,
+                            reference_document=code,
+                            notes=f"Borrowed stock returned to {party_name}. {notes}".strip(),
+                            user=user,
+                            check_duplicate=False,
+                            allow_negative=False,
+                        )
+
                 transfer = StockTransfer.objects.create(
                     code=code,
+                    transfer_type=t_type,
                     item=item,
                     from_branch=from_b,
                     to_branch=to_b,
+                    party_name=party_name,
+                    party_phone=(validated_data.get("party_phone") or "").strip(),
+                    party_gstin=(validated_data.get("party_gstin") or "").strip().upper(),
+                    party_address=(validated_data.get("party_address") or "").strip(),
+                    expected_return_date=validated_data.get("expected_return_date"),
+                    unit_value=unit_val,
                     quantity=qty,
                     status="Completed",
                     notes=notes,
@@ -595,4 +850,105 @@ class StockTransferSerializer(serializers.ModelSerializer):
                 return transfer
         except DjangoValidationError as exc:
             raise serializers.ValidationError({"detail": str(exc.message if hasattr(exc, "message") else exc)})
+
+
+class CustomerReserveMovementSerializer(serializers.ModelSerializer):
+    """Serializes immutable movements for customer-reserved store boxes."""
+
+    class Meta:
+        model = CustomerReserveMovement
+        fields = [
+            "id",
+            "movement_type",
+            "quantity",
+            "balance_after",
+            "handover_to",
+            "reference",
+            "notes",
+            "created_by",
+            "created_by_name",
+            "created_at",
+        ]
+        read_only_fields = fields
+
+
+class CustomerReserveStockSerializer(serializers.ModelSerializer):
+    """Serializes customer extra/buffer stock boxes with location & live remaining balance."""
+
+    customer_name = serializers.CharField(source="customer.name", read_only=True)
+    item_code = serializers.CharField(source="item.code", read_only=True)
+    item_name = serializers.CharField(source="item.name", read_only=True)
+    uom_code = serializers.CharField(source="item.uom.code", read_only=True)
+    branch_name = serializers.CharField(source="branch.name", read_only=True)
+    sales_order_code = serializers.CharField(source="sales_order.code", read_only=True)
+    production_order_code = serializers.CharField(source="production_order.code", read_only=True)
+    movements = CustomerReserveMovementSerializer(many=True, read_only=True)
+
+    class Meta:
+        model = CustomerReserveStock
+        fields = [
+            "id",
+            "uuid",
+            "code",
+            "customer",
+            "customer_name",
+            "item",
+            "item_code",
+            "item_name",
+            "uom_code",
+            "branch",
+            "branch_name",
+            "sales_order",
+            "sales_order_code",
+            "production_order",
+            "production_order_code",
+            "storage_location",
+            "initial_quantity",
+            "issued_quantity",
+            "remaining_quantity",
+            "status",
+            "notes",
+            "movements",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = [
+            "id",
+            "uuid",
+            "issued_quantity",
+            "remaining_quantity",
+            "status",
+            "movements",
+            "created_at",
+            "updated_at",
+        ]
+
+    def create(self, validated_data):
+        from django.db import transaction
+        from apps.finance.models import FinanceSequence
+
+        request = self.context.get("request")
+        user = request.user if request and getattr(request, "user", None) and request.user.is_authenticated else None
+
+        if not validated_data.get("code"):
+            validated_data["code"] = FinanceSequence.next_code("RES")
+
+        qty = validated_data["initial_quantity"]
+        validated_data["issued_quantity"] = Decimal("0.0000")
+        validated_data["remaining_quantity"] = qty
+        validated_data["status"] = "Stored"
+
+        with transaction.atomic():
+            reserve = CustomerReserveStock.objects.create(**validated_data)
+            CustomerReserveMovement.objects.create(
+                reserve=reserve,
+                movement_type="Store In",
+                quantity=qty,
+                balance_after=qty,
+                reference=reserve.sales_order.code if reserve.sales_order else (reserve.production_order.code if reserve.production_order else ""),
+                notes=f"Stored at {reserve.storage_location}. {reserve.notes}".strip(),
+                created_by=user,
+                created_by_name=getattr(user, "name", "") or "System",
+            )
+            return reserve
 

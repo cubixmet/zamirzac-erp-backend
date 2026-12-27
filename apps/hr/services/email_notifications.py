@@ -21,10 +21,81 @@ from apps.core.models import AuditLog
 logger = logging.getLogger(__name__)
 
 WELCOME_EMAIL_COOLDOWN_SECONDS = 60
+PASSWORD_RESET_COOLDOWN_SECONDS = 60
 
 
 def _welcome_lock_key(email: str) -> str:
     return f"welcome_email_lock:{hashlib.sha256(email.encode('utf-8')).hexdigest()}"
+
+
+def _password_reset_lock_key(email: str) -> str:
+    return f"password_reset_lock:{hashlib.sha256(email.encode('utf-8')).hexdigest()}"
+
+
+def claim_password_reset_slot(
+    email: str, cooldown_seconds: int = PASSWORD_RESET_COOLDOWN_SECONDS
+) -> bool:
+    """Rate-limit password reset emails per normalized address."""
+    normalized = (email or "").strip().lower()
+    if not normalized:
+        return False
+    try:
+        return bool(cache.add(_password_reset_lock_key(normalized), 1, timeout=cooldown_seconds))
+    except Exception:
+        return True
+
+
+def release_password_reset_slot(email: str) -> None:
+    """Release cooldown lock when password reset email dispatch fails."""
+    normalized = (email or "").strip().lower()
+    if not normalized:
+        return
+    try:
+        cache.delete(_password_reset_lock_key(normalized))
+    except Exception:
+        pass
+
+
+def _resolve_mail_transport():
+    """Return (from_email, connection_or_none) honouring Communication settings in non-test runs."""
+    from django.core.mail import get_connection
+    from apps.core.models import Company, SystemSetting
+
+    company = Company.objects.first()
+    company_name = (company.name if company and company.name else None) or getattr(
+        settings, "COMPANY_NAME", "Zamirzac Solutions"
+    )
+    comm_setting = SystemSetting.objects.filter(section="communication").first()
+    comm_data = comm_setting.data if comm_setting and isinstance(comm_setting.data, dict) else {}
+
+    from_email = comm_data.get("from_address") or getattr(
+        settings, "DEFAULT_FROM_EMAIL", "no-reply@zamirzac.com"
+    )
+
+    backend_path = getattr(settings, "EMAIL_BACKEND", "")
+    if "locmem" in backend_path:
+        return company_name, from_email, None
+
+    smtp_user = comm_data.get("smtp_user") or getattr(settings, "EMAIL_HOST_USER", "")
+    smtp_password = comm_data.get("smtp_password") or getattr(settings, "EMAIL_HOST_PASSWORD", "")
+    if comm_data.get("smtp_host") or (smtp_user and smtp_password):
+        host = comm_data.get("smtp_host") or getattr(settings, "EMAIL_HOST", "smtp.gmail.com")
+        try:
+            port = int(comm_data.get("smtp_port") or getattr(settings, "EMAIL_PORT", 587))
+        except (ValueError, TypeError):
+            port = 587
+        conn = get_connection(
+            backend="django.core.mail.backends.smtp.EmailBackend",
+            host=host,
+            port=port,
+            username=smtp_user or None,
+            password=smtp_password or None,
+            use_tls=True if port == 587 else getattr(settings, "EMAIL_USE_TLS", True),
+            fail_silently=False,
+        )
+        return company_name, from_email, conn
+
+    return company_name, from_email, None
 
 
 def claim_welcome_email_slot(
@@ -330,6 +401,112 @@ def send_payroll_slip_email(slip, request_user=None):
         "recipient": recipient_email,
         "error": err_msg if not sent else None,
         "message": f"Payslip emailed to {recipient_email}" if sent else f"Failed to deliver email: {err_msg}",
+    }
+
+
+def send_password_reset_email(user, reset_url: str, request_user=None):
+    """
+    Dispatches a branded single-use password reset link email to `user.email`.
+    Never logs or returns the reset URL/token to unauthenticated callers.
+    """
+    from django.utils.html import escape
+
+    recipient_email = (getattr(user, "email", None) or "").strip()
+    if not recipient_email or "@" not in recipient_email:
+        return {
+            "success": False,
+            "error": "NO_EMAIL",
+            "message": "User has no valid email address.",
+        }
+
+    company_name, from_email, conn = _resolve_mail_transport()
+    user_name = (getattr(user, "name", None) or "").strip() or recipient_email.split("@")[0]
+    subject = f"Reset your {company_name} password"
+
+    text_content = (
+        f"Hello {user_name},\n\n"
+        f"We received a request to reset the password for your {company_name} ERP account.\n"
+        f"Open the secure single-use link below to choose a new password:\n\n"
+        f"{reset_url}\n\n"
+        f"If you did not request this password reset, you can safely ignore this email — your password has not changed.\n"
+    )
+
+    html_content = f"""
+<!DOCTYPE html>
+<html lang="en">
+<body style="margin:0; padding:0; background-color:#f4f6f9; font-family:-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif; color:#0f172a;">
+  <table role="presentation" cellpadding="0" cellspacing="0" width="100%" style="background-color:#f4f6f9; padding:32px 16px;">
+    <tr>
+      <td align="center">
+        <table role="presentation" cellpadding="0" cellspacing="0" width="100%" style="max-width:560px; background:#ffffff; border-radius:10px; overflow:hidden; border:1px solid #e2e8f0;">
+          <tr>
+            <td style="background:#13213f; padding:26px 28px; text-align:center; color:#ffffff;">
+              <div style="font-size:20px; font-weight:700;">{escape(company_name)}</div>
+              <div style="font-size:13px; color:#cbd5e1; margin-top:4px;">Password Reset Request</div>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:28px; font-size:15px; line-height:1.6; color:#334155;">
+              <p style="margin:0 0 14px 0; font-weight:600; color:#0f172a;">Hello {escape(user_name)},</p>
+              <p style="margin:0 0 18px 0;">
+                We received a request to reset your password for <strong>{escape(company_name)}</strong>.
+                Use the button below to set a new password. This link can be used only once.
+              </p>
+              <div style="text-align:center; margin:26px 0;">
+                <a href="{escape(reset_url)}" target="_blank" style="display:inline-block; background-color:#2563eb; color:#ffffff; text-decoration:none; padding:12px 28px; border-radius:7px; font-weight:600; font-size:15px;">
+                  Reset Password
+                </a>
+              </div>
+              <p style="margin:0 0 12px 0; font-size:13px; color:#64748b;">
+                If the button does not work, copy and paste this link into your browser:<br />
+                <a href="{escape(reset_url)}" style="color:#2563eb; word-break:break-all;">{escape(reset_url)}</a>
+              </p>
+              <p style="margin:18px 0 0 0; font-size:13px; color:#64748b; border-top:1px solid #e2e8f0; padding-top:14px;">
+                Did not request this? Ignore this email and your password will remain unchanged.
+              </p>
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>
+""".strip()
+
+    try:
+        msg = EmailMultiAlternatives(
+            subject=subject,
+            body=text_content,
+            from_email=from_email,
+            to=[recipient_email],
+            connection=conn,
+        )
+        msg.attach_alternative(html_content, "text/html")
+        msg.send(fail_silently=False)
+        sent = True
+        err_msg = ""
+    except Exception as exc:
+        logger.exception("Failed to send password reset email to %s: %s", recipient_email, exc)
+        sent = False
+        err_msg = str(exc)
+
+    try:
+        AuditLog.objects.create(
+            user=request_user if getattr(request_user, "is_authenticated", False) else user,
+            user_name=getattr(request_user, "name", None) if getattr(request_user, "is_authenticated", False) else user_name,
+            action="Password Reset Email Sent" if sent else "Password Reset Email Failed",
+            module="Authentication",
+            record=recipient_email,
+            description=f"Password reset link dispatched to {recipient_email}." if sent else f"Password reset email failed for {recipient_email}: {err_msg}",
+        )
+    except Exception:
+        pass
+
+    return {
+        "success": sent,
+        "recipient": recipient_email,
+        "error": err_msg if not sent else None,
     }
     
 

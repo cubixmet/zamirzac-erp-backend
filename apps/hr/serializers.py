@@ -4,6 +4,7 @@ Matches frontend types in src/data/hr.ts and enforces validation.
 """
 
 import base64
+from decimal import Decimal
 from django.core.files.base import ContentFile
 from rest_framework import serializers
 
@@ -13,6 +14,8 @@ from apps.hr.models import (
     Department,
     Designation,
     Employee,
+    ExpenseClaim,
+    Holiday,
     LeaveRequest,
     LeaveType,
     PayrollRun,
@@ -80,6 +83,86 @@ def validate_and_decode_selfie(raw_value, filename_prefix: str = "selfie") -> Co
     return ContentFile(decoded, name=f"{filename_prefix}.{detected_ext}")
 
 
+def get_hr_policy_data() -> dict:
+    """Return merged HR/Payroll/Attendance/Travel settings from SystemSetting('hr')."""
+    from apps.core.models import SystemSetting
+    from apps.core.views import get_default_setting_data
+
+    defaults = get_default_setting_data("hr")
+    setting = SystemSetting.objects.filter(section="hr").first()
+    if setting and isinstance(setting.data, dict):
+        return {**defaults, **setting.data}
+    return defaults
+
+
+def compute_role_salary_split(
+    gross: Decimal,
+    designation: Designation | None = None,
+    hr_policy: dict | None = None,
+) -> tuple[Decimal, Decimal, Decimal]:
+    """
+    Splits gross salary into (basic_salary, role_allowance, resolved_gross)
+    using configured role/designation split rules when available.
+    """
+    policy = hr_policy if hr_policy is not None else get_hr_policy_data()
+    splits = policy.get("role_salary_splits") or {}
+    base_cfg = Decimal("0.00")
+    role_cfg = Decimal("0.00")
+
+    if designation is not None:
+        title_key = (designation.title or "").strip().lower()
+        for k, v in splits.items():
+            if str(k).strip().lower() == title_key and isinstance(v, dict):
+                base_cfg = Decimal(str(v.get("base_salary", 0) or 0))
+                role_cfg = Decimal(str(v.get("role_allowance", 0) or 0))
+                break
+        if base_cfg == Decimal("0.00") and role_cfg == Decimal("0.00"):
+            base_cfg = Decimal(str(designation.default_base_salary or 0))
+            role_cfg = Decimal(str(designation.default_role_allowance or 0))
+
+    gross = Decimal(str(gross or 0)).quantize(Decimal("0.01"))
+    if base_cfg > Decimal("0.00") or role_cfg > Decimal("0.00"):
+        if gross <= Decimal("0.00"):
+            basic = base_cfg.quantize(Decimal("0.01"))
+            role_alw = role_cfg.quantize(Decimal("0.01"))
+            return basic, role_alw, (basic + role_alw).quantize(Decimal("0.01"))
+        if base_cfg > Decimal("0.00"):
+            basic = min(gross, base_cfg).quantize(Decimal("0.01"))
+            role_alw = max(Decimal("0.00"), gross - basic).quantize(Decimal("0.01"))
+            return basic, role_alw, gross
+        role_alw = min(gross, role_cfg).quantize(Decimal("0.01"))
+        basic = max(Decimal("0.00"), gross - role_alw).quantize(Decimal("0.01"))
+        return basic, role_alw, gross
+
+    if gross > Decimal("0.00"):
+        basic = (gross * Decimal("0.50")).quantize(Decimal("0.01"))
+        return basic, Decimal("0.00"), gross
+    return Decimal("0.00"), Decimal("0.00"), Decimal("0.00")
+
+
+class HolidaySerializer(serializers.ModelSerializer):
+    """Holiday calendar serializer."""
+
+    branch_name = serializers.CharField(source="branch.name", read_only=True, default="All Branches")
+
+    class Meta:
+        model = Holiday
+        fields = [
+            "id",
+            "uuid",
+            "date",
+            "name",
+            "holiday_type",
+            "branch",
+            "branch_name",
+            "description",
+            "is_active",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = ["id", "uuid", "created_at", "updated_at"]
+
+
 class DepartmentSerializer(serializers.ModelSerializer):
     """Department serializer."""
 
@@ -117,6 +200,8 @@ class DesignationSerializer(serializers.ModelSerializer):
             "grade",
             "min_salary",
             "max_salary",
+            "default_base_salary",
+            "default_role_allowance",
             "is_active",
             "created_at",
             "updated_at",
@@ -169,6 +254,7 @@ class EmployeeSerializer(serializers.ModelSerializer):
             "account_number",
             "account_number_masked",
             "basic_salary",
+            "role_allowance",
             "hra",
             "conveyance",
             "special_allowance",
@@ -218,6 +304,23 @@ class EmployeeSerializer(serializers.ModelSerializer):
                 count += 1
                 code = f"EMP-{count:02d}"
             validated_data["code"] = code
+
+        # Auto-split Basic + Role Allowance when gross is provided without explicit breakdown
+        gross = Decimal(str(validated_data.get("gross_salary") or 0))
+        basic = Decimal(str(validated_data.get("basic_salary") or 0))
+        role_alw = Decimal(str(validated_data.get("role_allowance") or 0))
+        hra = Decimal(str(validated_data.get("hra") or 0))
+        conv = Decimal(str(validated_data.get("conveyance") or 0))
+        spec = Decimal(str(validated_data.get("special_allowance") or 0))
+        desig = validated_data.get("designation")
+        if (gross > Decimal("0") and basic == Decimal("0") and role_alw == Decimal("0")) or (
+            desig and gross == Decimal("0") and basic == Decimal("0") and role_alw == Decimal("0")
+        ):
+            calc_basic, calc_role, calc_gross = compute_role_salary_split(gross, designation=desig)
+            if calc_gross > Decimal("0"):
+                validated_data["basic_salary"] = calc_basic
+                validated_data["role_allowance"] = calc_role
+                validated_data["gross_salary"] = (calc_gross + hra + conv + spec).quantize(Decimal("0.01"))
         return super().create(validated_data)
 
 
@@ -239,12 +342,18 @@ class AttendanceRecordSerializer(serializers.ModelSerializer):
             "status",
             "check_in",
             "check_out",
+            "auto_clocked_out",
+            "ot_check_in",
+            "ot_check_out",
+            "ot_hours",
+            "late_minutes",
             "hours_worked",
             "location",
             "latitude",
             "longitude",
             "accuracy_meters",
             "selfie",
+            "check_out_selfie",
             "created_at",
             "updated_at",
         ]
@@ -259,6 +368,11 @@ class AttendancePunchSerializer(serializers.Serializer):
     branch_id = serializers.IntegerField(required=False, allow_null=True)
     employee_id = serializers.IntegerField(required=False, allow_null=True)
     selfie = serializers.CharField(required=False, allow_blank=True, allow_null=True)
+    action = serializers.ChoiceField(
+        choices=["auto", "ot_in", "ot_out"],
+        required=False,
+        default="auto",
+    )
 
     def to_internal_value(self, data):
         data = data.copy() if hasattr(data, "copy") else dict(data)
@@ -458,12 +572,17 @@ class PayrollSlipSerializer(serializers.ModelSerializer):
             "working_days",
             "lop_days",
             "basic",
+            "role_allowance",
             "hra",
             "conveyance",
             "special",
             "overtime",
             "ta",
+            "reimbursement",
             "adjust",
+            "late_minutes",
+            "late_deduction",
+            "sandwich_lop_days",
             "pf",
             "esi",
             "pt",
@@ -631,5 +750,125 @@ class TravelClaimSerializer(serializers.ModelSerializer):
             while TravelClaim.objects.filter(code=code).exists():
                 count += 1
                 code = f"TRV-{count:03d}"
+            validated_data["code"] = code
+
+        raw_vehicle = (validated_data.get("vehicle") or "").strip()
+        if raw_vehicle in ("Two-wheeler", "Car", ""):
+            raw_vehicle = "Own Vehicle"
+        validated_data["vehicle"] = raw_vehicle
+
+        policy = get_hr_policy_data()
+        km = Decimal(str(validated_data.get("km") or 0))
+        if raw_vehicle == "Company Vehicle":
+            cfg_rate = Decimal(str(policy.get("company_vehicle_rate_per_km") or "0.00"))
+        else:
+            cfg_rate = Decimal(str(policy.get("own_vehicle_rate_per_km") or "6.00"))
+
+        if not validated_data.get("rate_per_km"):
+            validated_data["rate_per_km"] = cfg_rate.quantize(Decimal("0.01"))
+        if km > Decimal("0") and not validated_data.get("allowance"):
+            validated_data["allowance"] = (km * Decimal(str(validated_data["rate_per_km"]))).quantize(Decimal("0.01"))
+
+        return super().create(validated_data)
+
+
+class ExpenseClaimSerializer(serializers.ModelSerializer):
+    """Serializer for employee out-of-pocket company expense reimbursement claims."""
+
+    code = serializers.CharField(required=False, allow_blank=True)
+    employee = serializers.PrimaryKeyRelatedField(
+        queryset=Employee.objects.all(), required=False, allow_null=True
+    )
+    employee_code = serializers.CharField(source="employee.code", read_only=True)
+    employee_name = serializers.CharField(source="employee.name", read_only=True)
+    payroll_run_code = serializers.CharField(source="payroll_run.code", read_only=True, default=None)
+    payment_account_name = serializers.CharField(source="payment_account.name", read_only=True, default=None)
+    journal_entry_number = serializers.CharField(source="journal_entry.entry_number", read_only=True, default=None)
+    receipt_url = serializers.SerializerMethodField()
+
+    class Meta:
+        model = ExpenseClaim
+        fields = [
+            "id",
+            "uuid",
+            "code",
+            "employee",
+            "employee_code",
+            "employee_name",
+            "expense_date",
+            "expense_time",
+            "category",
+            "title",
+            "amount",
+            "receipt",
+            "receipt_url",
+            "notes",
+            "status",
+            "approved_by",
+            "approved_at",
+            "rejection_reason",
+            "payroll_run",
+            "payroll_run_code",
+            "payment_account",
+            "payment_account_name",
+            "journal_entry",
+            "journal_entry_number",
+            "paid_at",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = [
+            "id",
+            "uuid",
+            "status",
+            "approved_by",
+            "approved_at",
+            "rejection_reason",
+            "payroll_run",
+            "payment_account",
+            "journal_entry",
+            "paid_at",
+            "created_at",
+            "updated_at",
+        ]
+
+    def get_receipt_url(self, obj) -> str | None:
+        if not getattr(obj, "receipt", None):
+            return None
+        try:
+            url = obj.receipt.url
+            req = self.context.get("request")
+            return req.build_absolute_uri(url) if req else url
+        except Exception:
+            return None
+
+    def validate_receipt(self, value):
+        if value and getattr(value, "size", 0) > 10 * 1024 * 1024:
+            raise serializers.ValidationError("Receipt file cannot exceed 10 MB.")
+        return value
+
+    def create(self, validated_data):
+        req = self.context.get("request")
+        user = getattr(req, "user", None) if req else None
+        if validated_data.get("employee") is None and user and getattr(user, "is_authenticated", False):
+            emp_obj = None
+            if getattr(user, "email", None):
+                emp_obj = Employee.objects.filter(email__iexact=user.email, is_active=True).first()
+            if not emp_obj and getattr(user, "name", None):
+                emp_obj = Employee.objects.filter(name__iexact=user.name, is_active=True).first()
+            if not emp_obj and (getattr(user, "is_superuser", False) or getattr(user, "is_staff", False)):
+                emp_obj = Employee.objects.filter(is_active=True).first()
+            if not emp_obj:
+                raise serializers.ValidationError(
+                    {"detail": "No active employee profile is linked to your user account."}
+                )
+            validated_data["employee"] = emp_obj
+
+        if not validated_data.get("code"):
+            count = ExpenseClaim.objects.count() + 1
+            code = f"EXP-{count:04d}"
+            while ExpenseClaim.objects.filter(code=code).exists():
+                count += 1
+                code = f"EXP-{count:04d}"
             validated_data["code"] = code
         return super().create(validated_data)
