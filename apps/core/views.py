@@ -3,15 +3,21 @@ API views and ViewSets for authentication, users, roles, branches, and company c
 """
 
 import logging
+import re
 import secrets
 import string
 import uuid
+from urllib.parse import urlparse
 from django.conf import settings
+from django.contrib.auth.password_validation import validate_password
+from django.contrib.auth.tokens import default_token_generator
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.signing import BadSignature, SignatureExpired, TimestampSigner
 from django.core.validators import validate_email
 from django.db import connection, models, transaction
 from django.http import FileResponse, Http404
+from django.utils.encoding import force_bytes, force_str
+from django.utils.http import urlsafe_base64_decode, urlsafe_base64_encode
 from rest_framework import mixins, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied, ValidationError
@@ -346,6 +352,169 @@ class ChangePasswordView(APIView):
         return Response({"success": True, "message": "Password changed successfully."})
 
 
+def _resolve_safe_frontend_url(request) -> str:
+    """
+    Resolve frontend base URL for email links without trusting arbitrary Host/Origin headers
+    (prevents host-header poisoning attacks on password reset links).
+    """
+    configured = (getattr(settings, "FRONTEND_URL", "") or "http://localhost:8080").rstrip("/")
+    origin = (request.headers.get("Origin") or "").strip().rstrip("/")
+    if not origin:
+        return configured
+
+    allowed_origins = {o.rstrip("/") for o in getattr(settings, "CORS_ALLOWED_ORIGINS", [])}
+    if origin in allowed_origins or origin == configured:
+        return origin
+
+    parsed = urlparse(origin)
+    if parsed.scheme in ("http", "https") and parsed.hostname in ("localhost", "127.0.0.1"):
+        return origin
+
+    return configured
+
+
+def _revoke_user_sessions(user) -> None:
+    """Blacklist all active JWT refresh tokens for `user` so compromised sessions are terminated."""
+    try:
+        from rest_framework_simplejwt.token_blacklist.models import BlacklistedToken, OutstandingToken
+
+        for token_obj in OutstandingToken.objects.filter(user=user):
+            BlacklistedToken.objects.get_or_create(token=token_obj)
+    except Exception as exc:
+        logger.warning("Failed to revoke sessions for user %s: %s", getattr(user, "id", user), exc)
+
+
+def _validate_strong_password(new_password: str, user=None) -> str | None:
+    """Enforce at least 8 chars, one digit, one special symbol, plus Django's password validators."""
+    if not new_password or len(new_password) < 8:
+        return "Password must be at least 8 characters long."
+    if not re.search(r"\d", new_password):
+        return "Password must contain at least one number."
+    if not re.search(r"[^A-Za-z0-9]", new_password):
+        return "Password must contain at least one special symbol."
+    try:
+        validate_password(new_password, user=user)
+    except DjangoValidationError as exc:
+        return " ".join(exc.messages)
+    return None
+
+
+class ForgotPasswordView(APIView):
+    """
+    Public password-reset request endpoint.
+    Follows OWASP Forgot Password best practices:
+    - Never reveals whether an email exists (anti-enumeration 200 response).
+    - Enforces per-email cooldown throttling to prevent email flooding.
+    - Dispatches a single-use cryptographic link strictly via email (never returned in HTTP response).
+    """
+
+    permission_classes = [AllowAny]
+
+    GENERIC_RESPONSE = {
+        "success": True,
+        "message": "If an account exists for that email address, a password reset link will arrive shortly.",
+    }
+
+    def post(self, request):
+        from apps.hr.services.email_notifications import (
+            claim_password_reset_slot,
+            release_password_reset_slot,
+            send_password_reset_email,
+        )
+
+        raw_email = str(request.data.get("email") or "").strip().lower()
+        try:
+            validate_email(raw_email)
+        except DjangoValidationError:
+            return Response(
+                {"error": "Please enter a valid email address."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        user = User.objects.filter(email__iexact=raw_email, is_active=True).first()
+        if not user:
+            return Response(self.GENERIC_RESPONSE, status=status.HTTP_200_OK)
+
+        if not claim_password_reset_slot(raw_email):
+            return Response(self.GENERIC_RESPONSE, status=status.HTTP_200_OK)
+
+        uid = urlsafe_base64_encode(force_bytes(user.pk))
+        token = default_token_generator.make_token(user)
+        base_url = _resolve_safe_frontend_url(request)
+        reset_url = f"{base_url}/reset-password?uid={uid}&token={token}"
+
+        res = send_password_reset_email(user=user, reset_url=reset_url)
+        if not res.get("success"):
+            release_password_reset_slot(raw_email)
+
+        return Response(self.GENERIC_RESPONSE, status=status.HTTP_200_OK)
+
+
+class ResetPasswordConfirmView(APIView):
+    """
+    Public endpoint completing password reset from an emailed single-use link.
+    Verifies uid + Django cryptographic token, updates password, invalidates link,
+    and revokes all active JWT refresh tokens.
+    """
+
+    permission_classes = [AllowAny]
+
+    INVALID_LINK_MSG = "This password reset link is invalid or has expired. Please request a new reset link."
+
+    def post(self, request):
+        uid = str(request.data.get("uid") or "").strip()
+        token = str(request.data.get("token") or "").strip()
+        new_password = request.data.get("new_password") or ""
+        confirm_password = request.data.get("confirm_password")
+
+        if not uid or not token:
+            return Response({"error": self.INVALID_LINK_MSG}, status=status.HTTP_400_BAD_REQUEST)
+
+        if confirm_password is not None and new_password != confirm_password:
+            return Response(
+                {"error": "New password and confirmation do not match."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            user_id = force_str(urlsafe_base64_decode(uid))
+            user = User.objects.filter(pk=user_id, is_active=True).first()
+        except Exception:
+            user = None
+
+        if not user or not default_token_generator.check_token(user, token):
+            return Response({"error": self.INVALID_LINK_MSG}, status=status.HTTP_400_BAD_REQUEST)
+
+        pwd_err = _validate_strong_password(new_password, user=user)
+        if pwd_err:
+            return Response({"error": pwd_err}, status=status.HTTP_400_BAD_REQUEST)
+
+        with transaction.atomic():
+            user.set_password(new_password)
+            user.save(update_fields=["password"])
+            _revoke_user_sessions(user)
+
+        try:
+            AuditLog.objects.create(
+                user=user,
+                user_name=user.name,
+                action="Password Reset",
+                module="Authentication",
+                record=user.email,
+                description=f"User {user.name} ({user.email}) completed self-service password reset.",
+            )
+        except Exception:
+            pass
+
+        return Response(
+            {
+                "success": True,
+                "message": "Your password has been updated. Please sign in with your new password.",
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
 def sync_user_to_employee(user, raw_password=None, frontend_url=None, request_user=None, send_email=True):
     """
     Ensures an Employee record exists in apps.hr.models.Employee matching the User account,
@@ -661,6 +830,56 @@ class UserViewSet(viewsets.ModelViewSet):
                 "success": True,
                 "message": f"Welcome credentials email sent to {email}.",
                 "recipient": email,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+    @action(detail=True, methods=["post"], url_path="send-reset-link")
+    def send_reset_link(self, request, pk=None):
+        """Admin-triggered password reset email dispatch that also revokes active sessions."""
+        from apps.hr.services.email_notifications import (
+            claim_password_reset_slot,
+            release_password_reset_slot,
+            send_password_reset_email,
+        )
+
+        target = self.get_object()
+        actor = request.user
+        if not getattr(actor, "is_superuser", False) and _user_exceeds_actor(target, actor):
+            raise PermissionDenied("You cannot reset the password of a superuser or higher-privilege account.")
+
+        email = (target.email or "").strip().lower()
+        if not email or "@" not in email:
+            return Response(
+                {"success": False, "error": "User does not have a valid email configured."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if not claim_password_reset_slot(email):
+            return Response(
+                {"success": False, "error": "Reset link was sent recently. Please wait 60 seconds."},
+                status=status.HTTP_429_TOO_MANY_REQUESTS,
+            )
+
+        uid = urlsafe_base64_encode(force_bytes(target.pk))
+        token = default_token_generator.make_token(target)
+        base_url = _resolve_safe_frontend_url(request)
+        reset_url = f"{base_url}/reset-password?uid={uid}&token={token}"
+
+        res = send_password_reset_email(user=target, reset_url=reset_url, request_user=actor)
+        if not res.get("success"):
+            release_password_reset_slot(email)
+            return Response(
+                {"success": False, "error": res.get("error") or "Failed to send password reset email via SMTP."},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        _revoke_user_sessions(target)
+        return Response(
+            {
+                "success": True,
+                "recipient": email,
+                "message": f"Password reset link sent to {email} and active sessions terminated.",
             },
             status=status.HTTP_200_OK,
         )
@@ -1975,6 +2194,255 @@ class TabularExportView(APIView):
             )
         except ValueError as exc:
             return Response({"error": {"message": str(exc)}}, status=status.HTTP_400_BAD_REQUEST)
+
+
+def handle_order_handover_request(request, *, sales_order=None, production_order=None):
+    """
+    Shared handler for GET/POST rich-text handover documentation on both
+    Sales Orders and Production Orders.
+    """
+    from apps.common.utils import sanitize_rich_html
+    from apps.core.models import OrderHandoverNote
+    from apps.core.serializers import OrderHandoverNoteSerializer
+
+    target = sales_order or production_order
+    entries_qs = (
+        OrderHandoverNote.objects.filter(sales_order=sales_order)
+        if sales_order is not None
+        else OrderHandoverNote.objects.filter(production_order=production_order)
+    )
+    if request.method == "GET":
+        return Response(
+            {
+                "handover_doc": target.handover_doc or "",
+                "entries": OrderHandoverNoteSerializer(entries_qs, many=True).data,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+    # POST: optionally update pinned handover_doc and/or append chronological note entry
+    if "handover_doc" in request.data:
+        target.handover_doc = sanitize_rich_html(request.data.get("handover_doc"))
+        target.save(update_fields=["handover_doc", "updated_at"])
+
+    note_raw = request.data.get("note_html")
+    stage = str(request.data.get("stage") or "Design").strip()
+    valid_stages = {c[0] for c in OrderHandoverNote.STAGE_CHOICES}
+    if stage not in valid_stages:
+        stage = "Design"
+
+    created_entry = None
+    cleaned_note = sanitize_rich_html(note_raw) if note_raw else ""
+    if cleaned_note:
+        author_name = (
+            getattr(request.user, "name", "")
+            or getattr(request.user, "email", "")
+            or "Staff"
+        )
+        created_entry = OrderHandoverNote.objects.create(
+            sales_order=sales_order,
+            production_order=production_order,
+            stage=stage,
+            note_html=cleaned_note,
+            author=request.user if request.user.is_authenticated else None,
+            author_name=author_name,
+        )
+
+    if not created_entry and "handover_doc" not in request.data:
+        return Response(
+            {"error": "Provide handover_doc or a non-empty note_html."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    return Response(
+        {
+            "success": True,
+            "handover_doc": target.handover_doc or "",
+            "entry": OrderHandoverNoteSerializer(created_entry).data if created_entry else None,
+            "entries": OrderHandoverNoteSerializer(entries_qs, many=True).data,
+        },
+        status=status.HTTP_201_CREATED if created_entry else status.HTTP_200_OK,
+    )
+
+
+def _user_has_perm(user, module: str, action: str) -> bool:
+    if not user or not user.is_authenticated:
+        return False
+    if getattr(user, "is_superuser", False):
+        return True
+    role = getattr(user, "role", None)
+    if not role or not isinstance(getattr(role, "matrix", None), dict):
+        return False
+    return bool(role.matrix.get(module, {}).get(action))
+
+
+class OrderTrackerView(APIView):
+    """
+    Centralized live order status feed combining Sales Orders, linked Production Orders,
+    and handover summaries for the topbar/dashboard Order Status Tracker.
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        from apps.manufacturing.models import ProductionOrder
+        from apps.sales.models import SalesOrder
+
+        can_view_sales = _user_has_perm(request.user, "Sales", "View")
+        can_view_mfg = _user_has_perm(request.user, "Manufacturing", "View")
+        if not can_view_sales and not can_view_mfg:
+            return Response({"results": [], "counts": {}}, status=status.HTTP_200_OK)
+
+        can_edit_sales = _user_has_perm(request.user, "Sales", "Edit")
+        can_edit_mfg = _user_has_perm(request.user, "Manufacturing", "Edit")
+        include_done = str(request.query_params.get("include_done") or "").lower() in ("1", "true")
+
+        results = []
+
+        if can_view_sales:
+            so_qs = SalesOrder.objects.select_related("customer").prefetch_related(
+                "production_orders", "handover_entries"
+            )
+            if not include_done:
+                so_qs = so_qs.exclude(status="Cancelled")
+            for so in so_qs.order_by("-order_date", "-id")[:100]:
+                linked_pos = list(so.production_orders.all())
+                latest = so.handover_entries.first()
+                results.append(
+                    {
+                        "uid": f"SO-{so.id}",
+                        "kind": "sales_order",
+                        "id": so.id,
+                        "code": so.code,
+                        "customer_name": so.customer.name if so.customer else "Customer",
+                        "date": str(so.order_date),
+                        "due_date": str(so.delivery_date or ""),
+                        "total_amount": float(so.total_amount or 0),
+                        "status": so.status,
+                        "has_handover_doc": bool((so.handover_doc or "").strip()),
+                        "latest_handover": (
+                            {
+                                "stage": latest.stage,
+                                "author_name": latest.author_name,
+                                "created_at": latest.created_at.isoformat() if latest.created_at else None,
+                            }
+                            if latest
+                            else None
+                        ),
+                        "linked_production": [
+                            {"id": po.id, "code": po.code, "status": po.status, "product_name": po.product.name}
+                            for po in linked_pos[:5]
+                        ],
+                        "can_edit": can_edit_sales,
+                        "route": "/sales/orders",
+                        "allowed_statuses": ["Confirmed", "In production", "Ready to dispatch", "Delivered", "Invoiced", "Cancelled"],
+                    }
+                )
+
+        if can_view_mfg:
+            po_qs = ProductionOrder.objects.select_related("product", "customer", "sales_order").prefetch_related(
+                "handover_entries"
+            )
+            if can_view_sales:
+                po_qs = po_qs.filter(sales_order__isnull=True)
+            if not include_done:
+                po_qs = po_qs.exclude(status="Cancelled")
+            for po in po_qs.order_by("-order_date", "-id")[:60]:
+                latest = po.handover_entries.first()
+                allowed = {
+                    "Draft": ["Draft", "Planned", "Cancelled"],
+                    "Planned": ["Draft", "Planned", "In Production", "Cancelled"],
+                    "In Production": ["In Production", "Completed", "Cancelled"],
+                    "Completed": ["Completed"],
+                    "Cancelled": ["Cancelled"],
+                }.get(po.status, [po.status])
+                results.append(
+                    {
+                        "uid": f"MO-{po.id}",
+                        "kind": "production_order",
+                        "id": po.id,
+                        "code": po.code,
+                        "customer_name": (po.customer.name if po.customer else po.purpose_notes or po.product.name),
+                        "date": str(po.order_date),
+                        "due_date": "",
+                        "total_amount": float(po.planned_quantity or 0),
+                        "status": po.status,
+                        "has_handover_doc": bool((po.handover_doc or "").strip()),
+                        "latest_handover": (
+                            {
+                                "stage": latest.stage,
+                                "author_name": latest.author_name,
+                                "created_at": latest.created_at.isoformat() if latest.created_at else None,
+                            }
+                            if latest
+                            else None
+                        ),
+                        "linked_production": [
+                            {"id": po.id, "code": po.code, "status": po.status, "product_name": po.product.name}
+                        ],
+                        "can_edit": can_edit_mfg,
+                        "route": "/manufacturing/orders",
+                        "allowed_statuses": allowed,
+                    }
+                )
+
+        return Response({"results": results}, status=status.HTTP_200_OK)
+
+
+class OrderTrackerStatusUpdateView(APIView):
+    """
+    Updates a Sales Order or Production Order status directly from the Order Tracker
+    while enforcing strict Sales/Manufacturing Edit RBAC permissions.
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        from apps.manufacturing.models import ProductionOrder
+        from apps.manufacturing.serializers import ProductionOrderSerializer
+        from apps.sales.models import SalesOrder
+        from apps.sales.services.order_fulfillment import convert_sales_order_to_invoice
+
+        kind = str(request.data.get("kind") or "").strip()
+        obj_id = request.data.get("id")
+        next_status = str(request.data.get("status") or "").strip()
+
+        if kind == "sales_order":
+            if not _user_has_perm(request.user, "Sales", "Edit"):
+                raise PermissionDenied("You do not have Edit permission for Sales.")
+            so = SalesOrder.objects.filter(pk=obj_id).first()
+            if not so:
+                return Response({"error": "Sales order not found."}, status=status.HTTP_404_NOT_FOUND)
+            valid = {c[0] for c in SalesOrder.STATUS_CHOICES}
+            if next_status not in valid:
+                return Response({"error": f"Invalid status '{next_status}'."}, status=status.HTTP_400_BAD_REQUEST)
+            prev_status = so.status
+            so.status = next_status
+            so.save(update_fields=["status", "updated_at"])
+            if prev_status != "Delivered" and next_status == "Delivered":
+                try:
+                    convert_sales_order_to_invoice(so, request_user=request.user)
+                except Exception as exc:
+                    logger.warning("Order tracker delivery auto-invoice trigger failed: %s", exc)
+            return Response({"success": True, "kind": kind, "id": so.id, "status": so.status}, status=status.HTTP_200_OK)
+
+        if kind == "production_order":
+            if not _user_has_perm(request.user, "Manufacturing", "Edit"):
+                raise PermissionDenied("You do not have Edit permission for Manufacturing.")
+            po = ProductionOrder.objects.filter(pk=obj_id).first()
+            if not po:
+                return Response({"error": "Production order not found."}, status=status.HTTP_404_NOT_FOUND)
+            if next_status == "Completed":
+                return Response(
+                    {"error": "Complete production batches from Production Orders to record actual output & reserve boxes."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            ser = ProductionOrderSerializer(po, data={"status": next_status}, partial=True, context={"request": request})
+            ser.is_valid(raise_exception=True)
+            ser.save()
+            return Response({"success": True, "kind": kind, "id": po.id, "status": next_status}, status=status.HTTP_200_OK)
+
+        return Response({"error": "Unsupported order kind."}, status=status.HTTP_400_BAD_REQUEST)
 
 
 

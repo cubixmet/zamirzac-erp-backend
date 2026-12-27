@@ -219,6 +219,35 @@ class QuotationSerializer(serializers.ModelSerializer):
             "updated_at",
         ]
 
+    def validate_handover_doc(self, value):
+        from apps.common.utils import sanitize_rich_html
+        return sanitize_rich_html(value)
+
+    def get_handover_notes_count(self, obj) -> int:
+        return obj.handover_entries.count()
+
+    def get_latest_handover_note(self, obj):
+        latest = obj.handover_entries.first()
+        if not latest:
+            return None
+        return {
+            "stage": latest.stage,
+            "author_name": latest.author_name,
+            "note_html": latest.note_html,
+            "created_at": latest.created_at.isoformat() if latest.created_at else None,
+        }
+
+    def get_linked_production_orders(self, obj):
+        return [
+            {
+                "id": po.id,
+                "code": po.code,
+                "status": po.status,
+                "planned_quantity": str(po.planned_quantity),
+            }
+            for po in obj.production_orders.all()[:10]
+        ]
+
     def validate_code(self, value):
         if value:
             code = value.strip().upper()
@@ -336,6 +365,9 @@ class SalesOrderSerializer(serializers.ModelSerializer):
 
     customer_name = serializers.CharField(source="customer.name", read_only=True)
     code = serializers.CharField(required=False, allow_blank=True)
+    handover_notes_count = serializers.SerializerMethodField()
+    latest_handover_note = serializers.SerializerMethodField()
+    linked_production_orders = serializers.SerializerMethodField()
     lines = SalesOrderLineSerializer(many=True, required=False)
 
     class Meta:
@@ -352,6 +384,10 @@ class SalesOrderSerializer(serializers.ModelSerializer):
             "delivery_date",
             "status",
             "notes",
+            "handover_doc",
+            "handover_notes_count",
+            "latest_handover_note",
+            "linked_production_orders",
             "gross_amount",
             "discount_amount",
             "taxable_amount",
@@ -377,6 +413,35 @@ class SalesOrderSerializer(serializers.ModelSerializer):
             "total_amount",
             "created_at",
             "updated_at",
+        ]
+
+    def validate_handover_doc(self, value):
+        from apps.common.utils import sanitize_rich_html
+        return sanitize_rich_html(value)
+
+    def get_handover_notes_count(self, obj) -> int:
+        return obj.handover_entries.count()
+
+    def get_latest_handover_note(self, obj):
+        latest = obj.handover_entries.first()
+        if not latest:
+            return None
+        return {
+            "stage": latest.stage,
+            "author_name": latest.author_name,
+            "note_html": latest.note_html,
+            "created_at": latest.created_at.isoformat() if latest.created_at else None,
+        }
+
+    def get_linked_production_orders(self, obj):
+        return [
+            {
+                "id": po.id,
+                "code": po.code,
+                "status": po.status,
+                "planned_quantity": str(po.planned_quantity),
+            }
+            for po in obj.production_orders.all()[:10]
         ]
 
     def validate_code(self, value):
@@ -618,6 +683,35 @@ class SalesInvoiceSerializer(serializers.ModelSerializer):
             "reminder_count",
             "created_at",
             "updated_at",
+        ]
+
+    def validate_handover_doc(self, value):
+        from apps.common.utils import sanitize_rich_html
+        return sanitize_rich_html(value)
+
+    def get_handover_notes_count(self, obj) -> int:
+        return obj.handover_entries.count()
+
+    def get_latest_handover_note(self, obj):
+        latest = obj.handover_entries.first()
+        if not latest:
+            return None
+        return {
+            "stage": latest.stage,
+            "author_name": latest.author_name,
+            "note_html": latest.note_html,
+            "created_at": latest.created_at.isoformat() if latest.created_at else None,
+        }
+
+    def get_linked_production_orders(self, obj):
+        return [
+            {
+                "id": po.id,
+                "code": po.code,
+                "status": po.status,
+                "planned_quantity": str(po.planned_quantity),
+            }
+            for po in obj.production_orders.all()[:10]
         ]
 
     def validate_code(self, value):
@@ -907,6 +1001,35 @@ class SalesReturnSerializer(serializers.ModelSerializer):
             "total_amount",
             "created_at",
             "updated_at",
+        ]
+
+    def validate_handover_doc(self, value):
+        from apps.common.utils import sanitize_rich_html
+        return sanitize_rich_html(value)
+
+    def get_handover_notes_count(self, obj) -> int:
+        return obj.handover_entries.count()
+
+    def get_latest_handover_note(self, obj):
+        latest = obj.handover_entries.first()
+        if not latest:
+            return None
+        return {
+            "stage": latest.stage,
+            "author_name": latest.author_name,
+            "note_html": latest.note_html,
+            "created_at": latest.created_at.isoformat() if latest.created_at else None,
+        }
+
+    def get_linked_production_orders(self, obj):
+        return [
+            {
+                "id": po.id,
+                "code": po.code,
+                "status": po.status,
+                "planned_quantity": str(po.planned_quantity),
+            }
+            for po in obj.production_orders.all()[:10]
         ]
 
     def validate_code(self, value):

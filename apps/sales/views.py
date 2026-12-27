@@ -474,7 +474,7 @@ class SalesOrderViewSet(TabularExportMixin, viewsets.ModelViewSet):
 
     queryset = (
         SalesOrder.objects.select_related("customer", "quotation", "branch")
-        .prefetch_related("lines__item")
+        .prefetch_related("lines__item", "handover_entries", "production_orders")
         .all()
     )
     serializer_class = SalesOrderSerializer
@@ -594,6 +594,14 @@ class SalesOrderViewSet(TabularExportMixin, viewsets.ModelViewSet):
             },
             status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
         )
+
+    @action(detail=True, methods=["get", "post"], url_path="handover-notes")
+    def handover_notes(self, request, pk=None):
+        """View or append rich-text design/production handover notes for this Sales Order."""
+        from apps.core.views import handle_order_handover_request
+
+        order = self.get_object()
+        return handle_order_handover_request(request, sales_order=order)
 
 
 class SalesInvoiceViewSet(TabularExportMixin, viewsets.ModelViewSet):

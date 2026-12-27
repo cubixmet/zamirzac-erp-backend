@@ -9,6 +9,8 @@ from apps.catalog.models import (
     BillOfMaterials,
     BOMLine,
     Category,
+    CustomerReserveMovement,
+    CustomerReserveStock,
     Item,
     StockMovement,
     StockTransfer,
@@ -487,6 +489,107 @@ class StockMovementCreateSerializer(serializers.Serializer):
             raise serializers.ValidationError({"detail": str(exc.message if hasattr(exc, "message") else exc)})
 
 
+class CustomerReserveMovementSerializer(serializers.ModelSerializer):
+    """Serializes immutable movements for customer-reserved store boxes."""
+
+    class Meta:
+        model = CustomerReserveMovement
+        fields = [
+            "id",
+            "movement_type",
+            "quantity",
+            "balance_after",
+            "handover_to",
+            "reference",
+            "notes",
+            "created_by",
+            "created_by_name",
+            "created_at",
+        ]
+        read_only_fields = fields
+
+
+class CustomerReserveStockSerializer(serializers.ModelSerializer):
+    """Serializes customer extra/buffer stock boxes with location & live remaining balance."""
+
+    customer_name = serializers.CharField(source="customer.name", read_only=True)
+    item_code = serializers.CharField(source="item.code", read_only=True)
+    item_name = serializers.CharField(source="item.name", read_only=True)
+    uom_code = serializers.CharField(source="item.uom.code", read_only=True)
+    branch_name = serializers.CharField(source="branch.name", read_only=True)
+    sales_order_code = serializers.CharField(source="sales_order.code", read_only=True)
+    production_order_code = serializers.CharField(source="production_order.code", read_only=True)
+    movements = CustomerReserveMovementSerializer(many=True, read_only=True)
+
+    class Meta:
+        model = CustomerReserveStock
+        fields = [
+            "id",
+            "uuid",
+            "code",
+            "customer",
+            "customer_name",
+            "item",
+            "item_code",
+            "item_name",
+            "uom_code",
+            "branch",
+            "branch_name",
+            "sales_order",
+            "sales_order_code",
+            "production_order",
+            "production_order_code",
+            "storage_location",
+            "initial_quantity",
+            "issued_quantity",
+            "remaining_quantity",
+            "status",
+            "notes",
+            "movements",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = [
+            "id",
+            "uuid",
+            "issued_quantity",
+            "remaining_quantity",
+            "status",
+            "movements",
+            "created_at",
+            "updated_at",
+        ]
+
+    def create(self, validated_data):
+        from django.db import transaction
+        from apps.finance.models import FinanceSequence
+
+        request = self.context.get("request")
+        user = request.user if request and getattr(request, "user", None) and request.user.is_authenticated else None
+
+        if not validated_data.get("code"):
+            validated_data["code"] = FinanceSequence.next_code("RES")
+
+        qty = validated_data["initial_quantity"]
+        validated_data["issued_quantity"] = Decimal("0.0000")
+        validated_data["remaining_quantity"] = qty
+        validated_data["status"] = "Stored"
+
+        with transaction.atomic():
+            reserve = CustomerReserveStock.objects.create(**validated_data)
+            CustomerReserveMovement.objects.create(
+                reserve=reserve,
+                movement_type="Store In",
+                quantity=qty,
+                balance_after=qty,
+                reference=reserve.sales_order.code if reserve.sales_order else (reserve.production_order.code if reserve.production_order else ""),
+                notes=f"Stored at {reserve.storage_location}. {reserve.notes}".strip(),
+                created_by=user,
+                created_by_name=getattr(user, "name", "") or "System",
+            )
+            return reserve
+
+
 class StockTransferSerializer(serializers.ModelSerializer):
     """
     Serializes inter-warehouse Stock Transfers and external company Loan/Returnable Challans.
@@ -747,4 +850,105 @@ class StockTransferSerializer(serializers.ModelSerializer):
                 return transfer
         except DjangoValidationError as exc:
             raise serializers.ValidationError({"detail": str(exc.message if hasattr(exc, "message") else exc)})
+
+
+class CustomerReserveMovementSerializer(serializers.ModelSerializer):
+    """Serializes immutable movements for customer-reserved store boxes."""
+
+    class Meta:
+        model = CustomerReserveMovement
+        fields = [
+            "id",
+            "movement_type",
+            "quantity",
+            "balance_after",
+            "handover_to",
+            "reference",
+            "notes",
+            "created_by",
+            "created_by_name",
+            "created_at",
+        ]
+        read_only_fields = fields
+
+
+class CustomerReserveStockSerializer(serializers.ModelSerializer):
+    """Serializes customer extra/buffer stock boxes with location & live remaining balance."""
+
+    customer_name = serializers.CharField(source="customer.name", read_only=True)
+    item_code = serializers.CharField(source="item.code", read_only=True)
+    item_name = serializers.CharField(source="item.name", read_only=True)
+    uom_code = serializers.CharField(source="item.uom.code", read_only=True)
+    branch_name = serializers.CharField(source="branch.name", read_only=True)
+    sales_order_code = serializers.CharField(source="sales_order.code", read_only=True)
+    production_order_code = serializers.CharField(source="production_order.code", read_only=True)
+    movements = CustomerReserveMovementSerializer(many=True, read_only=True)
+
+    class Meta:
+        model = CustomerReserveStock
+        fields = [
+            "id",
+            "uuid",
+            "code",
+            "customer",
+            "customer_name",
+            "item",
+            "item_code",
+            "item_name",
+            "uom_code",
+            "branch",
+            "branch_name",
+            "sales_order",
+            "sales_order_code",
+            "production_order",
+            "production_order_code",
+            "storage_location",
+            "initial_quantity",
+            "issued_quantity",
+            "remaining_quantity",
+            "status",
+            "notes",
+            "movements",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = [
+            "id",
+            "uuid",
+            "issued_quantity",
+            "remaining_quantity",
+            "status",
+            "movements",
+            "created_at",
+            "updated_at",
+        ]
+
+    def create(self, validated_data):
+        from django.db import transaction
+        from apps.finance.models import FinanceSequence
+
+        request = self.context.get("request")
+        user = request.user if request and getattr(request, "user", None) and request.user.is_authenticated else None
+
+        if not validated_data.get("code"):
+            validated_data["code"] = FinanceSequence.next_code("RES")
+
+        qty = validated_data["initial_quantity"]
+        validated_data["issued_quantity"] = Decimal("0.0000")
+        validated_data["remaining_quantity"] = qty
+        validated_data["status"] = "Stored"
+
+        with transaction.atomic():
+            reserve = CustomerReserveStock.objects.create(**validated_data)
+            CustomerReserveMovement.objects.create(
+                reserve=reserve,
+                movement_type="Store In",
+                quantity=qty,
+                balance_after=qty,
+                reference=reserve.sales_order.code if reserve.sales_order else (reserve.production_order.code if reserve.production_order else ""),
+                notes=f"Stored at {reserve.storage_location}. {reserve.notes}".strip(),
+                created_by=user,
+                created_by_name=getattr(user, "name", "") or "System",
+            )
+            return reserve
 

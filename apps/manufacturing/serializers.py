@@ -60,7 +60,10 @@ class ProductionOrderSerializer(serializers.ModelSerializer):
     bom_code = serializers.CharField(source="bom.code", read_only=True)
     branch_name = serializers.CharField(source="branch.name", read_only=True)
     customer_name = serializers.CharField(source="customer.name", read_only=True)
+    sales_order_code = serializers.CharField(source="sales_order.code", read_only=True)
     assigned_to_name = serializers.CharField(source="assigned_to.name", read_only=True)
+    handover_notes_count = serializers.SerializerMethodField()
+    latest_handover_note = serializers.SerializerMethodField()
 
     code = serializers.CharField(required=False, allow_blank=True)
     batch_number = serializers.CharField(required=False, allow_blank=True)
@@ -87,11 +90,16 @@ class ProductionOrderSerializer(serializers.ModelSerializer):
             "batch_number",
             "customer",
             "customer_name",
+            "sales_order",
+            "sales_order_code",
             "purpose_notes",
             "assigned_to",
             "assigned_to_name",
             "status",
             "notes",
+            "handover_doc",
+            "handover_notes_count",
+            "latest_handover_note",
             "lines",
             "created_at",
             "updated_at",
@@ -104,6 +112,24 @@ class ProductionOrderSerializer(serializers.ModelSerializer):
             "created_at",
             "updated_at",
         ]
+
+    def validate_handover_doc(self, value):
+        from apps.common.utils import sanitize_rich_html
+        return sanitize_rich_html(value)
+
+    def get_handover_notes_count(self, obj) -> int:
+        return obj.handover_entries.count()
+
+    def get_latest_handover_note(self, obj):
+        latest = obj.handover_entries.first()
+        if not latest:
+            return None
+        return {
+            "stage": latest.stage,
+            "author_name": latest.author_name,
+            "note_html": latest.note_html,
+            "created_at": latest.created_at.isoformat() if latest.created_at else None,
+        }
 
     def validate_code(self, value):
         if value:
@@ -219,6 +245,13 @@ class ProductionOrderSerializer(serializers.ModelSerializer):
             if request and hasattr(request, "user") and request.user.is_authenticated:
                 validated_data["assigned_to"] = request.user
 
+        sales_order = validated_data.get("sales_order")
+        if sales_order:
+            if not validated_data.get("customer"):
+                validated_data["customer"] = sales_order.customer
+            if not validated_data.get("handover_doc") and sales_order.handover_doc:
+                validated_data["handover_doc"] = sales_order.handover_doc
+
         with transaction.atomic():
             order = ProductionOrder.objects.create(**validated_data)
 
@@ -299,6 +332,20 @@ class CompleteProductionOrderSerializer(serializers.Serializer):
         required=False,
     )
     consumptions = ComponentConsumptionInputSerializer(many=True, required=False)
+    reserve_excess_quantity = serializers.DecimalField(
+        max_digits=12,
+        decimal_places=4,
+        min_value=Decimal("0.0000"),
+        required=False,
+        default=Decimal("0.0000"),
+    )
+    reserve_storage_location = serializers.CharField(
+        max_length=120,
+        required=False,
+        allow_blank=True,
+        default="",
+    )
+    reserve_notes = serializers.CharField(required=False, allow_blank=True, default="")
 
     def validate(self, attrs):
         order = self.context["order"]

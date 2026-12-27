@@ -780,3 +780,181 @@ class Wave2EnhancementsTests(APITestCase):
         self.assertEqual(unlock_res.status_code, status.HTTP_200_OK)
         period.refresh_from_db()
         self.assertFalse(period.is_locked)
+
+    def test_handover_rich_notes_order_tracker_and_customer_reserve_boxes(self):
+        from apps.catalog.models import BillOfMaterials, BOMLine, CustomerReserveStock
+        from apps.sales.models import SalesOrder
+
+        today = timezone.localdate()
+        cat = Category.objects.create(name="Cards Reserve", slug="cards-reserve")
+        uom = UnitOfMeasure.objects.create(code="NosR", name="Numbers Reserve")
+        pvc = Item.objects.create(
+            code="RM-PVC-R",
+            name="PVC Sheet Reserve",
+            item_type="Raw Material",
+            category=cat,
+            uom=uom,
+            purchase_price=Decimal("5.00"),
+            is_active=True,
+        )
+        id_card = Item.objects.create(
+            code="FG-ID-R",
+            name="College ID Card",
+            item_type="Finished Good",
+            category=cat,
+            uom=uom,
+            selling_price=Decimal("50.00"),
+            is_active=True,
+        )
+        bom = BillOfMaterials.objects.create(
+            code="BOM-ID-R",
+            finished_good=id_card,
+            version="v1",
+            output_quantity=Decimal("1.0000"),
+            status="Active",
+        )
+        BOMLine.objects.create(bom=bom, component_item=pvc, quantity=Decimal("1.0000"))
+
+        college = Customer.objects.create(code="CUST-COL-1", name="ABC College", is_active=True)
+
+        # 1. Create SalesOrder with rich-text brief containing XSS script -> script stripped
+        so_res = self.client.post(
+            "/api/v1/sales/orders/",
+            {
+                "customer": college.pk,
+                "branch": self.branch.pk,
+                "order_date": today.isoformat(),
+                "delivery_date": today.isoformat(),
+                "status": "Confirmed",
+                "handover_doc": "<p><strong>Blue Ribbon 20mm</strong></p><script>alert(1)</script><ul><li>Use logo v3</li></ul>",
+                "lines": [{"item": id_card.pk, "quantity": "1000.0000", "unit_price": "50.00", "tax_rate": "18.00"}],
+            },
+            format="json",
+        )
+        self.assertEqual(so_res.status_code, status.HTTP_201_CREATED, so_res.data)
+        so_id = so_res.data["id"]
+        self.assertNotIn("<script>", so_res.data["handover_doc"])
+        self.assertIn("<strong>Blue Ribbon 20mm</strong>", so_res.data["handover_doc"])
+
+        # Append handover note on SO
+        note_res = self.client.post(
+            f"/api/v1/sales/orders/{so_id}/handover-notes/",
+            {"stage": "Design", "note_html": "<p>Designer finished front template. Back pending batch photos.</p>"},
+            format="json",
+        )
+        self.assertEqual(note_res.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(len(note_res.data["entries"]), 1)
+
+        # 2. Linked ProductionOrder inherits SalesOrder's handover_doc
+        po_res = self.client.post(
+            "/api/v1/manufacturing/orders/",
+            {
+                "product": id_card.pk,
+                "bom": bom.pk,
+                "branch": self.branch.pk,
+                "sales_order": so_id,
+                "planned_quantity": "1100.0000",
+                "order_date": today.isoformat(),
+                "status": "Planned",
+            },
+            format="json",
+        )
+        self.assertEqual(po_res.status_code, status.HTTP_201_CREATED, po_res.data)
+        po_id = po_res.data["id"]
+        self.assertIn("<strong>Blue Ribbon 20mm</strong>", po_res.data["handover_doc"])
+
+        # 3. Order Tracker lists SO + linked PO + handover metadata, allows Edit user & blocks View-only user
+        tracker_res = self.client.get("/api/v1/dashboard/order-tracker/")
+        self.assertEqual(tracker_res.status_code, status.HTTP_200_OK)
+        so_tracker = next((r for r in tracker_res.data["results"] if r["id"] == so_id and r["kind"] == "sales_order"), None)
+        self.assertIsNotNone(so_tracker)
+        self.assertEqual(len(so_tracker["linked_production"]), 1)
+        self.assertEqual(so_tracker["latest_handover"]["stage"], "Design")
+
+        view_only_role = Role.objects.create(
+            name="Tracker Viewer",
+            matrix={"Sales": {"View": True}, "Manufacturing": {"View": True}},
+        )
+        viewer = User.objects.create_user(
+            email="viewer_tracker@zamirzac.com",
+            password="Password123!",
+            name="Viewer",
+            role=view_only_role,
+            branch=self.branch,
+        )
+        self.client.force_authenticate(user=viewer)
+        denied_upd = self.client.post(
+            "/api/v1/dashboard/order-tracker/update-status/",
+            {"kind": "sales_order", "id": so_id, "status": "In production"},
+            format="json",
+        )
+        self.assertEqual(denied_upd.status_code, status.HTTP_403_FORBIDDEN)
+
+        # Admin moves SO -> In production and PO -> In Production via Tracker
+        self.client.force_authenticate(user=self.user)
+        upd_so = self.client.post(
+            "/api/v1/dashboard/order-tracker/update-status/",
+            {"kind": "sales_order", "id": so_id, "status": "In production"},
+            format="json",
+        )
+        self.assertEqual(upd_so.status_code, status.HTTP_200_OK)
+        upd_po = self.client.post(
+            "/api/v1/dashboard/order-tracker/update-status/",
+            {"kind": "production_order", "id": po_id, "status": "In Production"},
+            format="json",
+        )
+        self.assertEqual(upd_po.status_code, status.HTTP_200_OK)
+
+        # 4. Complete 1100 cards, storing 100 excess buffer in Box #14 -> SO auto-moves to Ready to dispatch
+        comp_res = self.client.post(
+            f"/api/v1/manufacturing/orders/{po_id}/complete/",
+            {
+                "produced_quantity": "1100.0000",
+                "wastage_quantity": "0.0000",
+                "reserve_excess_quantity": "100.0000",
+                "reserve_storage_location": "Rack A2 · Box #14",
+                "reserve_notes": "2026-27 late admission buffer cards",
+            },
+            format="json",
+        )
+        self.assertEqual(comp_res.status_code, status.HTTP_200_OK, comp_res.data)
+        so_obj = SalesOrder.objects.get(pk=so_id)
+        self.assertEqual(so_obj.status, "Ready to dispatch")
+
+        reserve_obj = CustomerReserveStock.objects.get(customer=college, item=id_card)
+        self.assertEqual(reserve_obj.storage_location, "Rack A2 · Box #14")
+        self.assertEqual(reserve_obj.remaining_quantity, Decimal("100.0000"))
+
+        # 5. Issue 10 cards from Box #14 -> 90 remaining, over-issue blocked, relocate & return work
+        issue_res = self.client.post(
+            f"/api/v1/catalog/reserve-stock/{reserve_obj.pk}/issue/",
+            {"quantity": "10", "handover_to": "College Office Staff Raju", "notes": "Batch #2 replacements"},
+            format="json",
+        )
+        self.assertEqual(issue_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(Decimal(str(issue_res.data["issued_quantity"])), Decimal("10.0000"))
+        self.assertEqual(Decimal(str(issue_res.data["remaining_quantity"])), Decimal("90.0000"))
+        self.assertEqual(issue_res.data["status"], "Partially Issued")
+
+        over_res = self.client.post(
+            f"/api/v1/catalog/reserve-stock/{reserve_obj.pk}/issue/",
+            {"quantity": "95"},
+            format="json",
+        )
+        self.assertEqual(over_res.status_code, status.HTTP_400_BAD_REQUEST)
+
+        reloc_res = self.client.post(
+            f"/api/v1/catalog/reserve-stock/{reserve_obj.pk}/update-location/",
+            {"storage_location": "Rack B1 · Box #03"},
+            format="json",
+        )
+        self.assertEqual(reloc_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(reloc_res.data["storage_location"], "Rack B1 · Box #03")
+
+        ret_res = self.client.post(
+            f"/api/v1/catalog/reserve-stock/{reserve_obj.pk}/return-units/",
+            {"quantity": "2", "notes": "2 unused cards returned"},
+            format="json",
+        )
+        self.assertEqual(ret_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(Decimal(str(ret_res.data["remaining_quantity"])), Decimal("92.0000"))

@@ -397,6 +397,11 @@ class SalesOrder(BaseERPModel):
         max_length=30, choices=STATUS_CHOICES, default="Confirmed", db_index=True
     )
     notes = models.TextField(blank=True)
+    handover_doc = models.TextField(
+        blank=True,
+        default="",
+        help_text="Rich-text design specs, production handover brief, and instructions",
+    )
 
     gross_amount = models.DecimalField(
         max_digits=12, decimal_places=2, default=Decimal("0.00")

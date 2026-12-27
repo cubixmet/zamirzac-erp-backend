@@ -34,9 +34,10 @@ class ProductionOrderViewSet(TabularExportMixin, viewsets.ModelViewSet):
             "bom",
             "branch",
             "customer",
+            "sales_order",
             "assigned_to",
         )
-        .prefetch_related("lines__item", "lines__item__uom")
+        .prefetch_related("lines__item", "lines__item__uom", "handover_entries")
         .all()
     )
     serializer_class = ProductionOrderSerializer
@@ -240,5 +241,66 @@ class ProductionOrderViewSet(TabularExportMixin, viewsets.ModelViewSet):
                     except Exception:
                         pass
 
+            # 3. Auto-sync linked Sales Order -> Ready to dispatch
+            if order.sales_order and order.sales_order.status in ("Confirmed", "In production"):
+                so = order.sales_order
+                so.status = "Ready to dispatch"
+                so.save(update_fields=["status", "updated_at"])
+                try:
+                    from apps.core.models import OrderHandoverNote
+
+                    OrderHandoverNote.objects.create(
+                        sales_order=so,
+                        production_order=order,
+                        stage="Production",
+                        note_html=f"<p>Production batch <strong>{order.code}</strong> completed ({produced} produced, {wastage} wastage). Order moved to <strong>Ready to dispatch</strong>.</p>",
+                        author=request.user if request.user.is_authenticated else None,
+                        author_name=getattr(request.user, "name", "") or "System",
+                    )
+                except Exception:
+                    pass
+
+            # 4. Optional excess buffer -> Customer Reserve Stock Box
+            reserve_qty = data.get("reserve_excess_quantity") or Decimal("0.0000")
+            reserve_loc = (data.get("reserve_storage_location") or "").strip()
+            reserve_cust = order.customer or (order.sales_order.customer if order.sales_order else None)
+            if reserve_qty > Decimal("0.0000") and reserve_cust and reserve_loc and branch:
+                from apps.catalog.models import CustomerReserveMovement, CustomerReserveStock
+                from apps.finance.models import FinanceSequence
+
+                res_code = FinanceSequence.next_code("RES")
+                res_obj = CustomerReserveStock.objects.create(
+                    code=res_code,
+                    customer=reserve_cust,
+                    item=order.product,
+                    branch=branch,
+                    sales_order=order.sales_order,
+                    production_order=order,
+                    storage_location=reserve_loc,
+                    initial_quantity=reserve_qty,
+                    issued_quantity=Decimal("0.0000"),
+                    remaining_quantity=reserve_qty,
+                    status="Stored",
+                    notes=(data.get("reserve_notes") or f"Excess buffer stored from {order.code}").strip(),
+                )
+                CustomerReserveMovement.objects.create(
+                    reserve=res_obj,
+                    movement_type="Store In",
+                    quantity=reserve_qty,
+                    balance_after=reserve_qty,
+                    reference=order.code,
+                    notes=f"Stored excess output at {reserve_loc}",
+                    created_by=request.user if request.user.is_authenticated else None,
+                    created_by_name=getattr(request.user, "name", "") or "System",
+                )
+
             output_serializer = ProductionOrderSerializer(order)
             return Response(output_serializer.data, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=["get", "post"], url_path="handover-notes")
+    def handover_notes(self, request, pk=None):
+        """View or append rich-text design/production handover notes for this Production Order."""
+        from apps.core.views import handle_order_handover_request
+
+        order = self.get_object()
+        return handle_order_handover_request(request, production_order=order)

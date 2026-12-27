@@ -4,6 +4,8 @@ Includes geographic distance calculation (Haversine formula).
 """
 
 from datetime import date
+import html
+from html.parser import HTMLParser
 import math
 import os
 import re
@@ -113,3 +115,80 @@ def haversine_distance_meters(
     c = 2.0 * math.atan2(math.sqrt(a), math.sqrt(1.0 - a))
 
     return earth_radius * c
+
+
+_SAFE_RICH_TAGS = {
+    "p", "br", "strong", "b", "em", "i", "u", "s", "strike",
+    "ul", "ol", "li", "h1", "h2", "h3", "h4", "blockquote",
+    "code", "pre", "span", "div", "mark", "hr", "a",
+}
+_VOID_RICH_TAGS = {"br", "hr"}
+_DROP_CONTENT_TAGS = {"script", "style", "iframe", "object", "embed", "svg"}
+
+
+class _SafeRichHtmlParser(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=False)
+        self.out: list[str] = []
+        self._skip_depth = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t in _DROP_CONTENT_TAGS:
+            self._skip_depth += 1
+            return
+        if self._skip_depth > 0 or t not in _SAFE_RICH_TAGS:
+            return
+        if t == "a":
+            href = ""
+            for k, v in attrs:
+                if k.lower() == "href" and v:
+                    candidate = v.strip()
+                    if re.match(r"^(https?://|mailto:)", candidate, flags=re.IGNORECASE):
+                        href = candidate
+                    break
+            if href:
+                safe_href = html.escape(href, quote=True)
+                self.out.append(f'<a href="{safe_href}" target="_blank" rel="noopener noreferrer">')
+            else:
+                self.out.append("<span>")
+            return
+        if t in _VOID_RICH_TAGS:
+            self.out.append(f"<{t} />")
+        else:
+            self.out.append(f"<{t}>")
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in _DROP_CONTENT_TAGS:
+            if self._skip_depth > 0:
+                self._skip_depth -= 1
+            return
+        if self._skip_depth > 0 or t not in _SAFE_RICH_TAGS or t in _VOID_RICH_TAGS:
+            return
+        self.out.append(f"</{t}>")
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth == 0:
+            self.out.append(html.escape(data, quote=False))
+
+    def handle_entityref(self, name: str) -> None:
+        if self._skip_depth == 0:
+            self.out.append(f"&{name};")
+
+    def handle_charref(self, name: str) -> None:
+        if self._skip_depth == 0:
+            self.out.append(f"&#{name};")
+
+
+def sanitize_rich_html(raw: Any) -> str:
+    """
+    Whitelist-sanitize rich-text HTML notes for safe storage and rendering.
+    Allows basic formatting tags and http(s)/mailto links; strips scripts/handlers.
+    """
+    if not raw:
+        return ""
+    parser = _SafeRichHtmlParser()
+    parser.feed(str(raw))
+    parser.close()
+    return "".join(parser.out).strip()
