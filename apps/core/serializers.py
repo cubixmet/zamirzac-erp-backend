@@ -177,7 +177,8 @@ class UserCreateSerializer(serializers.ModelSerializer):
         return super().to_internal_value(data)
 
     def create(self, validated_data):
-        password = validated_data.pop("password", None) or "Zamirzac@2026!"
+        # No password given: the account stays unusable until one is set (the view generates it)
+        password = validated_data.pop("password", None) or None
         user = User.objects.create_user(password=password, **validated_data)
         return user
 

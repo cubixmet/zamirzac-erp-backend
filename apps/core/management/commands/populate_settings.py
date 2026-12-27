@@ -59,7 +59,7 @@ class Command(BaseCommand):
                 "einvoicing": "Enabled",
                 "eway_bill": "Above ₹50,000",
                 "invoice_template": "Classic — navy header",
-                "bank_details": "Federal Bank · A/c 102100004821 · FDRL0001021",
+                "bank_details": "",
                 "footer_note": f"Thank you for choosing {company.name}. Goods once printed cannot be returned except for printing defects.",
                 "financial_year": "FY 2026-27 (Apr–Mar)",
                 "books_begin_from": "2026-04-01",
@@ -89,7 +89,7 @@ class Command(BaseCommand):
             },
             "gst": {
                 "auto_email_gstr_monthly": False,
-                "gstr_recipient_email": "ca.suresh@menonassociates.in, finance@zamirzac.com",
+                "gstr_recipient_email": "",
                 "gstr_dispatch_day": "10",
             },
             "purchase": {

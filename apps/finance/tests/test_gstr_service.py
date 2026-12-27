@@ -165,7 +165,13 @@ def test_dispatch_monthly_gstr_task_switch(gst_test_setup):
     """Verifies that the Celery scheduled task respects auto_email_gstr_monthly switch."""
     SystemSetting.objects.update_or_create(
         section="gst",
-        defaults={"data": {"auto_email_gstr_monthly": False, "gstr_dispatch_day": "10"}},
+        defaults={
+            "data": {
+                "auto_email_gstr_monthly": False,
+                "gstr_dispatch_day": "10",
+                "gstr_recipient_email": "ca@example.com",
+            }
+        },
     )
 
     res = dispatch_monthly_gstr_return_task()

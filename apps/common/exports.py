@@ -24,6 +24,7 @@ from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.lib.units import mm
 from reportlab.platypus import Image as RLImage, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
+from apps.common.gst import gst_registered, sales_invoice_title
 from apps.common.utils import sanitize_csv_cell, sanitize_csv_filename
 
 _NAVY = colors.HexColor("#13213F")
@@ -132,7 +133,7 @@ def get_company_export_meta() -> dict[str, str]:
     return {
         "name": company.name or "Zamirzac Solutions",
         "legal_name": company.legal_name or company.name or "Zamirzac Solutions",
-        "gstin": company.gstin or "",
+        "gstin": (company.gstin or "") if gst_registered() else "",
         "email": company.email or "",
         "phone": company.phone or "",
         "location": company.location or "",
@@ -637,6 +638,8 @@ def render_gst_voucher_pdf(
         ("Tax %", 0.8, "right"),
         ("Line Total", 1.4, "right"),
     ]
+    # Purchase documents keep the supplier's GST even when this business is not registered
+    hide_tax = not gst_registered() and doc_obj._meta.app_label == "sales"
     line_rows = []
     for idx, ln in enumerate(doc_obj.lines.all(), start=1):
         item_name = getattr(getattr(ln, "item", None), "name", "") or ""
@@ -655,6 +658,9 @@ def render_gst_voucher_pdf(
         )
     if not line_rows:
         line_rows.append(["-", "No line items", "", "", "", "", ""])
+    if hide_tax:
+        columns = [c for c in columns if c[0] != "Tax %"]
+        line_rows = [row[:5] + row[6:] for row in line_rows]
 
     taxable = getattr(doc_obj, "taxable_amount", None) or Decimal("0.00")
     cgst = getattr(doc_obj, "cgst_amount", None) or Decimal("0.00")
@@ -663,7 +669,7 @@ def render_gst_voucher_pdf(
     tax_amt = getattr(doc_obj, "tax_amount", None) or (cgst + sgst + igst)
     total = getattr(doc_obj, "total_amount", None) or Decimal("0.00")
 
-    totals_rows: list[tuple[str, str, bool]] = [("Taxable Value", fmt_inr_pdf(taxable), False)]
+    totals_rows: list[tuple[str, str, bool]] = [("Sub Total" if hide_tax else "Taxable Value", fmt_inr_pdf(taxable), False)]
     if igst > Decimal("0.00"):
         totals_rows.append(("IGST", fmt_inr_pdf(igst), False))
     else:
@@ -814,7 +820,8 @@ def render_reference_sales_invoice_pdf(
     s_td_rb = ParagraphStyle("InvTdRB", parent=s_td_b, alignment=2)
 
     story = []
-    doc_heading = "Invoice" if inv.is_non_gst else "Tax Invoice"
+    doc_heading = sales_invoice_title(inv)
+    plain_invoice = doc_heading == "Invoice"  # no GST columns or tax breakdown
     story.append(Paragraph(xml_escape(doc_heading), s_title))
     story.append(Spacer(1, 2 * mm))
 
@@ -911,7 +918,7 @@ def render_reference_sales_invoice_pdf(
 
     # Line items table
     is_interstate = (inv.igst_amount or Decimal("0.00")) > Decimal("0.00")
-    if inv.is_non_gst:
+    if plain_invoice:
         item_cols = [
             ("#", 0.35, "right"),
             ("Item name", 3.4, "left"),
@@ -977,7 +984,7 @@ def render_reference_sales_invoice_pdf(
         bucket["sgst"] += sgst_v
         bucket["igst"] += igst_v
 
-        if inv.is_non_gst:
+        if plain_invoice:
             row_cells = [
                 Paragraph(str(idx), s_td_r),
                 Paragraph(label_html, s_td),
@@ -1025,7 +1032,7 @@ def render_reference_sales_invoice_pdf(
     exact_sub = taxable_tot + tax_tot
     round_off = grand_tot - exact_sub
 
-    if inv.is_non_gst:
+    if plain_invoice:
         it_rows.append([Paragraph("", s_td), Paragraph("<b>Total</b>", s_td_b), Paragraph(f"<b>{total_qty:g}</b>", s_td_rb), Paragraph("", s_td), Paragraph("", s_td), Paragraph(f"<b>{fmt_inr_pdf(grand_tot)}</b>", s_td_rb)])
     elif is_interstate:
         it_rows.append([Paragraph("", s_td), Paragraph("<b>Total</b>", s_td_b), Paragraph("", s_td), Paragraph(f"<b>{total_qty:g}</b>", s_td_rb), Paragraph("", s_td), Paragraph("", s_td), Paragraph("", s_td), Paragraph(f"<b>{fmt_inr_pdf(taxable_tot)}</b>", s_td_rb), Paragraph(f"<b>{fmt_inr_pdf(igst_tot)}</b>", s_td_rb), Paragraph(f"<b>{fmt_inr_pdf(grand_tot)}</b>", s_td_rb)])
@@ -1047,7 +1054,7 @@ def render_reference_sales_invoice_pdf(
 
     # Bottom Split: Left (Tax Type breakdown + Amount in Words + Payment Mode) & Right (Amounts)
     tax_rows: list[list[Any]] = [[Paragraph("Tax type", s_th), Paragraph("Taxable amount", s_th_r), Paragraph("Rate", s_th_r), Paragraph("Tax amount", s_th_r)]]
-    if not inv.is_non_gst:
+    if not plain_invoice:
         for r_val, vals in sorted(tax_by_rate.items()):
             if is_interstate and vals["igst"] > 0:
                 tax_rows.append([Paragraph("IGST", s_td), Paragraph(fmt_inr_pdf(vals["taxable"]), s_td_r), Paragraph(f"{r_val:g}%", s_td_r), Paragraph(fmt_inr_pdf(vals["igst"]), s_td_r)])
@@ -1084,7 +1091,7 @@ def render_reference_sales_invoice_pdf(
         ("TOPPADDING", (0, 0), (-1, -1), pad_v),
         ("BOTTOMPADDING", (0, 0), (-1, -1), pad_v),
     ]))
-    left_stack = Table([[tax_tbl], [words_tbl]], colWidths=[left_w])
+    left_stack = Table([[tax_tbl], [words_tbl]] if gst_registered() else [[words_tbl]], colWidths=[left_w])
     left_stack.setStyle(TableStyle([("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0), ("TOPPADDING", (0, 0), (-1, -1), 0), ("BOTTOMPADDING", (0, 0), (-1, -1), 0)]))
 
     rec_amt = inv.received_amount or Decimal("0.00")

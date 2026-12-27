@@ -13,6 +13,7 @@ from datetime import date, timedelta
 from django.conf import settings
 from django.utils import timezone
 from django.core.mail import EmailMultiAlternatives
+from apps.common.gst import gst_registered
 from apps.common.utils import sanitize_csv_cell
 from apps.sales.models import CreditNote, SalesInvoice, SalesReturn
 from apps.purchases.models import PurchaseBill, PurchaseReturn
@@ -345,15 +346,20 @@ def dispatch_monthly_gstr_email(
     Compiles GSTR-1 & GSTR-3B data and dispatches an automated HTML report
     with attached CSV/Excel schedules to designated CA/Finance recipients.
     """
+    if not gst_registered():
+        return {
+            "success": False,
+            "error": "NOT_GST_REGISTERED",
+            "message": "This business is not registered for GST, so there are no GST returns to send.",
+        }
+
     setting = SystemSetting.objects.filter(section="gst").first()
     setting_data = setting.data if setting and setting.data else {}
 
     if not recipient_emails:
         configured = setting_data.get("gstr_recipient_email", "")
-        if configured:
-            recipient_emails = [e.strip() for e in configured.replace(";", ",").split(",") if e.strip()]
-        else:
-            recipient_emails = ["ca.suresh@menonassociates.in", "finance@zamirzac.com"]
+        # No fallback address: a GST return must only go to someone the business chose
+        recipient_emails = [e.strip() for e in configured.replace(";", ",").split(",") if e.strip()]
 
     if isinstance(recipient_emails, str):
         recipient_emails = [e.strip() for e in recipient_emails.replace(";", ",").split(",") if e.strip()]

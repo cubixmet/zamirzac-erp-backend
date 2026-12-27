@@ -9,6 +9,7 @@ from django.db import transaction
 from django.db.models import Q, Sum
 from rest_framework import serializers
 
+from apps.common.gst import gst_registered
 from apps.core.models import Company
 from apps.finance.models import JournalEntry
 from apps.sales.models import (
@@ -58,6 +59,8 @@ def _validate_sales_line_amounts(attrs: dict, initial_data: Any = None, *, has_d
                 {"discount_percentage": "Discount percentage must be between 0 and 100."}
             )
 
+    if not gst_registered():
+        attrs["tax_rate"] = Decimal("0.00")
     tax_rate = attrs.get("tax_rate", Decimal("0.00"))
     if tax_rate is not None and (tax_rate < Decimal("0.00") or tax_rate > Decimal("100.00")):
         raise serializers.ValidationError({"tax_rate": "Tax rate must be between 0 and 100."})

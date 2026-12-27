@@ -1043,7 +1043,7 @@ def get_default_setting_data(section: str) -> dict:
             "invoice_template": "Classic — blue structured",
             "billing_address": "",
             "shipping_address": "",
-            "bank_details": "Federal Bank · A/c 102100004821 · FDRL0001021",
+            "bank_details": "",
             "bank_name": "",
             "bank_account_number": "",
             "bank_ifsc": "",
@@ -1103,7 +1103,7 @@ def get_default_setting_data(section: str) -> dict:
         },
         "gst": {
             "auto_email_gstr_monthly": False,
-            "gstr_recipient_email": "ca.suresh@menonassociates.in, finance@zamirzac.com",
+            "gstr_recipient_email": "",
             "gstr_dispatch_day": "10",
         },
         "purchase": {

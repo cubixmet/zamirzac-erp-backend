@@ -12,7 +12,7 @@ from rest_framework import status
 from rest_framework.test import APIClient
 
 from apps.catalog.models import Category, Item, UnitOfMeasure
-from apps.core.models import Branch, Role, User
+from apps.core.models import Branch, Company, Role, User
 from apps.parties.models import Customer
 from apps.sales.models import CustomerPayment, SalesInvoice, SalesInvoiceLine
 from apps.sales.services.email_notifications import (
@@ -24,6 +24,7 @@ from apps.sales.services.email_notifications import (
 @pytest.fixture
 def test_setup(db):
     """Sets up company branch, user, customer, item, and invoice."""
+    Company.objects.create(pk=1, gstin="32AXDPN2087L1ZB")
     branch = Branch.objects.create(code="BR-EMAIL", name="Email Test Branch", is_active=True)
     role = Role.objects.create(name="Sales Admin", description="Sales Admin")
     user = User.objects.create(

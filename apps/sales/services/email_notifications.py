@@ -11,6 +11,8 @@ import logging
 from decimal import Decimal
 from django.conf import settings
 from django.core.mail import EmailMultiAlternatives
+from apps.common.exports import get_company_export_meta
+from apps.common.gst import sales_invoice_title
 from apps.common.utils import get_safe_test_email_recipient
 from apps.core.models import AuditLog
 
@@ -42,7 +44,23 @@ def send_sales_invoice_email(invoice, recipient_email=None, request_user=None):
 
     company_name = getattr(settings, "COMPANY_NAME", "Zamirzac Solutions")
     from_email = getattr(settings, "DEFAULT_FROM_EMAIL", "no-reply@zamirzac.com")
-    subject = f"Tax Invoice {invoice.code} from {company_name}"
+    title = sales_invoice_title(invoice)
+    meta = get_company_export_meta()
+    company_line = " &middot; ".join(
+        x for x in ["Calicut, Kerala, India", f"GSTIN: {meta['gstin']}" if meta["gstin"] else ""] if x
+    )
+    show_tax = title == "Tax Invoice"
+    subtotal_label = "Taxable Amount" if show_tax else "Sub Total"
+    tax_html = (
+        f"""<tr>
+                            <td style="color: #64748b; padding: 4px 0;">Total Tax (GST):</td>
+                            <td style="text-align: right; font-weight: 600;">{format_inr(invoice.tax_amount)}</td>
+                        </tr>"""
+        if show_tax
+        else ""
+    )
+    tax_text = f"Total Tax: {format_inr(invoice.tax_amount)}\n" if show_tax else ""
+    subject = f"{title} {invoice.code} from {company_name}"
 
     # Build line items table HTML
     lines_html = ""
@@ -82,10 +100,10 @@ def send_sales_invoice_email(invoice, recipient_email=None, request_user=None):
                     <tr>
                         <td>
                             <h2 style="margin: 0; font-size: 20px; font-weight: 700; color: #ffffff;">{company_name}</h2>
-                            <p style="margin: 4px 0 0 0; font-size: 12px; color: #94a3b8;">Calicut, Kerala, India &middot; GSTIN: 32AXDPN2087L1ZB</p>
+                            <p style="margin: 4px 0 0 0; font-size: 12px; color: #94a3b8;">{company_line}</p>
                         </td>
                         <td align="right">
-                            <span style="background: #1e293b; padding: 6px 12px; border-radius: 4px; font-size: 12px; font-weight: 600; color: #38bdf8; letter-spacing: 0.5px;">TAX INVOICE</span>
+                            <span style="background: #1e293b; padding: 6px 12px; border-radius: 4px; font-size: 12px; font-weight: 600; color: #38bdf8; letter-spacing: 0.5px;">{title.upper()}</span>
                             <div style="margin-top: 6px; font-size: 14px; font-weight: 600; color: #ffffff;">{invoice.code}</div>
                         </td>
                     </tr>
@@ -96,7 +114,7 @@ def send_sales_invoice_email(invoice, recipient_email=None, request_user=None):
             <div style="padding: 24px;">
                 <p style="margin: 0 0 16px 0; font-size: 14px;">Dear <strong>{getattr(invoice.customer, 'name', 'Valued Customer')}</strong>,</p>
                 <p style="margin: 0 0 20px 0; font-size: 13px; color: #475569; line-height: 1.5;">
-                    Thank you for your business. Please find below the details of Tax Invoice <strong>{invoice.code}</strong> issued on <strong>{invoice.invoice_date}</strong>.
+                    Thank you for your business. Please find below the details of {title} <strong>{invoice.code}</strong> issued on <strong>{invoice.invoice_date}</strong>.
                 </p>
 
                 <div style="background: #f1f5f9; border-radius: 6px; padding: 14px; margin-bottom: 20px;">
@@ -136,13 +154,10 @@ def send_sales_invoice_email(invoice, recipient_email=None, request_user=None):
                 <div style="margin-left: auto; max-width: 280px; margin-bottom: 24px;">
                     <table width="100%" cellpadding="0" cellspacing="0" border="0" style="font-size: 13px;">
                         <tr>
-                            <td style="color: #64748b; padding: 4px 0;">Taxable Amount:</td>
+                            <td style="color: #64748b; padding: 4px 0;">{subtotal_label}:</td>
                             <td style="text-align: right; font-weight: 600;">{format_inr(invoice.taxable_amount)}</td>
                         </tr>
-                        <tr>
-                            <td style="color: #64748b; padding: 4px 0;">Total Tax (GST):</td>
-                            <td style="text-align: right; font-weight: 600;">{format_inr(invoice.tax_amount)}</td>
-                        </tr>
+                        {tax_html}
                         <tr style="border-top: 2px solid #e2e8f0;">
                             <td style="padding: 8px 0; font-size: 15px; font-weight: 700;">Grand Total:</td>
                             <td style="padding: 8px 0; font-size: 15px; font-weight: 700; text-align: right; color: #0f172a;">{format_inr(invoice.total_amount)}</td>
@@ -170,7 +185,7 @@ def send_sales_invoice_email(invoice, recipient_email=None, request_user=None):
     """
 
     plain_content = f"""
-TAX INVOICE: {invoice.code}
+{title.upper()}: {invoice.code}
 {company_name} - Calicut, Kerala
 
 Dear {getattr(invoice.customer, 'name', 'Customer')},
@@ -183,9 +198,8 @@ PO Reference: {invoice.customer_po_ref or '—'}
 Line Items:
 {lines_text}
 
-Taxable Amount: {format_inr(invoice.taxable_amount)}
-Total Tax: {format_inr(invoice.tax_amount)}
-Grand Total: {format_inr(invoice.total_amount)}
+{subtotal_label}: {format_inr(invoice.taxable_amount)}
+{tax_text}Grand Total: {format_inr(invoice.total_amount)}
 Amount Received: {format_inr(invoice.received_amount)}
 Balance Due: {format_inr(getattr(invoice, 'balance_amount', getattr(invoice, 'balance_due', 0)))}
 
@@ -209,13 +223,13 @@ Contact {from_email} for questions.
             action="EMAIL_SENT",
             module="Sales",
             record=invoice.code,
-            description=f"Tax Invoice {invoice.code} emailed to {email}",
+            description=f"{title} {invoice.code} emailed to {email}",
         )
         return {
             "success": True,
             "recipient": email,
             "subject": subject,
-            "message": f"Tax Invoice {invoice.code} emailed successfully to {email}.",
+            "message": f"{title} {invoice.code} emailed successfully to {email}.",
         }
     except Exception as exc:
         logger.warning("Failed to send invoice email for %s to %s: %s", invoice.code, email, exc)

@@ -24,6 +24,7 @@ from django.db.models import Sum
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 
+from apps.common.gst import gst_registered
 from apps.core.models import AuditLog
 from apps.finance.crypto import (
     build_payment_item_export_payload,
@@ -1220,6 +1221,11 @@ def post_purchase_bill_to_gl(bill, user=None) -> JournalEntry | None:
         cgst = bill.cgst_amount or Decimal("0.00")
         sgst = bill.sgst_amount or Decimal("0.00")
         igst = bill.igst_amount or Decimal("0.00")
+        if not gst_registered() and tax_total > Decimal("0.00"):
+            # Without a GST registration input tax cannot be claimed, so it is part of the cost
+            purchase_line.debit_amount = taxable + tax_total
+            purchase_line.save(update_fields=["debit_amount"])
+            tax_total = cgst = sgst = igst = Decimal("0.00")
 
         if cgst > Decimal("0.00") or sgst > Decimal("0.00") or igst > Decimal("0.00"):
             if is_interstate and igst > Decimal("0.00"):
@@ -1876,7 +1882,7 @@ def post_purchase_return_to_gl(purchase_return, user=None) -> JournalEntry | Non
             (Decimal(str(ln.tax_amount or "0.00")) for ln in purchase_return.lines.all()),
             Decimal("0.00"),
         ).quantize(Decimal("0.01"))
-        tax_total = min(tax_total, total_amt)
+        tax_total = min(tax_total, total_amt) if gst_registered() else Decimal("0.00")
         taxable_total = (total_amt - tax_total).quantize(Decimal("0.01"))
 
         entry_number = FinanceSequence.next_code("DN")

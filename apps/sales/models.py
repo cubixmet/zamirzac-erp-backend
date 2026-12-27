@@ -8,6 +8,7 @@ from decimal import Decimal
 from django.conf import settings
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models, transaction
+from apps.common.gst import gst_registered
 from apps.common.models import BaseERPModel
 
 
@@ -331,6 +332,8 @@ class QuotationLine(models.Model):
         gross = round(self.quantity * self.unit_price, 2)
         disc = round(gross * (self.discount_percentage / Decimal("100.00")), 2)
         taxable = gross - disc
+        if not gst_registered():
+            self.tax_rate = Decimal("0.00")
 
         tax, cgst, sgst, igst = calculate_line_taxes(
             taxable, self.tax_rate, branch_state, customer_state
@@ -545,6 +548,8 @@ class SalesOrderLine(models.Model):
         gross = round(self.quantity * self.unit_price, 2)
         disc = round(gross * (self.discount_percentage / Decimal("100.00")), 2)
         taxable = gross - disc
+        if not gst_registered():
+            self.tax_rate = Decimal("0.00")
 
         tax, cgst, sgst, igst = calculate_line_taxes(
             taxable, self.tax_rate, branch_state, customer_state
@@ -858,6 +863,8 @@ class SalesInvoiceLine(models.Model):
         gross = round(self.quantity * self.unit_price, 2)
         disc = round(gross * (self.discount_percentage / Decimal("100.00")), 2)
         taxable = gross - disc
+        if not gst_registered():
+            self.tax_rate = Decimal("0.00")
 
         tax, cgst, sgst, igst = calculate_line_taxes(
             taxable, self.tax_rate, branch_state, customer_state
@@ -967,6 +974,8 @@ class SalesReturnLine(models.Model):
 
     def compute_amounts(self):
         taxable = round(self.quantity * self.unit_price, 2)
+        if not gst_registered():
+            self.tax_rate = Decimal("0.00")
         tax = round(taxable * (self.tax_rate / Decimal("100.00")), 2)
         self.tax_amount = tax
         self.line_total = taxable + tax

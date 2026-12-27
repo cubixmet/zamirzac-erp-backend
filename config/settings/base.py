@@ -598,6 +598,10 @@ if CELERY_BROKER_URL.startswith("rediss://"):
     CELERY_BROKER_USE_SSL = ssl_options
     CELERY_REDIS_BACKEND_USE_SSL = ssl_options
 
+# Set to False for a business without a GST registration: no GST on sales, no tax invoices,
+# and GST paid on purchases is booked as cost.
+GST_REGISTERED = env_bool("GST_REGISTERED", default=True)
+
 # Optional External Indian GSTIN Taxpayer Lookup API (leave empty to use offline decoder only)
 GST_LOOKUP_API_URL = os.getenv("GST_LOOKUP_API_URL", "").strip()
 GST_LOOKUP_API_KEY = os.getenv("GST_LOOKUP_API_KEY", "").strip()

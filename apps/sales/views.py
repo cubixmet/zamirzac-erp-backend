@@ -23,6 +23,7 @@ from apps.common.exports import (
     fmt_inr_pdf,
     render_gst_voucher_pdf,
 )
+from apps.common.gst import sales_invoice_title
 from apps.common.permissions import HasERPModulePermission
 from apps.common.utils import safe_int_param
 from apps.core.models import AuditLog
@@ -663,7 +664,7 @@ class SalesInvoiceViewSet(TabularExportMixin, viewsets.ModelViewSet):
             if show_prev_param is None
             else str(show_prev_param).lower() in ("1", "true", "yes")
         )
-        doc_title = "Invoice" if inv.is_non_gst else "Tax Invoice"
+        doc_title = sales_invoice_title(inv)
         bal_due = inv.balance_amount or Decimal("0.00")
         extra_totals: list[tuple[str, str, bool]] = [
             ("Received", fmt_inr_pdf(inv.received_amount or Decimal("0.00")), False),
