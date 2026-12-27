@@ -1642,19 +1642,37 @@ class DashboardSummaryView(APIView):
             or Decimal("0.00")
         )
 
-        # 5. Cash & Bank Balances
-        cash_balance = (
-            CashAccount.objects.filter(is_active=True).aggregate(
-                total=Sum("gl_account__opening_balance")
-            )["total"]
-            or Decimal("0.00")
+        # 5. Cash & Bank Balances (live GL: opening + Posted debits - Posted credits)
+        from apps.finance.models import Account, JournalEntryLine
+
+        def _live_gl_group_balance(gl_ids: list[int], fallback_code: str) -> Decimal:
+            unique_ids = sorted(set(i for i in gl_ids if i))
+            if not unique_ids:
+                unique_ids = list(
+                    Account.objects.filter(code=fallback_code, is_active=True).values_list("id", flat=True)
+                )
+            if not unique_ids:
+                return Decimal("0.00")
+            opening = (
+                Account.objects.filter(id__in=unique_ids).aggregate(total=Sum("opening_balance"))["total"]
+                or Decimal("0.00")
+            )
+            agg = JournalEntryLine.objects.filter(
+                account_id__in=unique_ids,
+                journal_entry__status="Posted",
+            ).aggregate(dr=Sum("debit_amount"), cr=Sum("credit_amount"))
+            dr = agg["dr"] or Decimal("0.00")
+            cr = agg["cr"] or Decimal("0.00")
+            return opening + dr - cr
+
+        cash_gl_ids = list(
+            CashAccount.objects.filter(is_active=True).values_list("gl_account_id", flat=True)
         )
-        bank_balance = (
-            BankAccount.objects.filter(is_active=True).aggregate(
-                total=Sum("gl_account__opening_balance")
-            )["total"]
-            or Decimal("0.00")
+        bank_gl_ids = list(
+            BankAccount.objects.filter(is_active=True).values_list("gl_account_id", flat=True)
         )
+        cash_balance = _live_gl_group_balance(cash_gl_ids, "1110")
+        bank_balance = _live_gl_group_balance(bank_gl_ids, "1120")
 
         # 6. Net Profit
         net_profit = period_sales - period_purchases

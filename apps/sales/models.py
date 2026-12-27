@@ -998,6 +998,13 @@ class CustomerPayment(BaseERPModel):
         max_digits=12, decimal_places=2, validators=[MinValueValidator(Decimal("0.01"))]
     )
     payment_mode = models.CharField(max_length=20, choices=MODE_CHOICES, default="UPI")
+    bank_account = models.ForeignKey(
+        "finance.BankAccount",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="customer_payments",
+    )
     reference_number = models.CharField(max_length=100, blank=True)
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default="Cleared", db_index=True)
     notes = models.TextField(blank=True)

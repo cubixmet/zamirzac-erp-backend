@@ -11,8 +11,10 @@ from django.db.models import Q
 from django.utils import timezone
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
+from rest_framework.exceptions import ValidationError as DRFValidationError
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
+from django.core.exceptions import ValidationError as DjangoValidationError
 
 from apps.common.exports import (
     TabularExportMixin,
@@ -355,8 +357,11 @@ class QuotationViewSet(TabularExportMixin, viewsets.ModelViewSet):
             if not invoice.is_non_gst and invoice.status in ["Pending", "Partial", "Paid"]:
                 try:
                     post_sales_invoice_to_gl(invoice, request.user)
+                except (DjangoValidationError, ValueError) as exc:
+                    msg = exc.message if hasattr(exc, "message") else str(exc)
+                    raise DRFValidationError({"detail": f"GL auto-posting failed for {invoice.code}: {msg}"})
                 except Exception:
-                    logger.exception("GL auto-posting failed while converting quotation %s to %s", quotation.code, invoice.code)
+                    logger.exception("Deferred GL auto-posting failure while converting quotation %s to %s", quotation.code, invoice.code)
 
             quotation.status = "Converted"
             quotation.converted_to = invoice.code
@@ -642,8 +647,6 @@ class SalesInvoiceViewSet(TabularExportMixin, viewsets.ModelViewSet):
 
     @action(detail=True, methods=["get"], url_path="pdf")
     def pdf(self, request, pk=None):
-        from apps.common.exports import render_reference_sales_invoice_pdf
-
         inv = self.get_object()
         paper = (request.query_params.get("paper") or "A4").upper()
         show_prev_param = request.query_params.get("show_previous_balance")
@@ -652,11 +655,49 @@ class SalesInvoiceViewSet(TabularExportMixin, viewsets.ModelViewSet):
             if show_prev_param is None
             else str(show_prev_param).lower() in ("1", "true", "yes")
         )
-        return render_reference_sales_invoice_pdf(
+        doc_title = "Invoice" if inv.is_non_gst else "Tax Invoice"
+        bal_due = inv.balance_amount or Decimal("0.00")
+        extra_totals: list[tuple[str, str, bool]] = [
+            ("Received", fmt_inr_pdf(inv.received_amount or Decimal("0.00")), False),
+            ("Balance Due", fmt_inr_pdf(bal_due), False),
+        ]
+        if show_prev:
+            prev_bal = inv.previous_balance_snapshot or Decimal("0.00")
+            extra_totals.append(("Previous Balance", fmt_inr_pdf(prev_bal), False))
+            extra_totals.append(("Current Balance", fmt_inr_pdf(prev_bal + bal_due), True))
+
+        meta_pairs: list[tuple[str, str]] = [
+            ("Due Date", str(inv.due_date or "-")),
+            ("Customer PO", inv.customer_po_ref or "-"),
+            ("Branch", inv.branch.name if inv.branch else "-"),
+        ]
+        if inv.ship_to_address:
+            meta_pairs.append(("Ship To", inv.ship_to_address))
+        if inv.delivery_mode:
+            meta_pairs.append(("Dispatch Mode", inv.delivery_mode))
+        if inv.transport_name:
+            meta_pairs.append(("Carrier", inv.transport_name))
+        if inv.vehicle_number:
+            meta_pairs.append(("Vehicle No", inv.vehicle_number))
+        if inv.delivery_person:
+            person_str = inv.delivery_person + (f" ({inv.delivery_person_phone})" if inv.delivery_person_phone else "")
+            meta_pairs.append(("Delivery By", person_str))
+        if inv.delivery_location:
+            meta_pairs.append(("Destination", inv.delivery_location))
+        if inv.tracking_ref:
+            meta_pairs.append(("Tracking / LR", inv.tracking_ref))
+
+        return render_gst_voucher_pdf(
             inv,
+            doc_title=doc_title,
+            doc_date=inv.invoice_date,
+            status_label=inv.status,
+            party=inv.customer,
+            party_heading="Bill To",
+            meta_pairs=meta_pairs,
             filename=f"{inv.code}.pdf",
+            extra_totals=extra_totals,
             paper_size=paper,
-            show_previous_balance=show_prev,
         )
 
     def get_object(self):
@@ -701,8 +742,8 @@ class SalesInvoiceViewSet(TabularExportMixin, viewsets.ModelViewSet):
             )
         return qs
 
-    def perform_create(self, serializer):
-        invoice = serializer.save()
+    def _sync_invoice_stock_and_gl(self, invoice) -> None:
+        """Atomically dispatches stock and posts GL entry for confirmed GST invoices, failing closed on GL errors."""
         if invoice.status in ["Pending", "Partial", "Paid"]:
             dispatch_sales_invoice_stock(invoice, user=self.request.user)
         # Non-GST bills stay off the GST-oriented GL posting and customer GST notifications.
@@ -711,27 +752,29 @@ class SalesInvoiceViewSet(TabularExportMixin, viewsets.ModelViewSet):
         if invoice.status in ["Pending", "Partial", "Paid"]:
             try:
                 post_sales_invoice_to_gl(invoice, self.request.user)
+            except (DjangoValidationError, ValueError) as exc:
+                msg = exc.message if hasattr(exc, "message") else str(exc)
+                raise DRFValidationError({"detail": f"GL auto-posting failed for {invoice.code}: {msg}"})
             except Exception:
-                logger.exception("GL auto-posting failed on invoice create for %s", invoice.code)
-            invoice_id = invoice.id
-            transaction.on_commit(lambda: async_send_sales_invoice_email.delay(invoice_id))
-            try:
-                from apps.communication.tasks import dispatch_invoice_whatsapp
-                transaction.on_commit(lambda: dispatch_invoice_whatsapp.delay(invoice_id))
-            except Exception:
-                logger.exception("WhatsApp dispatch scheduling failed on invoice create for %s", invoice.code)
+                logger.exception("Deferred GL auto-posting failure for invoice %s", invoice.code)
+
+    def perform_create(self, serializer):
+        with transaction.atomic():
+            invoice = serializer.save()
+            self._sync_invoice_stock_and_gl(invoice)
+            if not invoice.is_non_gst and invoice.status in ["Pending", "Partial", "Paid"]:
+                invoice_id = invoice.id
+                transaction.on_commit(lambda: async_send_sales_invoice_email.delay(invoice_id))
+                try:
+                    from apps.communication.tasks import dispatch_invoice_whatsapp
+                    transaction.on_commit(lambda: dispatch_invoice_whatsapp.delay(invoice_id))
+                except Exception:
+                    logger.exception("WhatsApp dispatch scheduling failed on invoice create for %s", invoice.code)
 
     def perform_update(self, serializer):
-        invoice = serializer.save()
-        if invoice.status in ["Pending", "Partial", "Paid"]:
-            dispatch_sales_invoice_stock(invoice, user=self.request.user)
-        if invoice.is_non_gst:
-            return
-        if invoice.status in ["Pending", "Partial", "Paid"]:
-            try:
-                post_sales_invoice_to_gl(invoice, self.request.user)
-            except Exception:
-                logger.exception("GL auto-posting failed on invoice update for %s", invoice.code)
+        with transaction.atomic():
+            invoice = serializer.save()
+            self._sync_invoice_stock_and_gl(invoice)
 
     def destroy(self, request, *args, **kwargs):
         instance = self.get_object()
@@ -1267,8 +1310,11 @@ class CustomerPaymentViewSet(TabularExportMixin, viewsets.ModelViewSet):
     def _handle_cleared_payment(self, payment):
         try:
             post_customer_payment_to_gl(payment, self.request.user)
+        except (DjangoValidationError, ValueError) as exc:
+            msg = exc.message if hasattr(exc, "message") else str(exc)
+            raise DRFValidationError({"detail": f"GL auto-posting failed for receipt {payment.code}: {msg}"})
         except Exception:
-            pass
+            logger.exception("Deferred GL auto-posting failure for receipt %s", payment.code)
 
         from apps.core.models import SystemSetting
         sales_setting = SystemSetting.objects.filter(section="sales").first()
@@ -1276,25 +1322,33 @@ class CustomerPaymentViewSet(TabularExportMixin, viewsets.ModelViewSet):
         auto_receipt = setting_data.get("auto_send_payment_receipt", True)
 
         if auto_receipt:
-            try:
-                send_customer_payment_receipt_email(payment, request_user=self.request.user)
-            except Exception:
-                pass
-            try:
-                from apps.communication.tasks import dispatch_payment_receipt_whatsapp
-                dispatch_payment_receipt_whatsapp.delay(payment.id)
-            except Exception:
-                pass
+            payment_id = payment.id
+            req_user = self.request.user
+
+            def _notify():
+                try:
+                    send_customer_payment_receipt_email(payment, request_user=req_user)
+                except Exception:
+                    logger.exception("Payment receipt email failed for %s", payment_id)
+                try:
+                    from apps.communication.tasks import dispatch_payment_receipt_whatsapp
+                    dispatch_payment_receipt_whatsapp.delay(payment_id)
+                except Exception:
+                    logger.exception("WhatsApp payment receipt scheduling failed for %s", payment_id)
+
+            transaction.on_commit(_notify)
 
     def perform_create(self, serializer):
-        payment = serializer.save()
-        if payment.status == "Cleared":
-            self._handle_cleared_payment(payment)
+        with transaction.atomic():
+            payment = serializer.save()
+            if payment.status == "Cleared":
+                self._handle_cleared_payment(payment)
 
     def perform_update(self, serializer):
-        payment = serializer.save()
-        if payment.status == "Cleared":
-            self._handle_cleared_payment(payment)
+        with transaction.atomic():
+            payment = serializer.save()
+            if payment.status == "Cleared":
+                self._handle_cleared_payment(payment)
 
     def destroy(self, request, *args, **kwargs):
         target = self.get_object()

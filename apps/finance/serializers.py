@@ -306,11 +306,50 @@ class AccountSerializer(serializers.ModelSerializer):
         return attrs
 
 
+def _create_dedicated_gl_account(label: str, start_code: int, opening_balance: Decimal) -> Account:
+    """Create a dedicated non-group Asset ledger account under the Cash/Bank parent group."""
+    parent_grp = (
+        Account.objects.filter(account_type="Assets", is_group=True, is_active=True)
+        .order_by("code")
+        .first()
+    )
+    num = start_code
+    while Account.objects.filter(code=str(num)).exists():
+        num += 1
+    return Account.objects.create(
+        code=str(num),
+        name=label[:150],
+        account_type="Assets",
+        parent=parent_grp,
+        is_group=False,
+        is_active=True,
+        opening_balance=opening_balance or Decimal("0.00"),
+    )
+
+
 class BankAccountSerializer(serializers.ModelSerializer):
     """
     Serializes Bank Accounts mapped to GL Asset accounts.
     """
 
+    gl_account = serializers.PrimaryKeyRelatedField(
+        queryset=Account.objects.filter(is_active=True),
+        required=False,
+        allow_null=True,
+    )
+    opening_balance = serializers.DecimalField(
+        max_digits=15,
+        decimal_places=2,
+        required=False,
+        default=Decimal("0.00"),
+        write_only=True,
+    )
+    gl_opening_balance = serializers.DecimalField(
+        source="gl_account.opening_balance",
+        max_digits=15,
+        decimal_places=2,
+        read_only=True,
+    )
     gl_account_code = serializers.CharField(source="gl_account.code", read_only=True)
     gl_account_name = serializers.CharField(source="gl_account.name", read_only=True)
     branch_name = serializers.CharField(source="branch.name", read_only=True)
@@ -341,6 +380,8 @@ class BankAccountSerializer(serializers.ModelSerializer):
             "gl_account",
             "gl_account_code",
             "gl_account_name",
+            "opening_balance",
+            "gl_opening_balance",
             "branch",
             "balance",
             "is_active",
@@ -352,6 +393,7 @@ class BankAccountSerializer(serializers.ModelSerializer):
             "uuid",
             "gl_account_code",
             "gl_account_name",
+            "gl_opening_balance",
             "branch_name",
             "balance",
             "created_at",
@@ -402,12 +444,45 @@ class BankAccountSerializer(serializers.ModelSerializer):
 
         return attrs
 
+    def create(self, validated_data):
+        opening_bal = validated_data.pop("opening_balance", Decimal("0.00"))
+        if not validated_data.get("gl_account"):
+            label = validated_data.get("name") or validated_data.get("bank_name") or "Bank Account"
+            validated_data["gl_account"] = _create_dedicated_gl_account(label, 1121, opening_bal)
+        return super().create(validated_data)
+
+    def update(self, instance, validated_data):
+        opening_bal = validated_data.pop("opening_balance", None)
+        obj = super().update(instance, validated_data)
+        if opening_bal is not None and obj.gl_account_id:
+            obj.gl_account.opening_balance = opening_bal
+            obj.gl_account.save(update_fields=["opening_balance", "updated_at"])
+        return obj
+
 
 class CashAccountSerializer(serializers.ModelSerializer):
     """
     Serializes Cash and Petty Cash Accounts mapped to GL Asset accounts.
     """
 
+    gl_account = serializers.PrimaryKeyRelatedField(
+        queryset=Account.objects.filter(is_active=True),
+        required=False,
+        allow_null=True,
+    )
+    opening_balance = serializers.DecimalField(
+        max_digits=15,
+        decimal_places=2,
+        required=False,
+        default=Decimal("0.00"),
+        write_only=True,
+    )
+    gl_opening_balance = serializers.DecimalField(
+        source="gl_account.opening_balance",
+        max_digits=15,
+        decimal_places=2,
+        read_only=True,
+    )
     gl_account_code = serializers.CharField(source="gl_account.code", read_only=True)
     gl_account_name = serializers.CharField(source="gl_account.name", read_only=True)
     branch_name = serializers.CharField(source="branch.name", read_only=True)
@@ -423,6 +498,8 @@ class CashAccountSerializer(serializers.ModelSerializer):
             "gl_account",
             "gl_account_code",
             "gl_account_name",
+            "opening_balance",
+            "gl_opening_balance",
             "branch",
             "branch_name",
             "balance",
@@ -435,6 +512,7 @@ class CashAccountSerializer(serializers.ModelSerializer):
             "uuid",
             "gl_account_code",
             "gl_account_name",
+            "gl_opening_balance",
             "branch_name",
             "balance",
             "created_at",
@@ -480,6 +558,21 @@ class CashAccountSerializer(serializers.ModelSerializer):
 
         return attrs
 
+    def create(self, validated_data):
+        opening_bal = validated_data.pop("opening_balance", Decimal("0.00"))
+        if not validated_data.get("gl_account"):
+            label = validated_data.get("name") or "Cash Account"
+            validated_data["gl_account"] = _create_dedicated_gl_account(label, 1111, opening_bal)
+        return super().create(validated_data)
+
+    def update(self, instance, validated_data):
+        opening_bal = validated_data.pop("opening_balance", None)
+        obj = super().update(instance, validated_data)
+        if opening_bal is not None and obj.gl_account_id:
+            obj.gl_account.opening_balance = opening_bal
+            obj.gl_account.save(update_fields=["opening_balance", "updated_at"])
+        return obj
+
 
 class JournalEntryLineSerializer(serializers.ModelSerializer):
     """Serializes individual debit/credit lines of a JournalEntry."""
@@ -502,8 +595,10 @@ class JournalEntryLineSerializer(serializers.ModelSerializer):
             "description",
             "branch",
             "branch_name",
+            "is_reconciled",
+            "reconciled_at",
         ]
-        read_only_fields = ["id", "account_code", "account_name", "branch_name"]
+        read_only_fields = ["id", "account_code", "account_name", "branch_name", "is_reconciled", "reconciled_at"]
 
     def to_internal_value(self, data):
         # Support account lookup by code, name, or pk

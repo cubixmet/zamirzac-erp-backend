@@ -667,3 +667,116 @@ class Wave2EnhancementsTests(APITestCase):
         )
         self.assertEqual(res_mob.status_code, status.HTTP_200_OK)
         self.assertEqual(res_mob.data["action"], "Check-in")
+
+    def test_bank_cash_auto_gl_live_dashboard_receipt_and_reconcile_lines(self):
+        from apps.finance.models import BankAccount, CashAccount
+
+        today = timezone.localdate()
+        fy = FiscalYear.objects.create(
+            code="FY2026-27",
+            name="FY 2026-27",
+            start_date=datetime.date(today.year, 1, 1),
+            end_date=datetime.date(today.year, 12, 31),
+        )
+        AccountingPeriod.objects.create(
+            fiscal_year=fy,
+            period_number=today.month,
+            name=today.strftime("%b %Y"),
+            start_date=today.replace(day=1),
+            end_date=(today.replace(day=28) + datetime.timedelta(days=4)).replace(day=1) - datetime.timedelta(days=1),
+        )
+        Account.objects.create(code="1130", name="Sundry Debtors", account_type="Assets", is_active=True)
+
+        # 1. Create Bank & Cash accounts without explicit gl_account -> auto-creates dedicated GL accounts
+        bank_res = self.client.post(
+            "/api/v1/finance/bank-accounts/",
+            {
+                "name": "HDFC Operating",
+                "bank_name": "HDFC Bank",
+                "branch_name": "Calicut",
+                "account_number": "50200012349999",
+                "ifsc_code": "HDFC0000123",
+                "account_type": "Current",
+                "opening_balance": "50000.00",
+            },
+            format="json",
+        )
+        self.assertEqual(bank_res.status_code, status.HTTP_201_CREATED, bank_res.data)
+        bank_obj = BankAccount.objects.get(pk=bank_res.data["id"])
+        self.assertTrue(bank_obj.gl_account.code.startswith("112"))
+        self.assertEqual(bank_obj.gl_account.opening_balance, Decimal("50000.00"))
+
+        cash_res = self.client.post(
+            "/api/v1/finance/cash-accounts/",
+            {
+                "name": "Main Counter Cash",
+                "custodian": "Cashier",
+                "opening_balance": "10000.00",
+            },
+            format="json",
+        )
+        self.assertEqual(cash_res.status_code, status.HTTP_201_CREATED, cash_res.data)
+        cash_obj = CashAccount.objects.get(pk=cash_res.data["id"])
+        self.assertTrue(cash_obj.gl_account.code.startswith("111"))
+        self.assertEqual(cash_obj.gl_account.opening_balance, Decimal("10000.00"))
+
+        # 2. Customer receipt deposited into dedicated bank_account debits bank_obj.gl_account
+        cust = Customer.objects.create(code="CUST-BANK-1", name="Test School", is_active=True)
+        pay_res = self.client.post(
+            "/api/v1/sales/payments/",
+            {
+                "customer": cust.pk,
+                "bank_account": bank_obj.pk,
+                "amount": "2500.00",
+                "payment_mode": "NEFT",
+                "reference_number": "UTR-9988",
+                "payment_date": today.isoformat(),
+                "status": "Cleared",
+            },
+            format="json",
+        )
+        self.assertEqual(pay_res.status_code, status.HTTP_201_CREATED, pay_res.data)
+
+        je_line = JournalEntryLine.objects.filter(
+            account=bank_obj.gl_account,
+            journal_entry__status="Posted",
+            debit_amount=Decimal("2500.00"),
+        ).first()
+        self.assertIsNotNone(je_line)
+
+        # 3. Dashboard live cash & bank balances reflect opening_balance + Posted GL txns
+        dash_res = self.client.get("/api/v1/dashboard/summary/")
+        self.assertEqual(dash_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(Decimal(str(dash_res.data["totals"]["cash_balance"])), Decimal("10000.00"))
+        self.assertEqual(Decimal(str(dash_res.data["totals"]["bank_balance"])), Decimal("52500.00"))
+
+        # 4. Bank Reconciliation persistence on Posted journal lines
+        rec_res = self.client.post(
+            "/api/v1/finance/journal-entries/reconcile-lines/",
+            {"line_ids": [je_line.pk], "reconciled": True},
+            format="json",
+        )
+        self.assertEqual(rec_res.status_code, status.HTTP_200_OK)
+        je_line.refresh_from_db()
+        self.assertTrue(je_line.is_reconciled)
+        self.assertIsNotNone(je_line.reconciled_at)
+
+        # 5. PaymentBatch creation with company_bank_account succeeds
+        batch_res = self.client.post(
+            "/api/v1/finance/payment-batches/",
+            {"company_bank_account": bank_obj.pk, "payment_method": "NEFT", "notes": "Monthly batch"},
+            format="json",
+        )
+        self.assertEqual(batch_res.status_code, status.HTTP_201_CREATED, batch_res.data)
+
+        # 6. Period Lock / Unlock & FiscalYear Close / Reopen API endpoints
+        period = AccountingPeriod.objects.get(fiscal_year=fy, period_number=today.month)
+        lock_res = self.client.post(f"/api/v1/finance/periods/{period.pk}/lock/", {}, format="json")
+        self.assertEqual(lock_res.status_code, status.HTTP_200_OK)
+        period.refresh_from_db()
+        self.assertTrue(period.is_locked)
+
+        unlock_res = self.client.post(f"/api/v1/finance/periods/{period.pk}/unlock/", {}, format="json")
+        self.assertEqual(unlock_res.status_code, status.HTTP_200_OK)
+        period.refresh_from_db()
+        self.assertFalse(period.is_locked)

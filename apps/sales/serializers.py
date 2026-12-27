@@ -494,6 +494,8 @@ class SalesInvoiceLineSerializer(SalesLineValidationMixin, serializers.ModelSeri
 
 
 class InvoicePaymentSerializer(serializers.ModelSerializer):
+    bank_account_name = serializers.CharField(source="bank_account.name", read_only=True)
+
     class Meta:
         model = CustomerPayment
         fields = [
@@ -502,6 +504,8 @@ class InvoicePaymentSerializer(serializers.ModelSerializer):
             "payment_date",
             "amount",
             "payment_mode",
+            "bank_account",
+            "bank_account_name",
             "reference_number",
             "status",
         ]
@@ -1028,6 +1032,7 @@ class CustomerPaymentSerializer(serializers.ModelSerializer):
 
     customer_name = serializers.CharField(source="customer.name", read_only=True)
     invoice_code = serializers.CharField(source="invoice.code", read_only=True)
+    bank_account_name = serializers.CharField(source="bank_account.name", read_only=True)
     code = serializers.CharField(required=False, allow_blank=True)
 
     class Meta:
@@ -1042,6 +1047,8 @@ class CustomerPaymentSerializer(serializers.ModelSerializer):
             "payment_date",
             "amount",
             "payment_mode",
+            "bank_account",
+            "bank_account_name",
             "reference_number",
             "status",
             "notes",

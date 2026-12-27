@@ -32,6 +32,7 @@ from apps.finance.crypto import (
 from apps.finance.models import (
     Account,
     AccountingPeriod,
+    CashAccount,
     FinanceSequence,
     FiscalYear,
     JournalEntry,
@@ -842,40 +843,72 @@ def reconcile_payment_batch_responses(
 def get_or_create_financial_period(t_date, branch=None):
     """
     Retrieves or establishes a valid, open FiscalYear and unlocked AccountingPeriod
-    for the specified transaction date.
+    for the specified transaction date. Refuses closed FiscalYears or locked periods.
     """
+    import calendar
+    from datetime import date as dt_date
+    from django.core.exceptions import ValidationError
+
     if isinstance(t_date, str):
         from datetime import datetime
         t_date = datetime.strptime(t_date, "%Y-%m-%d").date()
 
     fy = FiscalYear.objects.filter(
-        start_date__lte=t_date, end_date__gte=t_date, is_closed=False
-    ).first()
+        start_date__lte=t_date, end_date__gte=t_date
+    ).order_by("-is_active", "-id").first()
+    if fy and fy.is_closed:
+        raise ValidationError(f"Fiscal year '{fy.code}' is closed. Reopen it before posting to {t_date}.")
     if not fy:
         start_year = t_date.year if t_date.month >= 4 else t_date.year - 1
         fy, _ = FiscalYear.objects.get_or_create(
             code=f"FY{start_year}-{str(start_year + 1)[-2:]}",
             defaults={
                 "name": f"Financial Year {start_year}-{start_year + 1}",
-                "start_date": f"{start_year}-04-01",
-                "end_date": f"{start_year + 1}-03-31",
+                "start_date": dt_date(start_year, 4, 1),
+                "end_date": dt_date(start_year + 1, 3, 31),
                 "is_closed": False,
             },
         )
+        if fy.is_closed:
+            raise ValidationError(f"Fiscal year '{fy.code}' is closed.")
+        fy_start = fy.start_date if isinstance(fy.start_date, dt_date) else dt_date.fromisoformat(str(fy.start_date))
+    else:
+        fy_start = fy.start_date if isinstance(fy.start_date, dt_date) else dt_date.fromisoformat(str(fy.start_date))
+
     period = AccountingPeriod.objects.filter(
-        fiscal_year=fy, start_date__lte=t_date, end_date__gte=t_date, is_locked=False
+        fiscal_year=fy, start_date__lte=t_date, end_date__gte=t_date
     ).first()
+    if period and period.is_locked:
+        raise ValidationError(f"Accounting period '{period.name}' is locked. Unlock it before posting to {t_date}.")
     if not period:
+        from datetime import timedelta
+
+        month_start = dt_date(t_date.year, t_date.month, 1)
+        next_period = (
+            AccountingPeriod.objects.filter(fiscal_year=fy, start_date__gt=month_start)
+            .order_by("start_date")
+            .first()
+        )
+        fy_end = fy.end_date if isinstance(fy.end_date, dt_date) else dt_date.fromisoformat(str(fy.end_date))
+        period_end = min(fy_end, next_period.start_date - timedelta(days=1)) if next_period else fy_end
+        if period_end < month_start:
+            period_end = month_start
+        p_num = t_date.month
+        if AccountingPeriod.objects.filter(fiscal_year=fy, period_number=p_num).exists():
+            used = set(AccountingPeriod.objects.filter(fiscal_year=fy).values_list("period_number", flat=True))
+            p_num = max(used, default=0) + 1
         period, _ = AccountingPeriod.objects.get_or_create(
             fiscal_year=fy,
-            period_number=t_date.month,
+            period_number=p_num,
             defaults={
                 "name": t_date.strftime("%b-%Y"),
-                "start_date": t_date.replace(day=1),
-                "end_date": fy.end_date,
+                "start_date": month_start,
+                "end_date": period_end,
                 "is_locked": False,
             },
         )
+        if period.is_locked:
+            raise ValidationError(f"Accounting period '{period.name}' is locked.")
     return fy, period
 
 
@@ -1077,9 +1110,12 @@ def post_customer_payment_to_gl(payment, user=None) -> JournalEntry | None:
         branch = getattr(payment.invoice, "branch", None) or getattr(payment.customer, "branch", None)
         fy, period = get_or_create_financial_period(t_date, branch)
 
-        # Determine Bank vs Cash
+        # Determine Cash vs specific BankAccount GL vs generic Bank Accounts (1120)
         if payment.payment_mode == "Cash":
-            asset_acct = get_or_create_gl_account("1110", "Cash in Hand", "Assets")
+            cash_obj = CashAccount.objects.select_related("gl_account").filter(is_active=True, gl_account__isnull=False).first()
+            asset_acct = cash_obj.gl_account if cash_obj and cash_obj.gl_account else get_or_create_gl_account("1110", "Cash in Hand", "Assets")
+        elif getattr(payment, "bank_account", None) is not None and getattr(payment.bank_account, "gl_account", None) is not None:
+            asset_acct = payment.bank_account.gl_account
         else:
             asset_acct = get_or_create_gl_account("1120", "Bank Accounts", "Assets")
 
