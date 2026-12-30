@@ -72,6 +72,7 @@ def test_unregistered_sale_has_no_gst_anywhere(biz, settings, monkeypatch):
     assert inv.lines.get().tax_rate == Decimal("0")
     assert inv.is_non_gst is False  # stays in normal lists and in the accounts
     assert inv.code.startswith("INV")
+    assert len(inv.code) <= 16  # GST limit for an invoice number
 
     entry = post_sales_invoice_to_gl(inv)
     assert not entry.lines.filter(account__code="2120").exists()

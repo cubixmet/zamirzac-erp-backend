@@ -15,7 +15,7 @@ from apps.common.models import BaseERPModel, format_monthly_doc_prefix
 class SalesSequence(models.Model):
     """
     Atomic sequence tracker for concurrent-safe sales document code generation.
-    Supports formats like QT-0001, SO-0001, INV-DEC-2026-0001, SR-0001.
+    Supports formats like QT-0001, SO-0001, INV-DEC26-0001, SR-0001.
     """
 
     prefix = models.CharField(max_length=20, unique=True, db_index=True)

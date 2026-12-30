@@ -15,7 +15,12 @@ from django.utils import timezone
 
 
 def format_monthly_doc_prefix(base_prefix: str, doc_date=None) -> str:
-    """Build MMM-YYYY prefix (e.g. INV-DEC-2026) from a base code and date."""
+    """
+    Build a monthly prefix (e.g. INV-DEC26) from a base code and date.
+
+    Two-digit year on purpose: GST allows at most 16 characters in an invoice
+    number (CGST Rule 46), and INV-DEC-2026-0001 has 17.
+    """
     clean_base = str(base_prefix or "DOC").strip().rstrip("-").upper()
     resolved = timezone.localdate()
     if isinstance(doc_date, dt.datetime):
@@ -27,7 +32,7 @@ def format_monthly_doc_prefix(base_prefix: str, doc_date=None) -> str:
             resolved = dt.date.fromisoformat(doc_date.strip()[:10])
         except ValueError:
             resolved = timezone.localdate()
-    return f"{clean_base}-{resolved.strftime('%b').upper()}-{resolved.year}"
+    return f"{clean_base}-{resolved.strftime('%b%y').upper()}"
 
 
 class TimeStampedModel(models.Model):

@@ -982,7 +982,7 @@ class Wave2EnhancementsTests(APITestCase):
         cust = Customer.objects.create(name="Alpha Academy", state_code="32", phone="+91 98460 10001")
         supp = Supplier.objects.create(name="PVC Suppliers", state_code="32", phone="+91 98460 20002")
 
-        # 1. Monthly document numbering: INV-DEC-2026-0001 & BILL-DEC-2026-0001
+        # 1. Monthly document numbering: INV-DEC26-0001 & BILL-DEC26-0001
         inv_res = self.client.post(
             "/api/v1/sales/invoices/",
             {
@@ -994,7 +994,7 @@ class Wave2EnhancementsTests(APITestCase):
             format="json",
         )
         self.assertEqual(inv_res.status_code, status.HTTP_201_CREATED, inv_res.data)
-        self.assertEqual(inv_res.data["code"], "INV-DEC-2026-0001")
+        self.assertEqual(inv_res.data["code"], "INV-DEC26-0001")
 
         bill_res = self.client.post(
             "/api/v1/purchases/bills/",
@@ -1008,7 +1008,7 @@ class Wave2EnhancementsTests(APITestCase):
             format="json",
         )
         self.assertEqual(bill_res.status_code, status.HTTP_201_CREATED, bill_res.data)
-        self.assertEqual(bill_res.data["code"], "BILL-DEC-2026-0001")
+        self.assertEqual(bill_res.data["code"], "BILL-DEC26-0001")
 
         # 2. CRM Follow-up enforces Contact Person + Phone Number
         bad_fu = self.client.post(

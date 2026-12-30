@@ -98,7 +98,7 @@ class TestSalesInvoices:
         assert response.status_code == status.HTTP_201_CREATED
         data = response.json()
 
-        assert data["code"] == "INV-OCT-2026-0001"
+        assert data["code"] == "INV-OCT26-0001"
         assert Decimal(data["total_amount"]) == Decimal("2240.00")
         assert Decimal(data["received_amount"]) == Decimal("500.00")
         assert Decimal(data["balance_amount"]) == Decimal("1740.00")

@@ -14,7 +14,7 @@ from apps.common.models import BaseERPModel, format_monthly_doc_prefix
 class PurchaseSequence(models.Model):
     """
     Atomic sequence tracker for concurrent-safe document code generation.
-    Supports formats like PO-0001, BILL-DEC-2026-0001, PR-0001.
+    Supports formats like PO-0001, BILL-DEC26-0001, PR-0001.
     """
 
     prefix = models.CharField(max_length=20, unique=True, db_index=True)
