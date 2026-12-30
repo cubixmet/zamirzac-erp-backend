@@ -1217,6 +1217,24 @@ class SalesFollowUp(BaseERPModel):
         verbose_name = "Follow Up"
         verbose_name_plural = "Follow Ups"
 
+    def is_due_now(self, now_dt=None) -> bool:
+        """Return True when follow-up is Overdue or its scheduled date+time has arrived/passed."""
+        if self.status == "Overdue":
+            return True
+        if self.status != "Scheduled" or not self.scheduled_date:
+            return False
+        from django.utils import timezone
+
+        now_local = timezone.localtime(now_dt or timezone.now())
+        today = now_local.date()
+        if self.scheduled_date < today:
+            return True
+        if self.scheduled_date > today:
+            return False
+        if self.scheduled_time is None:
+            return True
+        return self.scheduled_time <= now_local.time()
+
     def __str__(self):
         return f"{self.code} - {self.customer} ({self.status})"
 

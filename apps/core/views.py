@@ -15,6 +15,7 @@ from django.core.signing import BadSignature, SignatureExpired, TimestampSigner
 from django.core.validators import validate_email
 from django.db import connection, models, transaction
 from django.http import FileResponse, Http404
+from django.utils import timezone
 from django.utils.encoding import force_bytes, force_str
 from django.utils.http import urlsafe_base64_decode, urlsafe_base64_encode
 from rest_framework import mixins, status, viewsets
@@ -151,8 +152,8 @@ class MagicLoginView(APIView):
                 record=user.email,
                 description=f"User {user.name} ({user.email}) securely authenticated via onboarding magic link.",
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Deferred core operation failed: %s", exc)
 
         return Response(
             {
@@ -249,8 +250,8 @@ class EnterNonGstModeView(APIView):
                 record=request.user.email,
                 description=f"Superuser {request.user.name} entered Non-GST Mode.",
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Deferred core operation failed: %s", exc)
 
         return Response(
             {
@@ -294,8 +295,8 @@ class ExitNonGstModeView(APIView):
                 record=request.user.email,
                 description=f"Superuser {request.user.name} returned to Normal Mode.",
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Deferred core operation failed: %s", exc)
 
         return Response(
             {
@@ -362,8 +363,8 @@ class ChangePasswordView(APIView):
                 record=user.email,
                 description=f"User {user.name} ({user.email}) successfully updated account password.",
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Deferred core operation failed: %s", exc)
 
         return Response({"success": True, "message": "Password changed successfully."})
 
@@ -498,8 +499,8 @@ class ResetPasswordConfirmView(APIView):
                 record=user.email,
                 description=f"User {user.name} ({user.email}) completed self-service password reset.",
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Deferred core operation failed: %s", exc)
 
         return Response(
             {
@@ -1662,8 +1663,8 @@ class NotificationViewSet(mixins.DestroyModelMixin, viewsets.ReadOnlyModelViewSe
                             link="/purchase/orders",
                         )
                         created += 1
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Deferred core operation failed: %s", exc)
 
         # 2. Sales invoices requiring payment
         try:
@@ -1683,8 +1684,8 @@ class NotificationViewSet(mixins.DestroyModelMixin, viewsets.ReadOnlyModelViewSe
                         link="/sales/invoices",
                     )
                     created += 1
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Deferred core operation failed: %s", exc)
 
         # 3. Attendance Appeals needing supervisor approval
         try:
@@ -1702,8 +1703,8 @@ class NotificationViewSet(mixins.DestroyModelMixin, viewsets.ReadOnlyModelViewSe
                         link="/attendance/appeals",
                     )
                     created += 1
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Deferred core operation failed: %s", exc)
 
         # 4. Quotations accepted or awaiting client confirmation
         try:
@@ -1721,8 +1722,8 @@ class NotificationViewSet(mixins.DestroyModelMixin, viewsets.ReadOnlyModelViewSe
                         link="/quotations/list",
                     )
                     created += 1
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Deferred core operation failed: %s", exc)
 
         # 5. Pending Purchase bills / orders
         try:
@@ -1740,8 +1741,8 @@ class NotificationViewSet(mixins.DestroyModelMixin, viewsets.ReadOnlyModelViewSe
                         link="/purchase/bills",
                     )
                     created += 1
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Deferred core operation failed: %s", exc)
 
         # 6. Pending leave requests
         try:
@@ -1759,32 +1760,35 @@ class NotificationViewSet(mixins.DestroyModelMixin, viewsets.ReadOnlyModelViewSe
                         link="/attendance/leave",
                     )
                     created += 1
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Deferred core operation failed: %s", exc)
 
-        # 7. Due CRM Meetings & Follow-ups (today or overdue)
+        # 7. Due CRM Meetings & Follow-ups (exact scheduled date & time arrived or overdue)
         try:
             from apps.sales.models import SalesFollowUp
 
-            today = timezone.localdate()
+            now_local = timezone.localtime()
+            today = now_local.date()
             due_meetings = SalesFollowUp.objects.filter(
-                status="Scheduled",
+                status__in=["Scheduled", "Overdue"],
                 scheduled_date__lte=today,
-            ).order_by("scheduled_date", "scheduled_time")[:5]
+            ).order_by("scheduled_date", "scheduled_time")[:10]
             for fu in due_meetings:
+                if not fu.is_due_now(now_local):
+                    continue
                 time_part = f" at {fu.scheduled_time.strftime('%H:%M')}" if fu.scheduled_time else ""
-                title = f"{fu.follow_up_type} due: {fu.customer}"
+                title = f"{fu.follow_up_type} due ({fu.code}): {fu.customer}"
                 if not Notification.objects.filter(title=title, is_read=False).exists():
                     Notification.objects.create(
                         user=None,
                         category="Automation",
                         title=title,
-                        body=f"{fu.code} scheduled on {fu.scheduled_date}{time_part} ({fu.assigned})",
+                        body=f"{fu.contact or fu.customer}{f' ({fu.contact_phone})' if fu.contact_phone else ''} · {fu.scheduled_date}{time_part} ({fu.assigned})",
                         link="/crm/follow-ups",
                     )
                     created += 1
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Deferred core operation failed: %s", exc)
 
         # 8. Overdue external stock loans awaiting return
         try:
@@ -1808,8 +1812,8 @@ class NotificationViewSet(mixins.DestroyModelMixin, viewsets.ReadOnlyModelViewSe
                         link="/inventory/transfers",
                     )
                     created += 1
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Deferred core operation failed: %s", exc)
 
         return created
 
@@ -2032,16 +2036,20 @@ class DashboardSummaryView(APIView):
             for ws in low_stocks
         ]
         if not low_stock_items:
-            items_sample = Item.objects.all()[:6]
+            zero_stock_items = Item.objects.filter(
+                status="Active",
+                min_stock_alert__gt=0,
+                warehouse_stocks__isnull=True,
+            )[:6]
             low_stock_items = [
                 {
                     "item": it.name,
                     "sku": it.code,
                     "qty": 0.0,
-                    "reorder": float(it.min_stock_alert or 50),
-                    "warehouse": "Kalamassery",
+                    "reorder": float(it.min_stock_alert or 0),
+                    "warehouse": "No stock",
                 }
-                for it in items_sample
+                for it in zero_stock_items
             ]
 
         # 10. Generate live chart series aggregated from actual Sales & Purchases in [start_date, end_date]
@@ -2113,7 +2121,34 @@ class DashboardSummaryView(APIView):
             for p in payments_qs
         ]
 
-        # 12. Recent Activities from AuditLog
+        # 12. Scheduled & Due CRM Follow-ups (today or overdue)
+        from apps.sales.models import SalesFollowUp
+
+        now_local = timezone.localtime()
+        local_today = now_local.date()
+        due_fu_qs = SalesFollowUp.objects.filter(
+            status__in=["Scheduled", "Overdue"],
+            scheduled_date__lte=local_today,
+        ).order_by("scheduled_date", "scheduled_time", "-id")[:8]
+        due_followups = [
+            {
+                "id": fu.code or f"FU-{fu.id}",
+                "backend_id": fu.id,
+                "customer": fu.customer,
+                "contact": fu.contact or "",
+                "contact_phone": fu.contact_phone or "",
+                "type": fu.follow_up_type,
+                "date": str(fu.scheduled_date),
+                "time": fu.scheduled_time.strftime("%H:%M") if fu.scheduled_time else "",
+                "assigned": fu.assigned or "Sales Team",
+                "notes": fu.notes or "",
+                "status": "Overdue" if fu.is_due_now(now_local) else fu.status,
+                "is_overdue": fu.is_due_now(now_local),
+            }
+            for fu in due_fu_qs
+        ]
+
+        # 13. Recent Activities from AuditLog
         from apps.core.models import AuditLog
         activities_list = [
             {
@@ -2141,6 +2176,7 @@ class DashboardSummaryView(APIView):
                 "recent_sales": recent_sales,
                 "recent_purchases": recent_purchases,
                 "low_stock": low_stock_items,
+                "due_followups": due_followups,
                 "outstanding_invoices": outstanding_invoices,
                 "recent_payments": recent_payments,
                 "activities": activities_list,

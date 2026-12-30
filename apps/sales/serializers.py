@@ -1476,6 +1476,7 @@ class SalesFollowUpSerializer(serializers.ModelSerializer):
     iso = serializers.DateField(source="scheduled_date", required=False)
     date = serializers.SerializerMethodField()
     quotation_code = serializers.CharField(source="quotation.code", read_only=True, default="")
+    is_overdue = serializers.SerializerMethodField()
 
     class Meta:
         model = SalesFollowUp
@@ -1499,6 +1500,7 @@ class SalesFollowUpSerializer(serializers.ModelSerializer):
             "assigned",
             "notes",
             "status",
+            "is_overdue",
             "created_at",
             "updated_at",
         ]
@@ -1506,6 +1508,9 @@ class SalesFollowUpSerializer(serializers.ModelSerializer):
 
     def get_date(self, obj):
         return obj.scheduled_date.strftime("%d %b %Y") if obj.scheduled_date else ""
+
+    def get_is_overdue(self, obj) -> bool:
+        return obj.is_due_now()
 
     def to_internal_value(self, data):
         data = data.copy() if hasattr(data, "copy") else dict(data)

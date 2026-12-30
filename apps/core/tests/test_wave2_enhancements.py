@@ -1482,3 +1482,60 @@ class Wave2EnhancementsTests(APITestCase):
             pdf_th = self.client.get(f"/api/v1/sales/invoices/{inv_id}/pdf/?paper=thermal")
             self.assertEqual(pdf_th.status_code, status.HTTP_200_OK)
             self.assertEqual(pdf_th["Content-Type"], "application/pdf")
+
+    def test_followup_time_overdue_dashboard_and_alert_sync(self):
+        from datetime import time as dt_time, timedelta
+        from django.utils import timezone
+        from apps.core.models import Notification
+        from apps.sales.models import SalesFollowUp
+
+        now_local = timezone.localtime()
+        today = now_local.date()
+
+        fu_due_past_date = SalesFollowUp.objects.create(
+            code="FU-DUE-PAST",
+            customer="Past Client",
+            contact="Ravi",
+            contact_phone="9846000001",
+            scheduled_date=today - timedelta(days=1),
+            scheduled_time=dt_time(10, 0),
+            follow_up_type="Call",
+            status="Scheduled",
+        )
+        fu_today_future = SalesFollowUp.objects.create(
+            code="FU-TODAY-LATER",
+            customer="Future Client",
+            contact="Meera",
+            contact_phone="9846000002",
+            scheduled_date=today,
+            scheduled_time=dt_time(23, 59),
+            follow_up_type="Meeting",
+            status="Scheduled",
+        )
+        fu_today_past = SalesFollowUp.objects.create(
+            code="FU-TODAY-NOW",
+            customer="Due Today Client",
+            contact="Anu",
+            contact_phone="9846000003",
+            scheduled_date=today,
+            scheduled_time=dt_time(0, 1),
+            follow_up_type="Meeting",
+            status="Scheduled",
+        )
+
+        fixed_noon = now_local.replace(hour=12, minute=0, second=0, microsecond=0)
+        self.assertTrue(fu_due_past_date.is_due_now(fixed_noon))
+        self.assertTrue(fu_today_past.is_due_now(fixed_noon))
+        self.assertFalse(fu_today_future.is_due_now(fixed_noon))
+
+        dash = self.client.get("/api/v1/dashboard/summary/?period=month")
+        self.assertEqual(dash.status_code, status.HTTP_200_OK)
+        due_codes = {item["id"]: item["is_overdue"] for item in dash.data["due_followups"]}
+        self.assertIn("FU-DUE-PAST", due_codes)
+        self.assertIn("FU-TODAY-NOW", due_codes)
+        self.assertTrue(due_codes["FU-DUE-PAST"])
+
+        sync_res = self.client.post("/api/v1/notifications/sync-alerts/", {}, format="json")
+        self.assertEqual(sync_res.status_code, status.HTTP_200_OK)
+        self.assertTrue(Notification.objects.filter(title__contains="FU-DUE-PAST").exists())
+        self.assertFalse(Notification.objects.filter(title__contains="FU-TODAY-LATER").exists())
