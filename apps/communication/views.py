@@ -14,6 +14,8 @@ import os
 import uuid
 from datetime import timedelta
 from typing import Any
+
+from django.conf import settings
 from django.db.models import Count, Q
 from django.http import HttpResponse
 from django.utils import timezone
@@ -24,13 +26,21 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from apps.common.permissions import HasERPModulePermission
-from apps.communication.models import WhatsAppMessage, MessageTemplate, AutomationRule, WebhookEventLog
+from apps.communication.models import (
+    AutomationRule,
+    MessageTemplate,
+    WebhookEventLog,
+    WhatsAppChannelState,
+    WhatsAppMessage,
+)
 from apps.communication.serializers import (
     WhatsAppMessageSerializer,
     MessageTemplateSerializer,
     AutomationRuleSerializer,
 )
-from apps.communication.tasks import dispatch_whatsapp_message
+from apps.communication.services.automation import blocked_reason, handle_error_code, record_inbound
+from apps.communication.services.whatsapp import MetaWhatsAppClient
+from apps.communication.tasks import dispatch_whatsapp_message, forward_whatsapp_webhook
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +83,8 @@ class WhatsAppWebhookView(APIView):
         """
         raw_body = request.body
         app_secret = (os.environ.get("WHATSAPP_APP_SECRET") or "").strip()
+        if not app_secret and not settings.WHATSAPP_SIMULATE:
+            return HttpResponse("WhatsApp is not connected", status=403)
 
         # Validate HMAC signature over raw request body bytes whenever app secret is configured
         if app_secret:
@@ -108,8 +120,9 @@ class WhatsAppWebhookView(APIView):
                 for s in ((c.get("value", {}) or {}).get("statuses", []) or [])
             ][:20],
         }
+        is_new = True
         try:
-            WebhookEventLog.objects.get_or_create(
+            _, is_new = WebhookEventLog.objects.get_or_create(
                 event_id=event_id,
                 defaults={
                     "event_type": "meta_whatsapp_status",
@@ -120,42 +133,73 @@ class WhatsAppWebhookView(APIView):
         except Exception:
             pass
 
-        # Fast status update processing
+        if not is_new:
+            return HttpResponse("EVENT_RECEIVED", status=200)  # Meta repeats events
+
+        for url in settings.WHATSAPP_WEBHOOK_FORWARD_URLS:
+            try:
+                forward_whatsapp_webhook.delay(
+                    url, raw_body.decode("utf-8"), request.headers.get("X-Hub-Signature-256", "")
+                )
+            except Exception:
+                logger.exception("WhatsApp event could not be passed on.")
+
         try:
-            entries = payload.get("entry", [])
-            for entry in entries:
-                for change in entry.get("changes", []):
-                    value = change.get("value", {})
-                    statuses = value.get("statuses", [])
-                    for stat in statuses:
-                        wamid = stat.get("id")
-                        raw_status = stat.get("status")  # sent, delivered, read, failed
-                        errors = stat.get("errors", [])
-
-                        status_map = {
-                            "sent": "Sent",
-                            "delivered": "Delivered",
-                            "read": "Read",
-                            "failed": "Failed",
-                        }
-                        mapped_status = status_map.get(raw_status)
-                        if mapped_status and wamid:
-                            update_kwargs: dict[str, Any] = {"status": mapped_status}
-                            if mapped_status == "Delivered":
-                                update_kwargs["delivered_at"] = timezone.now()
-                            elif mapped_status == "Read":
-                                update_kwargs["read_at"] = timezone.now()
-                            elif mapped_status == "Failed" and errors:
-                                update_kwargs["error_code"] = str(errors[0].get("code", "META_ERROR"))
-                                update_kwargs["error_message"] = errors[0].get("title", "Delivery failed")
-
-                            WhatsAppMessage.objects.filter(provider_message_id=wamid).update(**update_kwargs)
-                            logger.info("Updated message %s to status %s via webhook.", wamid, mapped_status)
+            for entry in payload.get("entry", []) or []:
+                for change in entry.get("changes", []) or []:
+                    self._process_change(change.get("field"), change.get("value") or {})
         except Exception as exc:
-            logger.warning("Error processing webhook payload (%s).", type(exc).__name__)
+            logger.exception("Error processing webhook payload (%s).", type(exc).__name__)
 
         # Return fast 200 OK to Meta
         return HttpResponse("EVENT_RECEIVED", status=200)
+
+    # A late "delivered" must not overwrite "read"
+    EARLIER_STATUSES = {
+        "Sent": ["Queued", "Sending"],
+        "Delivered": ["Queued", "Sending", "Sent", "Failed"],
+        "Read": ["Queued", "Sending", "Sent", "Failed", "Delivered"],
+        "Failed": ["Queued", "Sending", "Sent"],
+    }
+
+    def _process_change(self, field, value):
+        for stat in value.get("statuses", []) or []:
+            new_status = str(stat.get("status") or "").capitalize()  # sent, delivered, read, failed
+            wamid = stat.get("id")
+            if new_status not in self.EARLIER_STATUSES or not wamid:
+                continue
+            changes: dict[str, Any] = {"status": new_status}
+            if new_status == "Delivered":
+                changes["delivered_at"] = timezone.now()
+            elif new_status == "Read":
+                changes["read_at"] = timezone.now()
+            elif new_status == "Failed":
+                error = (stat.get("errors") or [{}])[0]
+                changes["error_code"] = str(error.get("code", "META_ERROR"))
+                changes["error_message"] = error.get("title") or "Delivery failed"
+                handle_error_code(changes["error_code"])
+            WhatsAppMessage.objects.filter(
+                provider_message_id=wamid, direction="Outbound", status__in=self.EARLIER_STATUSES[new_status]
+            ).update(**changes)
+
+        for item in value.get("messages", []) or []:
+            interactive = item.get("interactive") or {}
+            text = (
+                (item.get("text") or {}).get("body")
+                or (item.get("button") or {}).get("text")
+                or (interactive.get("button_reply") or interactive.get("list_reply") or {}).get("title")
+                or ""
+            )
+            record_inbound(item.get("from", ""), text, item.get("id", ""))
+
+        if field == "account_update" and value.get("event") in (
+            "ACCOUNT_RESTRICTION",
+            "ACCOUNT_VIOLATION",
+            "DISABLED_UPDATE",
+        ):
+            WhatsAppChannelState.pause("Meta reported a policy problem with this WhatsApp account")
+        elif field == "phone_number_quality_update" and value.get("event") == "FLAGGED":
+            WhatsAppChannelState.pause("Meta flagged the number for low quality")
 
 
 class WhatsAppMessageViewSet(viewsets.ModelViewSet):
@@ -199,6 +243,14 @@ class WhatsAppMessageViewSet(viewsets.ModelViewSet):
     def retry_message(self, request, pk=None):
         """Retries a failed or scheduled message."""
         msg = self.get_object()
+        if msg.direction != "Outbound" or msg.status not in ["Failed", "Cancelled", "Scheduled"]:
+            return Response(
+                {"success": False, "message": f"A message with status {msg.status} cannot be sent again."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        blocked = blocked_reason(msg)
+        if blocked:
+            return Response({"success": False, "message": blocked[1]}, status=status.HTTP_400_BAD_REQUEST)
         msg.status = "Queued"
         msg.error_code = ""
         msg.error_message = ""
@@ -238,7 +290,7 @@ class WhatsAppMessageViewSet(viewsets.ModelViewSet):
         code = f"MSG-{uuid.uuid4().hex[:8].upper()}"
         template = MessageTemplate.objects.filter(pk=template_id).first() if template_id else None
 
-        msg = WhatsAppMessage.objects.create(
+        msg = WhatsAppMessage(
             code=code,
             channel=channel,
             direction="Outbound",
@@ -248,8 +300,16 @@ class WhatsAppMessageViewSet(viewsets.ModelViewSet):
             trigger_type="Manual",
             template=template,
             body=body,
+            metadata={"params": data.get("params") or {}},
             status="Queued",
         )
+        if channel != "WhatsApp":
+            blocked = ("WRONG_CHANNEL", "Emails cannot be sent from this screen.")
+        else:
+            blocked = blocked_reason(msg)
+        if blocked:
+            return Response({"success": False, "message": blocked[1]}, status=status.HTTP_400_BAD_REQUEST)
+        msg.save()
         try:
             dispatch_whatsapp_message.delay(msg.id)
         except Exception:
@@ -289,6 +349,46 @@ class AutomationRuleViewSet(viewsets.ModelViewSet):
         rule.is_active = not rule.is_active
         rule.save(update_fields=["is_active"])
         return Response({"success": True, "is_active": rule.is_active, "name": rule.name})
+
+
+class WhatsAppStatusView(APIView):
+    """Whether WhatsApp is connected or paused. POST {"action": "pause" | "resume"} changes it."""
+
+    permission_classes = [IsAuthenticated, HasERPModulePermission]
+    erp_module = "Automation"
+
+    def get(self, request):
+        from apps.parties.models import Customer
+
+        state = WhatsAppChannelState.current()
+        return Response(
+            {
+                "connected": MetaWhatsAppClient().is_configured,
+                "paused": state.is_paused,
+                "paused_until": state.paused_until if state.is_paused else None,
+                "reason": state.reason if state.is_paused else "",
+                "daily_limit": settings.WHATSAPP_DAILY_LIMIT,
+                "sent_last_24h": WhatsAppMessage.objects.filter(
+                    channel="WhatsApp",
+                    direction="Outbound",
+                    dispatched_at__gte=timezone.now() - timedelta(hours=24),
+                ).count(),
+                "customers_agreed": Customer.objects.filter(whatsapp_opt_in=True).count(),
+                "templates": list(
+                    MessageTemplate.objects.exclude(meta_template_name="").values("name", "meta_status")
+                ),
+            }
+        )
+
+    def post(self, request):
+        wanted = request.data.get("action")
+        if wanted == "resume":
+            WhatsAppChannelState.resume()
+        elif wanted == "pause":
+            WhatsAppChannelState.pause(f"Paused by {request.user}")
+        else:
+            return Response({"message": "Use pause or resume."}, status=status.HTTP_400_BAD_REQUEST)
+        return self.get(request)
 
 
 class CommunicationStatsView(APIView):

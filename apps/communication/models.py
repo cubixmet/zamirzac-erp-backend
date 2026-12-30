@@ -5,9 +5,14 @@ Adheres strictly to AI_DEVELOPMENT_RULES.md:
 - Integrates with ERP sales invoices, customer receipts, and overdue payment workflows.
 """
 
+import logging
+
 from django.db import models
 from django.utils import timezone
+
 from apps.common.models import BaseERPModel
+
+logger = logging.getLogger(__name__)
 
 
 class MessageTemplate(BaseERPModel):
@@ -86,6 +91,7 @@ class AutomationRule(BaseERPModel):
     TRIGGER_CHOICES = [
         ("invoice_created", "Invoice Created"),
         ("payment_received", "Payment Received"),
+        ("order_status_changed", "Order Status Changed"),
         ("invoice_due_offset", "Invoice Due Date Schedule"),
         ("production_status_changed", "Production Status Changed"),
         ("dispatch_created", "Dispatch Created"),
@@ -204,3 +210,51 @@ class WebhookEventLog(BaseERPModel):
 
     def __str__(self):
         return f"Webhook {self.event_id} ({'Processed' if self.processed else 'Pending'})"
+
+
+class WhatsAppContact(models.Model):
+    """What we know about a phone number: when it last wrote to us and whether it replied STOP."""
+
+    phone = models.CharField(max_length=20, unique=True, help_text="Digits only, with country code")
+    last_inbound_at = models.DateTimeField(null=True, blank=True)
+    opted_out_at = models.DateTimeField(null=True, blank=True)
+
+    def __str__(self):
+        return self.phone
+
+
+class WhatsAppChannelState(models.Model):
+    """Single row: whether WhatsApp sending is paused, and why."""
+
+    paused = models.BooleanField(default=False)
+    paused_until = models.DateTimeField(null=True, blank=True, help_text="Blank: until someone resumes it")
+    reason = models.CharField(max_length=255, blank=True)
+
+    def __str__(self):
+        return f"Paused: {self.reason}" if self.is_paused else "Active"
+
+    @classmethod
+    def current(cls):
+        return cls.objects.filter(pk=1).first() or cls(pk=1)
+
+    @property
+    def is_paused(self) -> bool:
+        return self.paused and (self.paused_until is None or self.paused_until > timezone.now())
+
+    @classmethod
+    def pause(cls, reason: str, until=None) -> None:
+        state = cls.current()
+        if state.is_paused and state.paused_until is None:
+            return  # already stopped until a person looks at it
+        state.paused, state.paused_until, state.reason = True, until, reason[:255]
+        state.save()
+        logger.error("WhatsApp sending paused: %s", reason)
+        from apps.core.models import Notification
+
+        Notification.objects.create(
+            user=None, category="Automation", title="WhatsApp sending is paused", body=reason[:400], link="/automation/whatsapp"
+        )
+
+    @classmethod
+    def resume(cls) -> None:
+        cls.objects.filter(pk=1).update(paused=False, paused_until=None, reason="")

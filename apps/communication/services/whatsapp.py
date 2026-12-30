@@ -52,7 +52,7 @@ def render_template_placeholders(template_body: str, context: dict) -> str:
 
 class MetaWhatsAppClient:
     """
-    Client for Meta WhatsApp Business Platform Cloud API (Graph API v19.0).
+    Client for Meta WhatsApp Business Platform Cloud API.
     """
 
     def __init__(self):
@@ -83,6 +83,14 @@ class MetaWhatsAppClient:
                 "simulated": not self.is_configured,
             }
 
+        if not self.is_configured and not settings.WHATSAPP_SIMULATE:
+            return {
+                "success": False,
+                "error_code": "NOT_CONFIGURED",
+                "message": "WhatsApp is not connected yet.",
+                "simulated": False,
+            }
+
         if not self.is_configured:
             # Safe Development / Simulation Mode
             simulated_wamid = f"wamid.SIMULATED_{uuid.uuid4().hex[:18]}"
@@ -111,7 +119,7 @@ class MetaWhatsAppClient:
             }
 
         # Real Meta Cloud API Dispatch
-        url = f"https://graph.facebook.com/v19.0/{self.phone_number_id}/messages"
+        url = f"https://graph.facebook.com/{settings.WHATSAPP_GRAPH_VERSION}/{self.phone_number_id}/messages"
         headers = {
             "Authorization": f"Bearer {self.api_token}",
             "Content-Type": "application/json",

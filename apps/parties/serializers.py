@@ -7,6 +7,7 @@ import re
 import time
 
 from django.db import OperationalError
+from django.utils import timezone
 from rest_framework import serializers
 from apps.parties.models import (
     Customer,
@@ -48,6 +49,8 @@ class CustomerSerializer(serializers.ModelSerializer):
             "customer_group",
             "contact_person",
             "phone",
+            "whatsapp_opt_in",
+            "whatsapp_opt_in_at",
             "email",
             "address",
             "city",
@@ -63,7 +66,7 @@ class CustomerSerializer(serializers.ModelSerializer):
             "created_at",
             "updated_at",
         ]
-        read_only_fields = ["id", "uuid", "created_at", "updated_at"]
+        read_only_fields = ["id", "uuid", "whatsapp_opt_in_at", "created_at", "updated_at"]
 
     code = serializers.CharField(required=False, allow_blank=True)
 
@@ -71,6 +74,27 @@ class CustomerSerializer(serializers.ModelSerializer):
         if value:
             return value.strip().upper()
         return value
+
+    def validate(self, attrs):
+        """WhatsApp consent belongs to a phone number, and only the customer can undo a STOP."""
+        attrs = super().validate(attrs)
+        from apps.communication.services.automation import has_opted_out
+        from apps.communication.services.whatsapp import normalize_phone_number
+
+        old = self.instance
+        phone = attrs.get("phone", old.phone if old else "")
+        phone_changed = bool(old) and normalize_phone_number(phone) != normalize_phone_number(old.phone)
+        if phone_changed and "whatsapp_opt_in" not in attrs:
+            attrs["whatsapp_opt_in"] = False
+        if attrs.get("whatsapp_opt_in") and (phone_changed or not (old and old.whatsapp_opt_in)):
+            if not normalize_phone_number(phone):
+                raise serializers.ValidationError({"phone": "Enter a phone number for WhatsApp updates."})
+            if has_opted_out(phone):
+                raise serializers.ValidationError(
+                    {"whatsapp_opt_in": "This number replied STOP. The customer must send START to get messages again."}
+                )
+            attrs["whatsapp_opt_in_at"] = timezone.now()
+        return attrs
 
     def create(self, validated_data):
         if not validated_data.get("code"):

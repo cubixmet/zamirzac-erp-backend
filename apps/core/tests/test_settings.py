@@ -95,6 +95,14 @@ def test_test_whatsapp_endpoint_dispatched(settings_client, monkeypatch):
     monkeypatch.setattr("urllib.request.urlopen", lambda *args, **kwargs: mock_resp)
 
     payload = {"phone": "+91 88916 33035"}
+    # Free text is only allowed after that phone wrote to the business number
+    res = settings_client.post("/api/v1/settings/test-whatsapp/", payload, format="json")
+    assert res.status_code == status.HTTP_400_BAD_REQUEST
+    from django.utils import timezone
+
+    from apps.communication.models import WhatsAppContact
+
+    WhatsAppContact.objects.create(phone="918891633035", last_inbound_at=timezone.now())
     res = settings_client.post("/api/v1/settings/test-whatsapp/", payload, format="json")
     assert res.status_code == status.HTTP_200_OK
     assert res.data["success"] is True

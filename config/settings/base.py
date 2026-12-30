@@ -560,6 +560,8 @@ CELERY_TASK_TIME_LIMIT = int(os.getenv("CELERY_TASK_TIME_LIMIT", "600"))
 # Dev mode: run tasks synchronously without Redis (set CELERY_TASK_ALWAYS_EAGER=True in .env)
 CELERY_TASK_ALWAYS_EAGER = env_bool("CELERY_TASK_ALWAYS_EAGER", default=False)
 CELERY_TASK_EAGER_PROPAGATES = CELERY_TASK_ALWAYS_EAGER
+from celery.schedules import crontab  # noqa: E402
+
 CELERY_BEAT_SCHEDULE = {
     "dispatch-daily-overdue-payment-reminders": {
         "task": "apps.sales.tasks.dispatch_overdue_payment_reminders",
@@ -576,6 +578,14 @@ CELERY_BEAT_SCHEDULE = {
     "dispatch-daily-crm-meeting-reminders": {
         "task": "apps.communication.tasks.dispatch_crm_meeting_reminders",
         "schedule": 86400.0,
+    },
+    "send-whatsapp-payment-reminders": {
+        "task": "apps.communication.tasks.dispatch_overdue_reminders_whatsapp",
+        "schedule": crontab(hour=10, minute=30),  # office hours, never at night
+    },
+    "sync-whatsapp-templates": {
+        "task": "apps.communication.tasks.sync_whatsapp_templates",
+        "schedule": crontab(hour=10, minute=0),  # before the reminders
     },
     "cleanup-old-audit-and-log-records": {
         "task": "apps.communication.tasks.cleanup_old_audit_and_log_records",
@@ -597,6 +607,17 @@ if CELERY_BROKER_URL.startswith("rediss://"):
 
     CELERY_BROKER_USE_SSL = ssl_options
     CELERY_REDIS_BACKEND_USE_SSL = ssl_options
+
+# WhatsApp Business (Meta Cloud API). Credentials are WHATSAPP_API_TOKEN etc. in .env.
+WHATSAPP_GRAPH_VERSION = env_str("WHATSAPP_GRAPH_VERSION", default="v25.0")
+WHATSAPP_BUSINESS_NAME = env_str("WHATSAPP_BUSINESS_NAME", default="")  # default: company name
+WHATSAPP_DAILY_LIMIT = int(env_str("WHATSAPP_DAILY_LIMIT", default="80"))  # new numbers may reach 250 people a day
+# Pretend to send when not connected (development only; otherwise messages would look sent)
+WHATSAPP_SIMULATE = env_bool("WHATSAPP_SIMULATE", default=False)
+# ERPs that share this number: Meta calls one webhook, which passes the event on to these addresses
+WHATSAPP_WEBHOOK_FORWARD_URLS = [
+    u.strip() for u in env_str("WHATSAPP_WEBHOOK_FORWARD_URLS", default="").split(",") if u.strip()
+]
 
 # Set to False for a business without a GST registration: no GST on sales, no tax invoices,
 # and GST paid on purchases is booked as cost.

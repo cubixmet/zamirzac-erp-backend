@@ -1371,9 +1371,23 @@ class SystemSettingViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
 
+        from apps.communication.services.automation import in_reply_window
+        from apps.communication.services.whatsapp import normalize_phone_number
+
+        if not in_reply_window(phone):
+            return Response(
+                {
+                    "success": False,
+                    "status": "outside_24h",
+                    "phone": phone,
+                    "message": "First send any WhatsApp message from this phone to the business number, then test again.",
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         try:
-            clean_phone = "".join(ch for ch in str(phone) if ch.isdigit())
-            url = f"https://graph.facebook.com/v19.0/{phone_number_id}/messages"
+            clean_phone = normalize_phone_number(str(phone))
+            url = f"https://graph.facebook.com/{settings.WHATSAPP_GRAPH_VERSION}/{phone_number_id}/messages"
             headers = {
                 "Authorization": f"Bearer {token}",
                 "Content-Type": "application/json",
@@ -2526,6 +2540,7 @@ class OrderTrackerStatusUpdateView(APIView):
         from apps.manufacturing.models import ProductionOrder
         from apps.manufacturing.serializers import ProductionOrderSerializer
         from apps.sales.models import SalesOrder
+        from apps.communication.tasks import notify_order_status
         from apps.sales.services.order_fulfillment import convert_sales_order_to_invoice
 
         kind = str(request.data.get("kind") or "").strip()
@@ -2544,6 +2559,8 @@ class OrderTrackerStatusUpdateView(APIView):
             prev_status = so.status
             so.status = next_status
             so.save(update_fields=["status", "updated_at"])
+            if prev_status != next_status:
+                notify_order_status(so.id, next_status)
             if prev_status != "Delivered" and next_status == "Delivered":
                 try:
                     convert_sales_order_to_invoice(so, request_user=request.user)

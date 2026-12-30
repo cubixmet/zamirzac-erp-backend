@@ -8,6 +8,7 @@ os.environ["CELERY_BROKER_URL"] = "memory://"
 os.environ["CELERY_RESULT_BACKEND"] = "cache+memory://"
 os.environ["CELERY_TASK_ALWAYS_EAGER"] = "True"
 os.environ["REDIS_URL"] = ""
+os.environ["WHATSAPP_SIMULATE"] = "True"
 os.environ["WHATSAPP_API_TOKEN"] = ""
 os.environ["WHATSAPP_PHONE_NUMBER_ID"] = ""
 os.environ.setdefault("ENVIRONMENT", "development")

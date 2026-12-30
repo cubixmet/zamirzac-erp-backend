@@ -133,6 +133,10 @@ class Customer(BaseERPModel):
     phone = models.CharField(
         max_length=25, blank=True, help_text="Contact phone number"
     )
+    whatsapp_opt_in = models.BooleanField(
+        default=False, help_text="Customer agreed to receive WhatsApp updates on this phone number"
+    )
+    whatsapp_opt_in_at = models.DateTimeField(null=True, blank=True)
     email = models.EmailField(blank=True, help_text="Contact email address")
 
     address = models.TextField(

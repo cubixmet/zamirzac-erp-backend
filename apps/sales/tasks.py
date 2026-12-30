@@ -49,11 +49,6 @@ def dispatch_overdue_payment_reminders(self, min_balance=1.00):
             frequency_days=frequency_days,
             only_overdue=True,
         )
-        try:
-            from apps.communication.tasks import dispatch_overdue_reminders_whatsapp
-            dispatch_overdue_reminders_whatsapp.delay(min_balance=str(configured_min))
-        except Exception:
-            pass
         logger.info(
             "Overdue payment reminders completed: %d sent, %d failed out of %d eligible.",
             results.get("sent_count", 0),

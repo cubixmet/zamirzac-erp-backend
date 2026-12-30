@@ -553,6 +553,10 @@ class SalesOrderViewSet(TabularExportMixin, viewsets.ModelViewSet):
     def perform_update(self, serializer):
         prev_status = serializer.instance.status
         order = serializer.save()
+        if prev_status != order.status:
+            from apps.communication.tasks import notify_order_status
+
+            notify_order_status(order.id, order.status)
         if prev_status != "Delivered" and order.status == "Delivered":
             try:
                 convert_sales_order_to_invoice(order, request_user=self.request.user)

@@ -7,228 +7,259 @@ Adheres strictly to AI_DEVELOPMENT_RULES.md:
 """
 
 import logging
+import urllib.request
+from datetime import timedelta
 from decimal import Decimal
+
 from celery import shared_task
+from django.db import transaction
+from django.db.models import F
 from django.utils import timezone
-from apps.communication.models import WhatsAppMessage, MessageTemplate, AutomationRule
-from apps.communication.services.whatsapp import MetaWhatsAppClient, render_template_placeholders
+
+from apps.communication.models import AutomationRule, MessageTemplate, WhatsAppMessage
+from apps.communication.services.automation import (
+    RETRYABLE_CODES,
+    blocked_reason,
+    handle_error_code,
+    queue_automatic_message,
+    template_parameters,
+)
+from apps.communication.services.whatsapp import MetaWhatsAppClient
 
 logger = logging.getLogger(__name__)
 
 
-@shared_task(bind=True, max_retries=3, name="apps.communication.tasks.dispatch_whatsapp_message")
+def _fail(msg, code, message):
+    msg.status, msg.error_code, msg.error_message = "Failed", str(code)[:60], message
+    msg.save(update_fields=["status", "error_code", "error_message", "retry_count"])
+    return {"success": False, "error": message, "final": True}
+
+
+@shared_task(
+    bind=True, max_retries=3, rate_limit="20/m", name="apps.communication.tasks.dispatch_whatsapp_message"
+)
 def dispatch_whatsapp_message(self, message_id: int):
     """
-    Asynchronously dispatches a queued WhatsApp message via Meta Cloud API or simulation.
-    Ensures strict idempotency: skips already sent or delivered messages.
+    Sends one queued WhatsApp message. The status change to Sending is atomic, so a message
+    that is queued twice is still sent once.
     """
-    try:
-        msg = WhatsAppMessage.objects.select_related("template", "customer").get(pk=message_id)
-        if msg.status in ["Sent", "Delivered", "Read"]:
-            logger.info("Message %s already in status %s; skipping duplicate dispatch.", msg.code, msg.status)
-            return {"success": True, "skipped": True, "status": msg.status}
-
-        msg.status = "Sending"
-        msg.save(update_fields=["status"])
-
-        client = MetaWhatsAppClient()
-        template_name = msg.template.meta_template_name if (msg.template and msg.template.meta_template_name) else None
-        res = client.send_message(
-            to_phone=msg.recipient_phone,
-            body=msg.body,
-            template_name=template_name,
-            language_code=getattr(msg.template, "language", "en_US") if msg.template else "en_US",
-        )
-
-        if res.get("success"):
-            msg.status = "Sent"
-            msg.provider_message_id = res.get("message_id")
-            msg.dispatched_at = timezone.now()
-            msg.error_code = ""
-            msg.error_message = ""
-            msg.metadata["simulated"] = res.get("simulated", False)
-            msg.save(update_fields=["status", "provider_message_id", "dispatched_at", "error_code", "error_message", "metadata"])
-            if msg.template:
-                MessageTemplate.objects.filter(pk=msg.template.pk).update(uses_count=msg.template.uses_count + 1)
-            return {"success": True, "message_id": msg.provider_message_id, "simulated": res.get("simulated", False)}
-        else:
-            msg.retry_count += 1
-            msg.error_code = res.get("error_code", "DISPATCH_FAILED")
-            msg.error_message = res.get("message", "Unknown error")
-            if msg.error_code in ["INVALID_PHONE", "TEMPLATE_NOT_FOUND"] or msg.retry_count >= 3:
-                msg.status = "Failed"
-                msg.save(update_fields=["status", "retry_count", "error_code", "error_message"])
-                return {"success": False, "error": msg.error_message, "final": True}
-            else:
-                msg.status = "Queued"
-                msg.save(update_fields=["status", "retry_count", "error_code", "error_message"])
-                raise self.retry(exc=Exception(msg.error_message), countdown=60 * msg.retry_count)
-    except WhatsAppMessage.DoesNotExist:
+    claimed = WhatsAppMessage.objects.filter(pk=message_id, status__in=["Queued", "Scheduled"]).update(status="Sending")
+    msg = WhatsAppMessage.objects.select_related("template", "customer").filter(pk=message_id).first()
+    if not msg:
         logger.error("WhatsAppMessage ID %s does not exist for dispatch.", message_id)
         return {"success": False, "error": "MESSAGE_NOT_FOUND"}
+    if not claimed:
+        return {"success": True, "skipped": True, "status": msg.status}
+    if msg.channel != "WhatsApp":
+        return _fail(msg, "WRONG_CHANNEL", "Only WhatsApp messages are sent from here.")
+    blocked = blocked_reason(msg)
+    if blocked:
+        return _fail(msg, *blocked)
+
+    components = None
+    if msg.template:
+        values = template_parameters(msg.template.body, (msg.metadata or {}).get("params", {})) or []
+        if values:
+            components = [{"type": "body", "parameters": [{"type": "text", "text": v} for v in values]}]
+    try:
+        res = MetaWhatsAppClient().send_message(
+            to_phone=msg.recipient_phone,
+            body=msg.body,
+            template_name=msg.template.meta_template_name if msg.template else None,
+            language_code=msg.template.language if msg.template else "en",
+            components=components,
+        )
     except Exception as exc:
-        logger.exception("Unexpected error dispatching WhatsApp message ID %s: %s", message_id, exc)
-        raise self.retry(exc=exc, countdown=60)
+        # The request may have reached Meta, so sending again could deliver it twice
+        logger.exception("WhatsApp message %s: no clear answer from Meta.", msg.code)
+        return _fail(msg, "NO_ANSWER", f"No clear answer from WhatsApp ({type(exc).__name__}). It may have been sent.")
+
+    if res.get("success"):
+        msg.status = "Sent"
+        msg.provider_message_id = res.get("message_id")
+        msg.dispatched_at = timezone.now()
+        msg.error_code = ""
+        msg.error_message = ""
+        msg.metadata["simulated"] = res.get("simulated", False)
+        msg.save(
+            update_fields=["status", "provider_message_id", "dispatched_at", "error_code", "error_message", "metadata"]
+        )
+        if msg.template_id:
+            MessageTemplate.objects.filter(pk=msg.template_id).update(uses_count=F("uses_count") + 1)
+        return {"success": True, "message_id": msg.provider_message_id, "simulated": res.get("simulated", False)}
+
+    code, message = str(res.get("error_code", "DISPATCH_FAILED")), res.get("message", "Unknown error")
+    handle_error_code(code)
+    if code in ("132001", "132015", "132016") and msg.template_id:
+        MessageTemplate.objects.filter(pk=msg.template_id).update(meta_status="REJECTED")
+    msg.retry_count += 1
+    if (code in RETRYABLE_CODES or code == "CONNECTION_TIMEOUT") and self.request.retries < self.max_retries:
+        msg.status, msg.error_code, msg.error_message = "Queued", code, message
+        msg.save(update_fields=["status", "retry_count", "error_code", "error_message"])
+        raise self.retry(exc=Exception(message), countdown=60 * 4**self.request.retries)
+    return _fail(msg, code, message)
+
+
+def _date(value) -> str:
+    return value.strftime("%d %b %Y") if value else "On receipt"
+
+
+def _money(value) -> str:
+    return f"₹{value:,.2f}"
 
 
 @shared_task(name="apps.communication.tasks.dispatch_invoice_whatsapp")
 def dispatch_invoice_whatsapp(invoice_id: int):
-    """
-    Constructs and queues a WhatsApp notification when a Sales Invoice is confirmed.
-    """
+    """Tells the customer about a new invoice."""
     from apps.sales.models import SalesInvoice
-    try:
-        inv = SalesInvoice.objects.select_related("customer", "branch").get(pk=invoice_id)
-        phone = getattr(inv.customer, "phone", "")
-        if not phone:
-            logger.info("Invoice %s customer %s has no phone number configured.", inv.code, inv.customer.name)
-            return {"success": False, "reason": "NO_PHONE"}
 
-        # Idempotency check: don't queue if already exists
-        if WhatsAppMessage.objects.filter(document_reference=inv.code, message_type="Invoice").exists():
-            return {"success": True, "skipped": True}
-
-        from apps.core.models import Company
-        company = Company.objects.first()
-        company_name = company.name if company else "Zamirzac Solutions"
-
-        body = (
-            f"Dear {inv.customer.name},\n\n"
-            f"Please find details for Tax Invoice *{inv.code}* for *₹{inv.total_amount:,.2f}*, "
-            f"due on *{inv.due_date}*.\n\n"
-            f"Thank you for your business.\n— {company_name}"
-        )
-
-        msg_code = f"MSG-INV-{inv.code}"
-        template = MessageTemplate.objects.filter(category="Invoice", is_active=True).first()
-
-        msg = WhatsAppMessage.objects.create(
-            code=msg_code,
-            channel="WhatsApp",
-            direction="Outbound",
-            recipient_name=inv.customer.name,
-            recipient_phone=phone,
-            customer=inv.customer,
-            message_type="Invoice",
-            trigger_type="Document event",
-            document_reference=inv.code,
-            template=template,
-            body=body,
-            status="Queued",
-        )
-        dispatch_whatsapp_message.delay(msg.id)
-        return {"success": True, "message_id": msg.id}
-    except SalesInvoice.DoesNotExist:
+    inv = SalesInvoice.objects.select_related("customer").filter(pk=invoice_id, is_non_gst=False).first()
+    if not inv:
         return {"success": False, "error": "INVOICE_NOT_FOUND"}
-    except Exception as exc:
-        logger.exception("Error creating WhatsApp notification for invoice %s: %s", invoice_id, exc)
-        return {"success": False, "error": str(exc)}
+    return queue_automatic_message(
+        event="invoice_created",
+        customer=inv.customer,
+        code=f"MSG-INV-{inv.code}",
+        reference=inv.code,
+        message_type="Invoice",
+        params={
+            "invoice_number": inv.code,
+            "amount": _money(inv.total_amount),
+            "due_date": _date(inv.due_date),
+        },
+    )
 
 
 @shared_task(name="apps.communication.tasks.dispatch_payment_receipt_whatsapp")
 def dispatch_payment_receipt_whatsapp(payment_id: int):
-    """
-    Constructs and queues a WhatsApp thank-you receipt when a Customer Payment is cleared.
-    """
+    """Thanks the customer for a cleared payment."""
+    from apps.core.models import SystemSetting
     from apps.sales.models import CustomerPayment
-    try:
-        pay = CustomerPayment.objects.select_related("customer", "invoice").get(pk=payment_id)
-        phone = getattr(pay.customer, "phone", "")
-        if not phone:
-            return {"success": False, "reason": "NO_PHONE"}
 
-        if WhatsAppMessage.objects.filter(document_reference=pay.code, message_type="Payment received").exists():
-            return {"success": True, "skipped": True}
-
-        from apps.core.models import Company
-        company = Company.objects.first()
-        company_name = company.name if company else "Zamirzac Solutions"
-        inv_ref = pay.invoice.code if pay.invoice else "on account"
-
-        body = (
-            f"Thank you {pay.customer.name}! We have received payment of *₹{pay.amount:,.2f}* "
-            f"against {inv_ref} (Receipt: {pay.code}).\n— {company_name}"
-        )
-
-        msg_code = f"MSG-PAY-{pay.code}"
-        template = MessageTemplate.objects.filter(category="Payment received", is_active=True).first()
-
-        msg = WhatsAppMessage.objects.create(
-            code=msg_code,
-            channel="WhatsApp",
-            direction="Outbound",
-            recipient_name=pay.customer.name,
-            recipient_phone=phone,
-            customer=pay.customer,
-            message_type="Payment received",
-            trigger_type="Document event",
-            document_reference=pay.code,
-            template=template,
-            body=body,
-            status="Queued",
-        )
-        dispatch_whatsapp_message.delay(msg.id)
-        return {"success": True, "message_id": msg.id}
-    except CustomerPayment.DoesNotExist:
+    pay = CustomerPayment.objects.select_related("customer", "invoice").filter(pk=payment_id).first()
+    if not pay or (pay.invoice and pay.invoice.is_non_gst):
         return {"success": False, "error": "PAYMENT_NOT_FOUND"}
-    except Exception as exc:
-        logger.exception("Error creating WhatsApp notification for payment %s: %s", payment_id, exc)
-        return {"success": False, "error": str(exc)}
+    setting = SystemSetting.objects.filter(section="sales").first()
+    if ((setting.data if setting else None) or {}).get("payment_receipt_channel") == "Email only":
+        return {"success": False, "reason": "EMAIL_ONLY"}
+    return queue_automatic_message(
+        event="payment_received",
+        customer=pay.customer,
+        code=f"MSG-PAY-{pay.code}",
+        reference=pay.code,
+        message_type="Payment received",
+        params={
+            "amount": _money(pay.amount),
+            "receipt_number": pay.code,
+            "invoice_number": pay.invoice.code if pay.invoice else "your account",
+        },
+    )
+
+
+ORDER_STATUS_TEXT = {
+    "In production": "in production",
+    "Ready to dispatch": "ready to dispatch",
+    "Delivered": "delivered",
+}
+
+
+@shared_task(name="apps.communication.tasks.dispatch_order_status_whatsapp")
+def dispatch_order_status_whatsapp(order_id: int, status: str):
+    """Tells the customer that the order moved on. Each status is announced once."""
+    from apps.sales.models import SalesOrder
+
+    order = SalesOrder.objects.select_related("customer").filter(pk=order_id).first()
+    if not order or status not in ORDER_STATUS_TEXT:
+        return {"success": False, "reason": "NOTHING_TO_SEND"}
+    return queue_automatic_message(
+        event="order_status_changed",
+        customer=order.customer,
+        code=f"MSG-{order.code}-{status.split()[-1].upper()}",
+        reference=order.code,
+        message_type="Order update",
+        params={"order_number": order.code, "order_status": ORDER_STATUS_TEXT[status]},
+    )
+
+
+def notify_order_status(order_id: int, status: str) -> None:
+    """Queue an order update after the change is saved. Never breaks the save itself."""
+
+    def _queue():
+        try:
+            dispatch_order_status_whatsapp.delay(order_id, status)
+        except Exception:
+            logger.exception("WhatsApp order update could not be queued for order %s", order_id)
+
+    if status in ORDER_STATUS_TEXT:
+        transaction.on_commit(_queue)
 
 
 @shared_task(name="apps.communication.tasks.dispatch_overdue_reminders_whatsapp")
-def dispatch_overdue_reminders_whatsapp(min_balance="1.00"):
+def dispatch_overdue_reminders_whatsapp():
     """
-    Evaluates overdue and due invoices, queuing WhatsApp payment reminders.
+    Runs once a day. Reminds only on the days set in the active reminder rules (for example the
+    due date and 3 and 10 days later), and only while money is still owed.
     """
+    from apps.core.models import SystemSetting
     from apps.sales.models import SalesInvoice
-    from apps.core.models import Company
-    company = Company.objects.first()
-    company_name = company.name if company else "Zamirzac Solutions"
 
-    min_bal = Decimal(str(min_balance))
-    invoices = SalesInvoice.objects.filter(
-        status__in=["Pending", "Partial", "Overdue"],
-        balance_amount__gte=min_bal,
-    ).select_related("customer")
+    setting = SystemSetting.objects.filter(section="sales").first()
+    data = (setting.data if setting else None) or {}
+    if not data.get("auto_payment_reminder", True):
+        return {"queued_count": 0, "reason": "DISABLED"}
 
+    today = timezone.localdate()
     queued = 0
-    today_str = timezone.localdate().strftime("%Y%m%d")
+    offsets = AutomationRule.objects.filter(trigger_event="invoice_due_offset", is_active=True)
+    for offset in set(offsets.values_list("offset_days", flat=True)):
+        invoices = SalesInvoice.objects.filter(
+            status__in=["Pending", "Partial", "Overdue"],
+            is_non_gst=False,
+            balance_amount__gte=Decimal(str(data.get("payment_reminder_min_balance") or 1)),
+            due_date=today - timedelta(days=offset),
+        ).select_related("customer")
+        for inv in invoices:
+            res = queue_automatic_message(
+                event="invoice_due_offset",
+                offset_days=offset,
+                customer=inv.customer,
+                code=f"RM-{inv.code}-{offset}",
+                reference=inv.code,
+                message_type="Payment reminder",
+                params={
+                    "invoice_number": inv.code,
+                    "amount": _money(inv.balance_amount),
+                    "due_date": _date(inv.due_date),
+                },
+            )
+            queued += bool(res.get("message_id"))
+    return {"queued_count": queued}
 
-    for inv in invoices:
-        phone = getattr(inv.customer, "phone", "")
-        if not phone:
-            continue
 
-        # Prevent duplicate reminder on the same day for the same invoice
-        day_ref = f"RM-{inv.code}-{today_str}"
-        if WhatsAppMessage.objects.filter(code=day_ref).exists():
-            continue
+@shared_task(
+    name="apps.communication.tasks.forward_whatsapp_webhook",
+    autoretry_for=(OSError,),
+    retry_backoff=30,
+    max_retries=5,
+)
+def forward_whatsapp_webhook(url: str, body: str, signature: str):
+    """Pass a signed Meta event on to another ERP that uses the same number."""
+    req = urllib.request.Request(
+        url,
+        data=body.encode("utf-8"),
+        headers={"Content-Type": "application/json", "X-Hub-Signature-256": signature, "User-Agent": "erp-webhook"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=10):
+        return {"success": True}
 
-        body = (
-            f"Namaskaram {inv.customer.name}, a gentle reminder that invoice *{inv.code}* "
-            f"has an outstanding balance of *₹{inv.balance_amount:,.2f}* due on *{inv.due_date}*. "
-            f"Kindly arrange payment.\n— {company_name}"
-        )
 
-        msg = WhatsAppMessage.objects.create(
-            code=day_ref,
-            channel="WhatsApp",
-            direction="Outbound",
-            recipient_name=inv.customer.name,
-            recipient_phone=phone,
-            customer=inv.customer,
-            message_type="Payment reminder",
-            trigger_type="Reminder rule",
-            document_reference=inv.code,
-            body=body,
-            status="Queued",
-        )
-        dispatch_whatsapp_message.delay(msg.id)
-        queued += 1
+@shared_task(name="apps.communication.tasks.sync_whatsapp_templates")
+def sync_whatsapp_templates():
+    """Read from Meta which templates are approved right now."""
+    from apps.communication.services.templates import sync_templates
 
-    logger.info("Queued %d WhatsApp payment reminders.", queued)
-    return {"queued_count": queued, "eligible_invoices": invoices.count()}
+    return sync_templates() if MetaWhatsAppClient().is_configured else {"skipped": True}
 
 
 @shared_task(name="apps.communication.tasks.dispatch_crm_meeting_reminders")
@@ -277,7 +308,6 @@ def cleanup_old_audit_and_log_records():
     - Deletes read in-app notifications older than 30 days.
     - Prunes AuditLog rows older than configured retention window (default 365 days when audit_trail_years is enabled).
     """
-    from datetime import timedelta
     from apps.communication.models import WebhookEventLog
     from apps.core.models import AuditLog, Notification, SystemSetting
 

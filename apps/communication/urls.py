@@ -10,6 +10,7 @@ from apps.communication.views import (
     AutomationRuleViewSet,
     WhatsAppWebhookView,
     CommunicationStatsView,
+    WhatsAppStatusView,
 )
 
 router = DefaultRouter()
@@ -22,6 +23,7 @@ urlpatterns = [
     path("webhook/", WhatsAppWebhookView.as_view(), name="whatsapp_webhook"),
     # Dashboard summary statistics
     path("stats/", CommunicationStatsView.as_view(), name="communication_stats"),
+    path("whatsapp-status/", WhatsAppStatusView.as_view(), name="whatsapp_status"),
     # Standard ViewSet routes
     path("", include(router.urls)),
 ]

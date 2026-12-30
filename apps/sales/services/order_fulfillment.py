@@ -314,6 +314,17 @@ def convert_sales_order_to_invoice(
             description=f"Sales Order {locked_order.code} converted to Tax Invoice {invoice.code} on delivery",
         )
 
+        # Tell the customer on WhatsApp once everything is saved
+        from apps.communication.tasks import dispatch_invoice_whatsapp
+
+        def _whatsapp(invoice_id=invoice.id):
+            try:
+                dispatch_invoice_whatsapp.delay(invoice_id)
+            except Exception:
+                logger.exception("WhatsApp invoice message could not be queued for %s", invoice_id)
+
+        transaction.on_commit(_whatsapp)
+
         # Dispatch automated invoice email to customer
         try:
             send_sales_invoice_email(invoice, request_user=request_user)
