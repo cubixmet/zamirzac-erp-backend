@@ -99,7 +99,7 @@ class TestPurchaseBills:
         assert response.status_code == status.HTTP_201_CREATED
         data = response.json()
 
-        assert data["code"] == "BILL-0001"
+        assert data["code"] == "BILL-OCT-2026-0001"
         assert Decimal(data["total_amount"]) == Decimal("2360.00")
         assert Decimal(data["paid_amount"]) == Decimal("500.00")
         assert Decimal(data["balance_amount"]) == Decimal("1860.00")

@@ -171,6 +171,7 @@ class QuotationSerializer(serializers.ModelSerializer):
     customer_gstin = serializers.CharField(source="customer.gstin", read_only=True)
     customer_address = serializers.CharField(source="customer.address", read_only=True)
     customer_email = serializers.CharField(source="customer.email", read_only=True)
+    customer_phone = serializers.CharField(source="customer.phone", read_only=True)
     assigned_owner_name = serializers.CharField(source="assigned_owner.name", read_only=True)
     code = serializers.CharField(required=False, allow_blank=True)
     lines = QuotationLineSerializer(many=True, required=False)
@@ -186,6 +187,7 @@ class QuotationSerializer(serializers.ModelSerializer):
             "customer_gstin",
             "customer_address",
             "customer_email",
+            "customer_phone",
             "branch",
             "quotation_date",
             "valid_till",
@@ -524,6 +526,8 @@ class SalesInvoiceLineSerializer(SalesLineValidationMixin, serializers.ModelSeri
     item_name = serializers.CharField(source="item.name", read_only=True)
     uom_code = serializers.CharField(source="item.uom.code", read_only=True, default="NOS")
     hsn_code = serializers.CharField(source="item.hsn_code", read_only=True, default="")
+    reserve_box_code = serializers.CharField(source="reserve_box.code", read_only=True, default="")
+    reserve_storage_location = serializers.CharField(source="reserve_box.storage_location", read_only=True, default="")
 
     class Meta:
         model = SalesInvoiceLine
@@ -534,6 +538,9 @@ class SalesInvoiceLineSerializer(SalesLineValidationMixin, serializers.ModelSeri
             "item_name",
             "uom_code",
             "hsn_code",
+            "reserve_box",
+            "reserve_box_code",
+            "reserve_storage_location",
             "description",
             "quantity",
             "unit_price",
@@ -591,6 +598,7 @@ class SalesInvoiceSerializer(serializers.ModelSerializer):
     )
     customer_email = serializers.CharField(source="customer.email", read_only=True)
     customer_phone = serializers.CharField(source="customer.phone", read_only=True)
+    customer_phone = serializers.CharField(source="customer.phone", read_only=True)
     customer_gstin = serializers.CharField(source="customer.gstin", read_only=True)
     customer_city = serializers.CharField(source="customer.city", read_only=True)
     customer_address = serializers.CharField(
@@ -620,6 +628,7 @@ class SalesInvoiceSerializer(serializers.ModelSerializer):
             "customer_name",
             "customer_contact",
             "customer_email",
+            "customer_phone",
             "customer_phone",
             "customer_gstin",
             "customer_city",
@@ -844,7 +853,11 @@ class SalesInvoiceSerializer(serializers.ModelSerializer):
         is_non_gst = bool(validated_data.get("is_non_gst", False))
         code = validated_data.get("code")
         if not code:
-            code = SalesSequence.next_code("NG" if is_non_gst else "INV")
+            code = SalesSequence.next_code(
+                "NG" if is_non_gst else "INV",
+                doc_date=validated_data.get("invoice_date"),
+                monthly=True,
+            )
             validated_data["code"] = code
 
         branch = validated_data.get("branch")
@@ -1463,6 +1476,7 @@ class SalesFollowUpSerializer(serializers.ModelSerializer):
     iso = serializers.DateField(source="scheduled_date", required=False)
     date = serializers.SerializerMethodField()
     quotation_code = serializers.CharField(source="quotation.code", read_only=True, default="")
+    is_overdue = serializers.SerializerMethodField()
 
     class Meta:
         model = SalesFollowUp
@@ -1475,6 +1489,7 @@ class SalesFollowUpSerializer(serializers.ModelSerializer):
             "quotation",
             "quotation_code",
             "contact",
+            "contact_phone",
             "scheduled_date",
             "scheduled_time",
             "reminder_sent",
@@ -1485,6 +1500,7 @@ class SalesFollowUpSerializer(serializers.ModelSerializer):
             "assigned",
             "notes",
             "status",
+            "is_overdue",
             "created_at",
             "updated_at",
         ]
@@ -1493,6 +1509,9 @@ class SalesFollowUpSerializer(serializers.ModelSerializer):
     def get_date(self, obj):
         return obj.scheduled_date.strftime("%d %b %Y") if obj.scheduled_date else ""
 
+    def get_is_overdue(self, obj) -> bool:
+        return obj.is_due_now()
+
     def to_internal_value(self, data):
         data = data.copy() if hasattr(data, "copy") else dict(data)
         if "type" in data and "follow_up_type" not in data:
@@ -1500,6 +1519,22 @@ class SalesFollowUpSerializer(serializers.ModelSerializer):
         if "iso" in data and "scheduled_date" not in data:
             data["scheduled_date"] = data["iso"]
         return super().to_internal_value(data)
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        contact = attrs.get("contact") if "contact" in attrs else (self.instance.contact if self.instance else "")
+        contact_phone = attrs.get("contact_phone") if "contact_phone" in attrs else (self.instance.contact_phone if self.instance else "")
+        if self.instance is None:
+            if not str(contact or "").strip():
+                raise serializers.ValidationError({"contact": "Contact person name is required."})
+            if not str(contact_phone or "").strip():
+                raise serializers.ValidationError({"contact_phone": "Contact phone number is required."})
+        else:
+            if "contact" in attrs and not str(attrs.get("contact") or "").strip():
+                raise serializers.ValidationError({"contact": "Contact person name cannot be empty."})
+            if "contact_phone" in attrs and not str(attrs.get("contact_phone") or "").strip():
+                raise serializers.ValidationError({"contact_phone": "Contact phone number cannot be empty."})
+        return attrs
 
     def create(self, validated_data):
         code = validated_data.get("code")

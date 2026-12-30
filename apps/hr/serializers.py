@@ -140,6 +140,37 @@ def compute_role_salary_split(
     return Decimal("0.00"), Decimal("0.00"), Decimal("0.00")
 
 
+def compute_ctc_salary_split(
+    gross: Decimal,
+    hr_policy: dict | None = None,
+    role_allowance: Decimal = Decimal("0.00"),
+) -> dict[str, Decimal]:
+    """
+    Splits monthly Gross/CTC using configured India CTC percentages
+    (Basic %, HRA %, Conveyance %, Special Allowance %).
+    """
+    policy = hr_policy if hr_policy is not None else get_hr_policy_data()
+    basic_pct = Decimal(str(policy.get("ctc_basic_pct") or "50.00"))
+    hra_pct = Decimal(str(policy.get("ctc_hra_pct") or "20.00"))
+    conv_pct = Decimal(str(policy.get("ctc_conveyance_pct") or "10.00"))
+    total_gross = Decimal(str(gross or "0.00")).quantize(Decimal("0.01"))
+    role_alw = Decimal(str(role_allowance or "0.00")).quantize(Decimal("0.01"))
+    distributable = max(Decimal("0.00"), total_gross - role_alw)
+
+    basic = (distributable * basic_pct / Decimal("100.00")).quantize(Decimal("0.01"))
+    hra = (distributable * hra_pct / Decimal("100.00")).quantize(Decimal("0.01"))
+    conveyance = (distributable * conv_pct / Decimal("100.00")).quantize(Decimal("0.01"))
+    special = max(Decimal("0.00"), (distributable - basic - hra - conveyance).quantize(Decimal("0.01")))
+    return {
+        "basic_salary": basic,
+        "role_allowance": role_alw,
+        "hra": hra,
+        "conveyance": conveyance,
+        "special_allowance": special,
+        "gross_salary": (basic + role_alw + hra + conveyance + special).quantize(Decimal("0.01")),
+    }
+
+
 class HolidaySerializer(serializers.ModelSerializer):
     """Holiday calendar serializer."""
 
@@ -556,6 +587,43 @@ class PayrollSlipSerializer(serializers.ModelSerializer):
     employee_code = serializers.CharField(source="employee.code", read_only=True)
     employee_name = serializers.CharField(source="employee.name", read_only=True)
     payroll_run_status = serializers.CharField(source="payroll_run.status", read_only=True)
+    pf_applicable = serializers.BooleanField(source="employee.pf_applicable", read_only=True, default=True)
+    esi_applicable = serializers.BooleanField(source="employee.esi_applicable", read_only=True, default=True)
+    basic_pct = serializers.SerializerMethodField()
+    hra_pct = serializers.SerializerMethodField()
+    conveyance_pct = serializers.SerializerMethodField()
+    special_pct = serializers.SerializerMethodField()
+    expense_claims = serializers.SerializerMethodField()
+
+    def _pct_of_gross(self, value, gross):
+        if not gross or Decimal(str(gross)) <= Decimal("0"):
+            return 0.0
+        return round(float((Decimal(str(value or 0)) * Decimal("100")) / Decimal(str(gross))), 1)
+
+    def get_basic_pct(self, obj):
+        return self._pct_of_gross(obj.basic, obj.gross)
+
+    def get_hra_pct(self, obj):
+        return self._pct_of_gross(obj.hra, obj.gross)
+
+    def get_conveyance_pct(self, obj):
+        return self._pct_of_gross(obj.conveyance, obj.gross)
+
+    def get_special_pct(self, obj):
+        return self._pct_of_gross(obj.special, obj.gross)
+
+    def get_expense_claims(self, obj):
+        from django.db.models import Q
+
+        qs = ExpenseClaim.objects.filter(employee=obj.employee, settlement_mode="Salary Payroll")
+        if obj.payroll_run and obj.payroll_run.status == "Processed":
+            qs = qs.filter(payroll_run=obj.payroll_run, status="Paid")
+        else:
+            qs = qs.filter(Q(status="Approved", payroll_run__isnull=True) | Q(payroll_run=obj.payroll_run))
+        return [
+            {"id": c.id, "code": c.code, "title": c.title, "amount": float(c.amount or 0)}
+            for c in qs.order_by("expense_date", "id")[:10]
+        ]
 
     class Meta:
         model = PayrollSlip
@@ -568,6 +636,13 @@ class PayrollSlipSerializer(serializers.ModelSerializer):
             "employee",
             "employee_code",
             "employee_name",
+            "pf_applicable",
+            "esi_applicable",
+            "basic_pct",
+            "hra_pct",
+            "conveyance_pct",
+            "special_pct",
+            "expense_claims",
             "month",
             "working_days",
             "lop_days",
@@ -804,6 +879,8 @@ class ExpenseClaimSerializer(serializers.ModelSerializer):
             "receipt_url",
             "notes",
             "status",
+            "settlement_mode",
+            "voucher_code",
             "approved_by",
             "approved_at",
             "rejection_reason",
@@ -821,6 +898,8 @@ class ExpenseClaimSerializer(serializers.ModelSerializer):
             "id",
             "uuid",
             "status",
+            "settlement_mode",
+            "voucher_code",
             "approved_by",
             "approved_at",
             "rejection_reason",

@@ -7,9 +7,27 @@ Provides:
 - BaseERPModel: Composite abstract base for all business entities, supporting UUIDs and status.
 """
 
+import datetime as dt
 import uuid
 from django.conf import settings
 from django.db import models
+from django.utils import timezone
+
+
+def format_monthly_doc_prefix(base_prefix: str, doc_date=None) -> str:
+    """Build MMM-YYYY prefix (e.g. INV-DEC-2026) from a base code and date."""
+    clean_base = str(base_prefix or "DOC").strip().rstrip("-").upper()
+    resolved = timezone.localdate()
+    if isinstance(doc_date, dt.datetime):
+        resolved = doc_date.date()
+    elif isinstance(doc_date, dt.date):
+        resolved = doc_date
+    elif isinstance(doc_date, str) and doc_date.strip():
+        try:
+            resolved = dt.date.fromisoformat(doc_date.strip()[:10])
+        except ValueError:
+            resolved = timezone.localdate()
+    return f"{clean_base}-{resolved.strftime('%b').upper()}-{resolved.year}"
 
 
 class TimeStampedModel(models.Model):

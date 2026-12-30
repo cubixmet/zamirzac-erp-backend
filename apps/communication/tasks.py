@@ -240,15 +240,18 @@ def dispatch_crm_meeting_reminders():
     from apps.core.models import Notification
     from apps.sales.models import SalesFollowUp
 
-    today = timezone.localdate()
+    now_local = timezone.localtime()
+    today = now_local.date()
     due_items = SalesFollowUp.objects.filter(
-        status="Scheduled",
+        status__in=["Scheduled", "Overdue"],
         scheduled_date__lte=today,
         reminder_sent=False,
     ).select_related("lead", "quotation")
 
     notified = 0
     for fu in due_items:
+        if not fu.is_due_now(now_local):
+            continue
         time_part = f" at {fu.scheduled_time.strftime('%H:%M')}" if fu.scheduled_time else ""
         q_part = f" · {fu.quotation.code}" if fu.quotation else ""
         title = f"{fu.follow_up_type} reminder: {fu.customer}"

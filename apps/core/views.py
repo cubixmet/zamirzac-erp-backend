@@ -15,6 +15,7 @@ from django.core.signing import BadSignature, SignatureExpired, TimestampSigner
 from django.core.validators import validate_email
 from django.db import connection, models, transaction
 from django.http import FileResponse, Http404
+from django.utils import timezone
 from django.utils.encoding import force_bytes, force_str
 from django.utils.http import urlsafe_base64_decode, urlsafe_base64_encode
 from rest_framework import mixins, status, viewsets
@@ -151,8 +152,8 @@ class MagicLoginView(APIView):
                 record=user.email,
                 description=f"User {user.name} ({user.email}) securely authenticated via onboarding magic link.",
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Deferred core operation failed: %s", exc)
 
         return Response(
             {
@@ -249,8 +250,8 @@ class EnterNonGstModeView(APIView):
                 record=request.user.email,
                 description=f"Superuser {request.user.name} entered Non-GST Mode.",
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Deferred core operation failed: %s", exc)
 
         return Response(
             {
@@ -294,8 +295,8 @@ class ExitNonGstModeView(APIView):
                 record=request.user.email,
                 description=f"Superuser {request.user.name} returned to Normal Mode.",
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Deferred core operation failed: %s", exc)
 
         return Response(
             {
@@ -362,8 +363,8 @@ class ChangePasswordView(APIView):
                 record=user.email,
                 description=f"User {user.name} ({user.email}) successfully updated account password.",
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Deferred core operation failed: %s", exc)
 
         return Response({"success": True, "message": "Password changed successfully."})
 
@@ -498,8 +499,8 @@ class ResetPasswordConfirmView(APIView):
                 record=user.email,
                 description=f"User {user.name} ({user.email}) completed self-service password reset.",
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Deferred core operation failed: %s", exc)
 
         return Response(
             {
@@ -994,9 +995,17 @@ class CompanyView(APIView):
     erp_module = "Settings"
 
     def get(self, request):
+        from django.conf import settings as django_settings
+
         company, _ = Company.objects.get_or_create(pk=1)
         serializer = CompanySerializer(company)
-        return Response(serializer.data)
+        data = dict(serializer.data)
+        env_name = getattr(django_settings, "COMPANY_NAME", "")
+        if env_name:
+            data["name"] = env_name
+            data["legal_name"] = env_name
+        data["logo_url"] = getattr(django_settings, "COMPANY_LOGO_URL", "") or "/icons/pwa-512x512.png"
+        return Response(data)
 
     def put(self, request):
         company, _ = Company.objects.get_or_create(pk=1)
@@ -1014,7 +1023,8 @@ def get_default_setting_data(section: str) -> dict:
     from apps.core.models import Company
 
     company = Company.objects.first()
-    company_name = company.name if company else "Zamirzac Solutions"
+    env_company_name = getattr(settings, "COMPANY_NAME", "")
+    company_name = env_company_name or (company.name if company else "Zamirzac Solutions")
     company_email = company.email if company else getattr(settings, "DEFAULT_FROM_EMAIL", "info@zamirzac.com")
     company_phone = company.phone if company else "+91 88916 33035"
 
@@ -1059,6 +1069,53 @@ def get_default_setting_data(section: str) -> dict:
             "currency": "INR — Indian Rupee (₹)",
             "number_format": "Indian (12,34,567.00)",
         },
+        "print": {
+            "printer_mode": "regular",
+            "make_regular_default": True,
+            "make_thermal_default": False,
+            "regular_layout": "Tally Theme",
+            "accent_color": "#1E40AF",
+            "repeat_header_all_pages": True,
+            "show_company_name": True,
+            "show_company_logo": True,
+            "show_company_address": True,
+            "show_company_email": True,
+            "show_company_phone": True,
+            "show_company_gstin": True,
+            "show_ship_to": True,
+            "show_transport_details": True,
+            "show_bank_details": True,
+            "show_upi_qr": True,
+            "qr_mode": "upi",
+            "qr_image_url": "",
+            "qr_doc_id": None,
+            "show_terms": True,
+            "show_signatory": True,
+            "expand_table_to_page": False,
+            "min_item_rows": 0,
+            "show_hsn_col": True,
+            "show_discount_col": True,
+            "show_tax_col": True,
+            "show_description": True,
+            "show_total_item_qty": True,
+            "show_decimals": True,
+            "show_received_amount": True,
+            "show_balance_amount": True,
+            "show_previous_balance": True,
+            "show_tax_summary": True,
+            "show_amount_in_words": True,
+            "amount_words_format": "Indian",
+            "show_amount_grouping": True,
+            "thermal_layout": "Theme 3",
+            "thermal_page_size": "3 Inch",
+            "thermal_custom_chars": 48,
+            "thermal_bold_text": True,
+            "thermal_auto_cut": False,
+            "thermal_open_drawer": False,
+            "thermal_extra_lines": 0,
+            "thermal_show_gst": True,
+            "thermal_show_footer": True,
+        },
         "hr": {
             "late_deduction_enabled": True,
             "late_grace_minutes": 5,
@@ -1078,6 +1135,10 @@ def get_default_setting_data(section: str) -> dict:
             "weekly_off_days": ["Sunday"],
             "own_vehicle_rate_per_km": "6.00",
             "company_vehicle_rate_per_km": "0.00",
+            "ctc_basic_pct": "50.00",
+            "ctc_hra_pct": "20.00",
+            "ctc_conveyance_pct": "10.00",
+            "ctc_special_pct": "20.00",
             "role_salary_splits": {},
         },
         "sales": {
@@ -1569,9 +1630,9 @@ class NotificationViewSet(mixins.DestroyModelMixin, viewsets.ReadOnlyModelViewSe
         created = 0
         from django.db.models import F
 
-        # 1. Low stock items from warehouse stock
+        # 1. Low stock items from warehouse stock (+ items configured with auto-reorder alert)
         try:
-            from apps.catalog.models import WarehouseStock
+            from apps.catalog.models import Item as CatItem, WarehouseStock
 
             low_stocks = WarehouseStock.objects.select_related("item", "branch").filter(
                 quantity__lte=F("item__min_stock_alert")
@@ -1584,11 +1645,26 @@ class NotificationViewSet(mixins.DestroyModelMixin, viewsets.ReadOnlyModelViewSe
                         category="Low stock",
                         title=title,
                         body=f"{ws.item.code} · {float(ws.quantity)} {ws.item.uom.code if getattr(ws.item, 'uom', None) else 'Nos'} left at {ws.branch.name if ws.branch else 'Warehouse'} (min {float(ws.item.min_stock_alert or 10)})",
-                        link="/inventory/alerts",
+                        link="/purchase/orders" if getattr(ws.item, "auto_reorder_enabled", False) else "/inventory/alerts",
                     )
                     created += 1
-        except Exception:
-            pass
+
+            auto_items = CatItem.objects.filter(auto_reorder_enabled=True, status="Active", min_stock_alert__gt=0)
+            for ait in auto_items:
+                cur = ait.warehouse_stocks.aggregate(total=models.Sum("quantity"))["total"] or 0
+                if cur <= ait.min_stock_alert:
+                    title = f"Auto-reorder suggested: {ait.name}"
+                    if not Notification.objects.filter(title=title, is_read=False).exists():
+                        Notification.objects.create(
+                            user=None,
+                            category="Low stock",
+                            title=title,
+                            body=f"{ait.code} · Current {float(cur):g} <= Min {float(ait.min_stock_alert):g}. Open Purchase Orders to review lowest supplier & send RFQ.",
+                            link="/purchase/orders",
+                        )
+                        created += 1
+        except Exception as exc:
+            logger.warning("Deferred core operation failed: %s", exc)
 
         # 2. Sales invoices requiring payment
         try:
@@ -1608,8 +1684,8 @@ class NotificationViewSet(mixins.DestroyModelMixin, viewsets.ReadOnlyModelViewSe
                         link="/sales/invoices",
                     )
                     created += 1
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Deferred core operation failed: %s", exc)
 
         # 3. Attendance Appeals needing supervisor approval
         try:
@@ -1627,8 +1703,8 @@ class NotificationViewSet(mixins.DestroyModelMixin, viewsets.ReadOnlyModelViewSe
                         link="/attendance/appeals",
                     )
                     created += 1
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Deferred core operation failed: %s", exc)
 
         # 4. Quotations accepted or awaiting client confirmation
         try:
@@ -1646,8 +1722,8 @@ class NotificationViewSet(mixins.DestroyModelMixin, viewsets.ReadOnlyModelViewSe
                         link="/quotations/list",
                     )
                     created += 1
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Deferred core operation failed: %s", exc)
 
         # 5. Pending Purchase bills / orders
         try:
@@ -1665,8 +1741,8 @@ class NotificationViewSet(mixins.DestroyModelMixin, viewsets.ReadOnlyModelViewSe
                         link="/purchase/bills",
                     )
                     created += 1
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Deferred core operation failed: %s", exc)
 
         # 6. Pending leave requests
         try:
@@ -1684,32 +1760,60 @@ class NotificationViewSet(mixins.DestroyModelMixin, viewsets.ReadOnlyModelViewSe
                         link="/attendance/leave",
                     )
                     created += 1
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Deferred core operation failed: %s", exc)
 
-        # 7. Due CRM Meetings & Follow-ups (today or overdue)
+        # 7. Due CRM Meetings & Follow-ups (exact scheduled date & time arrived or overdue)
         try:
             from apps.sales.models import SalesFollowUp
 
-            today = timezone.localdate()
+            now_local = timezone.localtime()
+            today = now_local.date()
             due_meetings = SalesFollowUp.objects.filter(
-                status="Scheduled",
+                status__in=["Scheduled", "Overdue"],
                 scheduled_date__lte=today,
-            ).order_by("scheduled_date", "scheduled_time")[:5]
+            ).order_by("scheduled_date", "scheduled_time")[:10]
             for fu in due_meetings:
+                if not fu.is_due_now(now_local):
+                    continue
                 time_part = f" at {fu.scheduled_time.strftime('%H:%M')}" if fu.scheduled_time else ""
-                title = f"{fu.follow_up_type} due: {fu.customer}"
+                title = f"{fu.follow_up_type} due ({fu.code}): {fu.customer}"
                 if not Notification.objects.filter(title=title, is_read=False).exists():
                     Notification.objects.create(
                         user=None,
                         category="Automation",
                         title=title,
-                        body=f"{fu.code} scheduled on {fu.scheduled_date}{time_part} ({fu.assigned})",
+                        body=f"{fu.contact or fu.customer}{f' ({fu.contact_phone})' if fu.contact_phone else ''} · {fu.scheduled_date}{time_part} ({fu.assigned})",
                         link="/crm/follow-ups",
                     )
                     created += 1
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Deferred core operation failed: %s", exc)
+
+        # 8. Overdue external stock loans awaiting return
+        try:
+            from apps.catalog.models import StockTransfer
+
+            today = timezone.localdate()
+            overdue_loans = StockTransfer.objects.filter(
+                transfer_type__in=["Loan Out", "Loan In"],
+                expected_return_date__lte=today,
+                returned_quantity__lt=F("quantity"),
+            ).select_related("item")[:5]
+            for loan in overdue_loans:
+                rem = float((loan.quantity or 0) - (loan.returned_quantity or 0))
+                title = f"Stock loan return due: {loan.code}"
+                if not Notification.objects.filter(title=title, is_read=False).exists():
+                    Notification.objects.create(
+                        user=None,
+                        category="Low stock",
+                        title=title,
+                        body=f"{loan.item.name} · {rem:g} pending with {loan.party_name or 'External partner'} (due {loan.expected_return_date})",
+                        link="/inventory/transfers",
+                    )
+                    created += 1
+        except Exception as exc:
+            logger.warning("Deferred core operation failed: %s", exc)
 
         return created
 
@@ -1932,16 +2036,20 @@ class DashboardSummaryView(APIView):
             for ws in low_stocks
         ]
         if not low_stock_items:
-            items_sample = Item.objects.all()[:6]
+            zero_stock_items = Item.objects.filter(
+                status="Active",
+                min_stock_alert__gt=0,
+                warehouse_stocks__isnull=True,
+            )[:6]
             low_stock_items = [
                 {
                     "item": it.name,
                     "sku": it.code,
                     "qty": 0.0,
-                    "reorder": float(it.min_stock_alert or 50),
-                    "warehouse": "Kalamassery",
+                    "reorder": float(it.min_stock_alert or 0),
+                    "warehouse": "No stock",
                 }
-                for it in items_sample
+                for it in zero_stock_items
             ]
 
         # 10. Generate live chart series aggregated from actual Sales & Purchases in [start_date, end_date]
@@ -2013,7 +2121,34 @@ class DashboardSummaryView(APIView):
             for p in payments_qs
         ]
 
-        # 12. Recent Activities from AuditLog
+        # 12. Scheduled & Due CRM Follow-ups (today or overdue)
+        from apps.sales.models import SalesFollowUp
+
+        now_local = timezone.localtime()
+        local_today = now_local.date()
+        due_fu_qs = SalesFollowUp.objects.filter(
+            status__in=["Scheduled", "Overdue"],
+            scheduled_date__lte=local_today,
+        ).order_by("scheduled_date", "scheduled_time", "-id")[:8]
+        due_followups = [
+            {
+                "id": fu.code or f"FU-{fu.id}",
+                "backend_id": fu.id,
+                "customer": fu.customer,
+                "contact": fu.contact or "",
+                "contact_phone": fu.contact_phone or "",
+                "type": fu.follow_up_type,
+                "date": str(fu.scheduled_date),
+                "time": fu.scheduled_time.strftime("%H:%M") if fu.scheduled_time else "",
+                "assigned": fu.assigned or "Sales Team",
+                "notes": fu.notes or "",
+                "status": "Overdue" if fu.is_due_now(now_local) else fu.status,
+                "is_overdue": fu.is_due_now(now_local),
+            }
+            for fu in due_fu_qs
+        ]
+
+        # 13. Recent Activities from AuditLog
         from apps.core.models import AuditLog
         activities_list = [
             {
@@ -2041,6 +2176,7 @@ class DashboardSummaryView(APIView):
                 "recent_sales": recent_sales,
                 "recent_purchases": recent_purchases,
                 "low_stock": low_stock_items,
+                "due_followups": due_followups,
                 "outstanding_invoices": outstanding_invoices,
                 "recent_payments": recent_payments,
                 "activities": activities_list,

@@ -8,6 +8,7 @@ from decimal import Decimal
 from django.conf import settings
 from django.core.validators import MinValueValidator
 from django.db import models
+from django.utils import timezone
 from apps.common.models import BaseERPModel, TimeStampedModel
 
 
@@ -198,6 +199,22 @@ class Item(BaseERPModel):
         validators=[MinValueValidator(Decimal("0.00"))],
         help_text="Maximum warehouse holding capacity",
     )
+    aliases = models.TextField(
+        blank=True,
+        default="",
+        help_text="Comma-separated alternate product names for search, AI extraction, and supplier matching",
+    )
+    auto_reorder_enabled = models.BooleanField(
+        default=False,
+        help_text="Trigger automatic low-stock purchase alerts when stock hits min_stock_alert",
+    )
+    reorder_quantity = models.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        default=Decimal("0.00"),
+        validators=[MinValueValidator(Decimal("0.00"))],
+        help_text="Suggested reorder quantity when low stock alert triggers",
+    )
 
     primary_supplier = models.ForeignKey(
         "parties.Supplier",
@@ -217,6 +234,16 @@ class Item(BaseERPModel):
     status = models.CharField(
         max_length=20, choices=STATUS_CHOICES, default="Active", db_index=True
     )
+
+    def all_names(self) -> list[str]:
+        """Return primary name plus all non-empty comma-separated aliases."""
+        names = [self.name] if self.name else []
+        if self.aliases:
+            for part in str(self.aliases).split(","):
+                clean = part.strip()
+                if clean and clean.lower() not in {n.lower() for n in names}:
+                    names.append(clean)
+        return names
 
     class Meta:
         ordering = ["code"]
@@ -511,6 +538,16 @@ class StockTransfer(BaseERPModel):
         help_text="External company / party name for loan or returnable challans",
     )
     party_phone = models.CharField(max_length=30, blank=True)
+    contact_person = models.CharField(
+        max_length=150,
+        blank=True,
+        help_text="Person responsible for transfer / external company loan",
+    )
+    loan_reason = models.CharField(
+        max_length=255,
+        blank=True,
+        help_text="Purpose or reason for transfer / loan",
+    )
     party_gstin = models.CharField(max_length=15, blank=True)
     party_address = models.TextField(blank=True)
     expected_return_date = models.DateField(null=True, blank=True)
@@ -534,8 +571,8 @@ class StockTransfer(BaseERPModel):
         help_text="Quantity to transfer",
     )
     transfer_date = models.DateField(
-        auto_now_add=True,
-        help_text="Date transfer was initiated",
+        default=timezone.localdate,
+        help_text="Date transfer or loan was initiated",
     )
     status = models.CharField(
         max_length=20,

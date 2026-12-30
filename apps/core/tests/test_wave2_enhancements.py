@@ -958,3 +958,584 @@ class Wave2EnhancementsTests(APITestCase):
         )
         self.assertEqual(ret_res.status_code, status.HTTP_200_OK)
         self.assertEqual(Decimal(str(ret_res.data["remaining_quantity"])), Decimal("92.0000"))
+
+    def test_batch1_doc_numbering_followup_transfers_and_ctc_split(self):
+        from datetime import date, timedelta
+        from apps.catalog.models import Category, Item, UnitOfMeasure, WarehouseStock
+        from apps.hr.models import Department, Designation, Employee
+        from apps.parties.models import Customer, Supplier
+
+        uom = UnitOfMeasure.objects.create(code="NOS-B1", name="Numbers")
+        cat = Category.objects.create(name="Batch1 Cards", slug="batch1-cards")
+        item = Item.objects.create(
+            code="ITM-B1-01",
+            name="RFID Smart Card",
+            item_type="Finished Good",
+            category=cat,
+            uom=uom,
+            purchase_price=Decimal("10.00"),
+            selling_price=Decimal("25.00"),
+            default_tax_rate=Decimal("18.00"),
+        )
+        WarehouseStock.objects.create(item=item, branch=self.branch, quantity=Decimal("100.0000"))
+
+        cust = Customer.objects.create(name="Alpha Academy", state_code="32", phone="+91 98460 10001")
+        supp = Supplier.objects.create(name="PVC Suppliers", state_code="32", phone="+91 98460 20002")
+
+        # 1. Monthly document numbering: INV-DEC-2026-0001 & BILL-DEC-2026-0001
+        inv_res = self.client.post(
+            "/api/v1/sales/invoices/",
+            {
+                "customer": cust.pk,
+                "branch": self.branch.pk,
+                "invoice_date": "2026-12-15",
+                "lines": [{"item": item.pk, "quantity": "10", "unit_price": "25.00", "tax_rate": "18.00"}],
+            },
+            format="json",
+        )
+        self.assertEqual(inv_res.status_code, status.HTTP_201_CREATED, inv_res.data)
+        self.assertEqual(inv_res.data["code"], "INV-DEC-2026-0001")
+
+        bill_res = self.client.post(
+            "/api/v1/purchases/bills/",
+            {
+                "supplier": supp.pk,
+                "branch": self.branch.pk,
+                "bill_date": "2026-12-15",
+                "stage": "Draft",
+                "lines": [{"item": item.pk, "quantity": "10", "unit_price": "10.00", "tax_rate": "18.00"}],
+            },
+            format="json",
+        )
+        self.assertEqual(bill_res.status_code, status.HTTP_201_CREATED, bill_res.data)
+        self.assertEqual(bill_res.data["code"], "BILL-DEC-2026-0001")
+
+        # 2. CRM Follow-up enforces Contact Person + Phone Number
+        bad_fu = self.client.post(
+            "/api/v1/sales/follow-ups/",
+            {
+                "customer": "Alpha Academy",
+                "scheduled_date": str(date.today()),
+                "follow_up_type": "Call",
+            },
+            format="json",
+        )
+        self.assertEqual(bad_fu.status_code, status.HTTP_400_BAD_REQUEST)
+
+        good_fu = self.client.post(
+            "/api/v1/sales/follow-ups/",
+            {
+                "customer": "Alpha Academy",
+                "contact": "Principal Menon",
+                "contact_phone": "+91 98460 10001",
+                "scheduled_date": str(date.today()),
+                "follow_up_type": "Meeting",
+            },
+            format="json",
+        )
+        self.assertEqual(good_fu.status_code, status.HTTP_201_CREATED, good_fu.data)
+        self.assertEqual(good_fu.data["contact_phone"], "+91 98460 10001")
+
+        # 3. Stock Transfer Loan Out -> overdue-returns -> record-return
+        past_due = str(date.today() - timedelta(days=2))
+        trf_res = self.client.post(
+            "/api/v1/catalog/transfers/",
+            {
+                "transfer_type": "Loan Out",
+                "item": item.code,
+                "from_branch": self.branch.code,
+                "party_name": "Partner Print House",
+                "contact_person": "Suresh",
+                "party_phone": "+91 98950 30003",
+                "loan_reason": "Emergency lamination batch support",
+                "transfer_date": past_due,
+                "expected_return_date": past_due,
+                "quantity": "15",
+                "unit_value": "25.00",
+            },
+            format="json",
+        )
+        self.assertEqual(trf_res.status_code, status.HTTP_201_CREATED, trf_res.data)
+        self.assertEqual(trf_res.data["contact_person"], "Suresh")
+        self.assertEqual(trf_res.data["loan_reason"], "Emergency lamination batch support")
+        self.assertTrue(trf_res.data["is_overdue"])
+
+        overdue_res = self.client.get("/api/v1/catalog/transfers/overdue-returns/")
+        self.assertEqual(overdue_res.status_code, status.HTTP_200_OK)
+        self.assertTrue(any(row["code"] == trf_res.data["code"] for row in overdue_res.data))
+
+        ret_loan = self.client.post(f"/api/v1/catalog/transfers/{trf_res.data['id']}/record-return/", {}, format="json")
+        self.assertEqual(ret_loan.status_code, status.HTTP_200_OK, ret_loan.data)
+        self.assertFalse(ret_loan.data["is_overdue"])
+        self.assertEqual(float(ret_loan.data["remaining_return_quantity"]), 0.0)
+
+        # 4. India CTC Auto-Split + PF/ESI Toggle + Payslip %
+        dept = Department.objects.create(name="Design B1")
+        desig = Designation.objects.create(title="Designer B1", department=dept)
+        emp = Employee.objects.create(
+            code="EMP-B1-01",
+            name="Asha Nair",
+            email="asha.b1@zamirzac.com",
+            department=dept,
+            designation=desig,
+            joined_date=date(2026, 1, 1),
+            basic_salary=Decimal("0.00"),
+            gross_salary=Decimal("0.00"),
+        )
+        sal_res = self.client.patch(
+            f"/api/v1/hr/employees/{emp.pk}/salary-structure/",
+            {
+                "ctc_auto_split": True,
+                "gross_salary": "25000.00",
+                "pf_applicable": False,
+                "esi_applicable": True,
+            },
+            format="json",
+        )
+        self.assertEqual(sal_res.status_code, status.HTTP_200_OK, sal_res.data)
+        emp.refresh_from_db()
+        self.assertEqual(emp.basic_salary, Decimal("12500.00"))
+        self.assertEqual(emp.hra, Decimal("5000.00"))
+        self.assertEqual(emp.conveyance, Decimal("2500.00"))
+        self.assertEqual(emp.special_allowance, Decimal("5000.00"))
+        self.assertFalse(emp.pf_applicable)
+        self.assertTrue(emp.esi_applicable)
+
+        gen_res = self.client.post("/api/v1/hr/payroll-runs/generate_monthly/", {"month": "December 2026"}, format="json")
+        self.assertEqual(gen_res.status_code, status.HTTP_200_OK, gen_res.data)
+        slip_row = next(s for s in gen_res.data["slips"] if s["employee"] == emp.pk)
+        self.assertEqual(slip_row["basic_pct"], 50.0)
+        self.assertFalse(slip_row["pf_applicable"])
+        self.assertEqual(Decimal(str(slip_row["pf"])), Decimal("0.00"))
+
+    def test_batch2_reserve_invoice_voucher_claims_and_rfq_rate_analyzer(self):
+        from datetime import date
+        from apps.catalog.models import (
+            Category,
+            CustomerReserveMovement,
+            CustomerReserveStock,
+            Item,
+            UnitOfMeasure,
+            WarehouseStock,
+        )
+        from apps.finance.models import Account, JournalEntry
+        from apps.hr.models import Department, Designation, Employee, ExpenseClaim
+        from apps.parties.models import Customer, Supplier
+
+        # 1. Customer Reserve Stock -> Sales Invoice auto-deduction & GL posting
+        uom = UnitOfMeasure.objects.create(code="NOS-B2", name="Numbers")
+        cat = Category.objects.create(name="Batch2 Cards", slug="batch2-cards")
+        card = Item.objects.create(
+            code="ITM-B2-CARD",
+            name="Printed College ID Card",
+            aliases="Student ID, Smart PVC Card, Lanyard Card",
+            item_type="Finished Good",
+            category=cat,
+            uom=uom,
+            purchase_price=Decimal("18.00"),
+            selling_price=Decimal("40.00"),
+            default_tax_rate=Decimal("18.00"),
+            min_stock_alert=Decimal("50.00"),
+            auto_reorder_enabled=True,
+            reorder_quantity=Decimal("200.00"),
+        )
+        ws = WarehouseStock.objects.create(item=card, branch=self.branch, quantity=Decimal("30.0000"))
+        cust = Customer.objects.create(code="CUST-B2-01", name="Crescent College", state_code="32", phone="+91 98460 55555")
+        box = CustomerReserveStock.objects.create(
+            code="RES-B2-001",
+            customer=cust,
+            item=card,
+            branch=self.branch,
+            storage_location="Rack B · Box #09",
+            initial_quantity=Decimal("100.0000"),
+            issued_quantity=Decimal("0.0000"),
+            remaining_quantity=Decimal("100.0000"),
+            status="Stored",
+        )
+
+        # Draw 25 units from Reserve Box inside a Sales Invoice
+        inv_res = self.client.post(
+            "/api/v1/sales/invoices/",
+            {
+                "customer": cust.pk,
+                "branch": self.branch.pk,
+                "invoice_date": "2026-12-20",
+                "lines": [
+                    {
+                        "item": card.pk,
+                        "reserve_box": box.pk,
+                        "quantity": "25.0000",
+                        "unit_price": "40.00",
+                        "tax_rate": "18.00",
+                    }
+                ],
+            },
+            format="json",
+        )
+        self.assertEqual(inv_res.status_code, status.HTTP_201_CREATED, inv_res.data)
+        box.refresh_from_db()
+        ws.refresh_from_db()
+        self.assertEqual(box.remaining_quantity, Decimal("75.0000"))
+        self.assertEqual(box.issued_quantity, Decimal("25.0000"))
+        self.assertEqual(box.status, "Partially Issued")
+        # General warehouse stock untouched because reserve box was drawn
+        self.assertEqual(ws.quantity, Decimal("30.0000"))
+        self.assertTrue(
+            CustomerReserveMovement.objects.filter(
+                reserve=box,
+                movement_type="Issue to Customer",
+                reference=inv_res.data["code"],
+            ).exists()
+        )
+        # Balanced GL posted for the invoice
+        self.assertTrue(
+            JournalEntry.objects.filter(
+                source_document_type="SalesInvoice",
+                source_document_id=inv_res.data["id"],
+                status="Posted",
+            ).exists()
+        )
+
+        # Attempt to over-draw > 75 remaining from Reserve Box -> fails closed cleanly (400)
+        over_inv = self.client.post(
+            "/api/v1/sales/invoices/",
+            {
+                "customer": cust.pk,
+                "branch": self.branch.pk,
+                "invoice_date": "2026-12-20",
+                "lines": [{"item": card.pk, "reserve_box": box.pk, "quantity": "80.0000", "unit_price": "40.00", "tax_rate": "18.00"}],
+            },
+            format="json",
+        )
+        self.assertEqual(over_inv.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # 2. Expense Claim: Issue Instant Voucher (excluded from Payroll) -> Mark Paid GL + Voucher PDF
+        dept = Department.objects.create(name="Production B2")
+        desig = Designation.objects.create(title="Operator B2", department=dept)
+        emp = Employee.objects.create(
+            code="EMP-B2-01",
+            name="Rafi K",
+            email="rafi.b2@zamirzac.com",
+            department=dept,
+            designation=desig,
+            joined_date=date(2026, 1, 1),
+            basic_salary=Decimal("10000.00"),
+            gross_salary=Decimal("15000.00"),
+        )
+        cash_acct, _ = Account.objects.get_or_create(
+            code="1110",
+            defaults={"name": "Cash in Hand", "account_type": "Assets"},
+        )
+        claim_salary = ExpenseClaim.objects.create(
+            code="EXP-B2-001",
+            employee=emp,
+            expense_date=date(2026, 12, 10),
+            category="Courier & Delivery",
+            title="College parcel courier",
+            amount=Decimal("250.00"),
+        )
+        claim_voucher = ExpenseClaim.objects.create(
+            code="EXP-B2-002",
+            employee=emp,
+            expense_date=date(2026, 12, 11),
+            category="Tea & Refreshments",
+            title="Overtime night tea",
+            amount=Decimal("180.00"),
+        )
+        app_res = self.client.post(f"/api/v1/hr/expense-claims/{claim_salary.pk}/approve/", {}, format="json")
+        self.assertEqual(app_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(app_res.data["settlement_mode"], "Salary Payroll")
+
+        vch_res = self.client.post(f"/api/v1/hr/expense-claims/{claim_voucher.pk}/issue-voucher/", {}, format="json")
+        self.assertEqual(vch_res.status_code, status.HTTP_200_OK, vch_res.data)
+        self.assertEqual(vch_res.data["status"], "Voucher Issued")
+        self.assertEqual(vch_res.data["settlement_mode"], "Instant Voucher")
+        self.assertTrue(vch_res.data["voucher_code"].startswith("VCH-"))
+
+        # Voucher-issued claim does NOT get added to monthly salary slip; salary claim DOES
+        pr_res = self.client.post("/api/v1/hr/payroll-runs/generate_monthly/", {"month": "December 2026"}, format="json")
+        self.assertEqual(pr_res.status_code, status.HTTP_200_OK)
+        rafi_slip = next(s for s in pr_res.data["slips"] if s["employee"] == emp.pk)
+        self.assertEqual(Decimal(str(rafi_slip["reimbursement"])), Decimal("250.00"))
+        self.assertEqual([c["code"] for c in rafi_slip["expense_claims"]], ["EXP-B2-001"])
+
+        # Mark issued voucher paid immediately -> creates Cash/Bank GL Payment JournalEntry
+        pay_vch = self.client.post(
+            f"/api/v1/hr/expense-claims/{claim_voucher.pk}/pay-now/",
+            {"payment_account": cash_acct.pk},
+            format="json",
+        )
+        self.assertEqual(pay_vch.status_code, status.HTTP_200_OK, pay_vch.data)
+        self.assertEqual(pay_vch.data["status"], "Paid")
+        self.assertTrue(pay_vch.data["journal_entry_number"].startswith("PAY-"))
+
+        vch_pdf = self.client.get(f"/api/v1/hr/expense-claims/{claim_voucher.pk}/voucher-pdf/")
+        self.assertEqual(vch_pdf.status_code, status.HTTP_200_OK)
+        self.assertEqual(vch_pdf["Content-Type"], "application/pdf")
+
+        # 3. Product Multi-Alias Search + Lowest-Rate Supplier Analyzer -> Clean RFQ PO (No Price)
+        alias_search = self.client.get("/api/v1/catalog/items/?q=Smart%20PVC")
+        self.assertEqual(alias_search.status_code, status.HTTP_200_OK)
+        found_codes = [row["code"] for row in (alias_search.data.get("results") or alias_search.data)]
+        self.assertIn("ITM-B2-CARD", found_codes)
+
+        sup_high = Supplier.objects.create(code="SUP-B2-HIGH", name="High Rate PVC", state_code="32", email="high@example.com")
+        sup_low = Supplier.objects.create(code="SUP-B2-LOW", name="Best Rate PVC", state_code="32", email="best@example.com")
+
+        self.client.post(
+            "/api/v1/purchases/bills/",
+            {
+                "supplier": sup_high.pk,
+                "branch": self.branch.pk,
+                "bill_date": "2026-12-01",
+                "stage": "Posted",
+                "lines": [{"item": card.pk, "quantity": "20", "unit_price": "30.00", "tax_rate": "18.00"}],
+            },
+            format="json",
+        )
+        self.client.post(
+            "/api/v1/purchases/bills/",
+            {
+                "supplier": sup_low.pk,
+                "branch": self.branch.pk,
+                "bill_date": "2026-12-05",
+                "stage": "Posted",
+                "lines": [{"item": card.pk, "quantity": "10", "unit_price": "18.00", "tax_rate": "18.00"}],
+            },
+            format="json",
+        )
+        # Drop current stock back under min_stock_alert (30+20+10=60 -> adjust down or note: min is 50; let's set min_stock_alert=100)
+        card.min_stock_alert = Decimal("100.00")
+        card.save(update_fields=["min_stock_alert"])
+
+        sug_res = self.client.get("/api/v1/purchases/orders/low-stock-suggestions/")
+        self.assertEqual(sug_res.status_code, status.HTTP_200_OK)
+        card_sug = next(s for s in sug_res.data["suggestions"] if s["item_code"] == "ITM-B2-CARD")
+        self.assertEqual(card_sug["recommended_supplier_id"], sup_low.pk)
+        self.assertEqual(card_sug["recommended_rate"], 18.0)
+
+        po_res = self.client.post(
+            "/api/v1/purchases/orders/create-from-suggestions/",
+            {
+                "order_mode": "RFQ",
+                "items": [
+                    {"item_id": card.pk, "supplier_id": sup_low.pk, "quantity": 200, "include": True}
+                ],
+            },
+            format="json",
+        )
+        self.assertEqual(po_res.status_code, status.HTTP_201_CREATED, po_res.data)
+        po_id = po_res.data["created_orders"][0]["id"]
+        self.assertEqual(po_res.data["created_orders"][0]["order_mode"], "RFQ")
+
+        po_pdf = self.client.get(f"/api/v1/purchases/orders/{po_id}/pdf/")
+        self.assertEqual(po_pdf.status_code, status.HTTP_200_OK)
+        self.assertEqual(po_pdf["Content-Type"], "application/pdf")
+
+    def test_print_settings_tally_and_thermal_invoice_pdfs(self):
+        from apps.catalog.models import Category, Item, UnitOfMeasure, WarehouseStock
+        from apps.parties.models import Customer
+
+        get_ps = self.client.get("/api/v1/settings/print/")
+        self.assertEqual(get_ps.status_code, status.HTTP_200_OK)
+        ps_data = get_ps.data.get("data", get_ps.data)
+        self.assertEqual(ps_data["regular_layout"], "Tally Theme")
+
+        upd_ps = self.client.put(
+            "/api/v1/settings/print/",
+            {
+                "data": {
+                    **ps_data,
+                    "regular_layout": "Tally Theme",
+                    "accent_color": "#7C3AED",
+                    "min_item_rows": 5,
+                    "thermal_page_size": "3 Inch",
+                }
+            },
+            format="json",
+        )
+        self.assertEqual(upd_ps.status_code, status.HTTP_200_OK)
+        self.assertEqual(upd_ps.data["data"]["accent_color"], "#7C3AED")
+
+        uom = UnitOfMeasure.objects.create(code="NOS-PRT", name="Numbers")
+        cat = Category.objects.create(name="Print Cards", slug="print-cards")
+        item = Item.objects.create(
+            code="ITM-PRT-01",
+            name="Thermal Sample Card",
+            item_type="Finished Good",
+            category=cat,
+            uom=uom,
+            selling_price=Decimal("30.00"),
+            default_tax_rate=Decimal("18.00"),
+        )
+        WarehouseStock.objects.create(item=item, branch=self.branch, quantity=Decimal("50.0000"))
+        cust = Customer.objects.create(code="CUST-PRT-01", name="Print Co", state_code="32")
+        inv_res = self.client.post(
+            "/api/v1/sales/invoices/",
+            {
+                "customer": cust.pk,
+                "branch": self.branch.pk,
+                "invoice_date": "2026-12-27",
+                "lines": [{"item": item.pk, "quantity": "2.0000", "unit_price": "30.00", "tax_rate": "18.00"}],
+            },
+            format="json",
+        )
+        self.assertEqual(inv_res.status_code, status.HTTP_201_CREATED, inv_res.data)
+        inv_id = inv_res.data["id"]
+
+        for regular_theme in (
+            "Tally Theme",
+            "Landscape Theme 1",
+            "Landscape Theme 2",
+            "GST Theme 1",
+            "Header Banner Theme",
+        ):
+            self.client.put(
+                "/api/v1/settings/print/",
+                {"data": {**ps_data, "regular_layout": regular_theme, "accent_color": "#7C3AED"}},
+                format="json",
+            )
+            theme_pdf = self.client.get(f"/api/v1/sales/invoices/{inv_id}/pdf/?paper=a4")
+            self.assertEqual(theme_pdf.status_code, status.HTTP_200_OK, regular_theme)
+            self.assertEqual(theme_pdf["Content-Type"], "application/pdf")
+
+        for thermal_paper in ("thermal", "thermal-58", "thermal-68", "thermal-88"):
+            thermal_pdf = self.client.get(f"/api/v1/sales/invoices/{inv_id}/pdf/?paper={thermal_paper}")
+            self.assertEqual(thermal_pdf.status_code, status.HTTP_200_OK, thermal_paper)
+            self.assertEqual(thermal_pdf["Content-Type"], "application/pdf")
+
+    def test_env_company_branding_and_uploaded_qr_image_pdf(self):
+        import base64
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from django.test import override_settings
+        from apps.catalog.models import Category, Item, UnitOfMeasure, WarehouseStock
+        from apps.parties.models import Customer
+
+        png_1x1 = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        )
+        qr_file = SimpleUploadedFile("gpay_qr.png", png_1x1, content_type="image/png")
+        up_res = self.client.post(
+            "/api/v1/documents/",
+            {
+                "file": qr_file,
+                "name": "gpay_qr.png",
+                "category": "Other",
+                "type": "Image",
+                "record": "PRINT-QR",
+            },
+            format="multipart",
+        )
+        self.assertEqual(up_res.status_code, status.HTTP_201_CREATED, up_res.data)
+        doc_id = up_res.data["id"]
+
+        self.client.put(
+            "/api/v1/settings/print/",
+            {
+                "data": {
+                    "regular_layout": "Header Banner Theme",
+                    "show_upi_qr": True,
+                    "qr_mode": "image",
+                    "qr_doc_id": doc_id,
+                    "qr_image_url": f"/documents/{doc_id}/download/",
+                }
+            },
+            format="json",
+        )
+
+        uom = UnitOfMeasure.objects.create(code="NOS-QR", name="Numbers")
+        cat = Category.objects.create(name="QR Cards", slug="qr-cards")
+        item = Item.objects.create(
+            code="ITM-QR-01",
+            name="QR Invoice Item",
+            item_type="Finished Good",
+            category=cat,
+            uom=uom,
+            selling_price=Decimal("100.00"),
+            default_tax_rate=Decimal("18.00"),
+        )
+        WarehouseStock.objects.create(item=item, branch=self.branch, quantity=Decimal("10.0000"))
+        cust = Customer.objects.create(code="CUST-QR-01", name="QR Co", state_code="32")
+        inv_res = self.client.post(
+            "/api/v1/sales/invoices/",
+            {
+                "customer": cust.pk,
+                "branch": self.branch.pk,
+                "invoice_date": "2026-12-27",
+                "lines": [{"item": item.pk, "quantity": "1.0000", "unit_price": "100.00", "tax_rate": "18.00"}],
+            },
+            format="json",
+        )
+        self.assertEqual(inv_res.status_code, status.HTTP_201_CREATED, inv_res.data)
+        inv_id = inv_res.data["id"]
+
+        with override_settings(COMPANY_NAME="Dynamic Env Corp", COMPANY_LOGO_URL="/icons/pwa-512x512.png"):
+            co_res = self.client.get("/api/v1/company/")
+            self.assertEqual(co_res.status_code, status.HTTP_200_OK)
+            self.assertEqual(co_res.data["name"], "Dynamic Env Corp")
+            self.assertEqual(co_res.data["logo_url"], "/icons/pwa-512x512.png")
+
+            pdf_a4 = self.client.get(f"/api/v1/sales/invoices/{inv_id}/pdf/?paper=a4")
+            self.assertEqual(pdf_a4.status_code, status.HTTP_200_OK)
+            self.assertEqual(pdf_a4["Content-Type"], "application/pdf")
+
+            pdf_th = self.client.get(f"/api/v1/sales/invoices/{inv_id}/pdf/?paper=thermal")
+            self.assertEqual(pdf_th.status_code, status.HTTP_200_OK)
+            self.assertEqual(pdf_th["Content-Type"], "application/pdf")
+
+    def test_followup_time_overdue_dashboard_and_alert_sync(self):
+        from datetime import time as dt_time, timedelta
+        from django.utils import timezone
+        from apps.core.models import Notification
+        from apps.sales.models import SalesFollowUp
+
+        now_local = timezone.localtime()
+        today = now_local.date()
+
+        fu_due_past_date = SalesFollowUp.objects.create(
+            code="FU-DUE-PAST",
+            customer="Past Client",
+            contact="Ravi",
+            contact_phone="9846000001",
+            scheduled_date=today - timedelta(days=1),
+            scheduled_time=dt_time(10, 0),
+            follow_up_type="Call",
+            status="Scheduled",
+        )
+        fu_today_future = SalesFollowUp.objects.create(
+            code="FU-TODAY-LATER",
+            customer="Future Client",
+            contact="Meera",
+            contact_phone="9846000002",
+            scheduled_date=today,
+            scheduled_time=dt_time(23, 59),
+            follow_up_type="Meeting",
+            status="Scheduled",
+        )
+        fu_today_past = SalesFollowUp.objects.create(
+            code="FU-TODAY-NOW",
+            customer="Due Today Client",
+            contact="Anu",
+            contact_phone="9846000003",
+            scheduled_date=today,
+            scheduled_time=dt_time(0, 1),
+            follow_up_type="Meeting",
+            status="Scheduled",
+        )
+
+        fixed_noon = now_local.replace(hour=12, minute=0, second=0, microsecond=0)
+        self.assertTrue(fu_due_past_date.is_due_now(fixed_noon))
+        self.assertTrue(fu_today_past.is_due_now(fixed_noon))
+        self.assertFalse(fu_today_future.is_due_now(fixed_noon))
+
+        dash = self.client.get("/api/v1/dashboard/summary/?period=month")
+        self.assertEqual(dash.status_code, status.HTTP_200_OK)
+        due_codes = {item["id"]: item["is_overdue"] for item in dash.data["due_followups"]}
+        self.assertIn("FU-DUE-PAST", due_codes)
+        self.assertIn("FU-TODAY-NOW", due_codes)
+        self.assertTrue(due_codes["FU-DUE-PAST"])
+
+        sync_res = self.client.post("/api/v1/notifications/sync-alerts/", {}, format="json")
+        self.assertEqual(sync_res.status_code, status.HTTP_200_OK)
+        self.assertTrue(Notification.objects.filter(title__contains="FU-DUE-PAST").exists())
+        self.assertFalse(Notification.objects.filter(title__contains="FU-TODAY-LATER").exists())

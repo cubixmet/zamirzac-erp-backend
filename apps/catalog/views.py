@@ -34,6 +34,7 @@ from apps.catalog.serializers import (
     UnitOfMeasureSerializer,
     WarehouseStockSerializer,
 )
+from apps.catalog.services import record_stock_movement
 from apps.common.exports import TabularExportMixin
 from apps.common.permissions import HasERPModulePermission
 from apps.common.utils import safe_date_param, safe_int_param
@@ -169,7 +170,7 @@ class ItemViewSet(TabularExportMixin, viewsets.ModelViewSet):
         if status_filter:
             qs = qs.filter(status=status_filter)
         if q:
-            qs = qs.filter(Q(name__icontains=q) | Q(code__icontains=q))
+            qs = qs.filter(Q(name__icontains=q) | Q(code__icontains=q) | Q(aliases__icontains=q))
         return qs
 
 
@@ -411,6 +412,8 @@ class StockTransferViewSet(viewsets.ModelViewSet):
         party_lines = []
         if trf.party_name:
             party_lines.append(trf.party_name)
+            if trf.contact_person:
+                party_lines.append(f"Contact: {trf.contact_person}")
             if trf.party_address:
                 party_lines.append(trf.party_address)
             if trf.party_gstin:
@@ -431,6 +434,8 @@ class StockTransferViewSet(viewsets.ModelViewSet):
                 ("Type", trf.transfer_type),
                 ("From Warehouse", trf.from_branch.name if trf.from_branch else (trf.party_name or "-")),
                 ("To Warehouse", trf.to_branch.name if trf.to_branch else (trf.party_name or "-")),
+                ("Contact Person", trf.contact_person or "-"),
+                ("Purpose / Reason", trf.loan_reason or "-"),
                 ("Expected Return", str(trf.expected_return_date or "-")),
             ],
             columns=[
@@ -474,6 +479,65 @@ class StockTransferViewSet(viewsets.ModelViewSet):
         if to_b and to_b != "all":
             qs = qs.filter(Q(to_branch__code__iexact=to_b) | Q(to_branch__name__iexact=to_b))
         return qs
+
+    @action(detail=False, methods=["get"], url_path="overdue-returns")
+    def overdue_returns(self, request):
+        from django.db.models import F
+
+        today = timezone.localdate()
+        qs = self.get_queryset().filter(
+            transfer_type__in=["Loan Out", "Loan In"],
+            expected_return_date__lte=today,
+            returned_quantity__lt=F("quantity"),
+        ).order_by("expected_return_date")
+        return Response(self.get_serializer(qs, many=True).data)
+
+    @action(detail=True, methods=["post"], url_path="record-return")
+    def record_return(self, request, pk=None):
+        """Record full or partial return of an external stock loan atomically."""
+        from decimal import Decimal
+        from django.db import transaction
+        from django.core.exceptions import ValidationError as DjangoValidationError
+
+        loan = self.get_object()
+        if loan.transfer_type not in ("Loan Out", "Loan In"):
+            return Response({"detail": "Only Loan Out / Loan In entries support returns."}, status=status.HTTP_400_BAD_REQUEST)
+
+        remaining = (loan.quantity or Decimal("0")) - (loan.returned_quantity or Decimal("0"))
+        if remaining <= Decimal("0"):
+            return Response({"detail": "This loan is already fully returned."}, status=status.HTTP_400_BAD_REQUEST)
+
+        raw_qty = request.data.get("quantity")
+        qty = Decimal(str(raw_qty)) if raw_qty not in (None, "") else remaining
+        if qty <= Decimal("0") or qty > remaining:
+            return Response({"detail": f"Return quantity must be between 0.0001 and {remaining}."}, status=status.HTTP_400_BAD_REQUEST)
+
+        notes = str(request.data.get("notes") or "").strip()
+        try:
+            with transaction.atomic():
+                locked = StockTransfer.objects.select_for_update().get(pk=loan.pk)
+                locked.returned_quantity = (locked.returned_quantity or Decimal("0")) + qty
+                locked.save(update_fields=["returned_quantity", "updated_at"])
+
+                direction = "IN" if locked.transfer_type == "Loan Out" else "OUT"
+                branch = locked.from_branch if locked.transfer_type == "Loan Out" else locked.to_branch
+                if branch:
+                    record_stock_movement(
+                        item=locked.item,
+                        branch=branch,
+                        movement_type="Loan Return",
+                        direction=direction,
+                        quantity=qty,
+                        unit_cost=locked.unit_value or Decimal("0.00"),
+                        reference_document=locked.code,
+                        notes=f"Loan return for {locked.code} ({locked.party_name}). {notes}".strip(),
+                        user=request.user,
+                        check_duplicate=False,
+                        allow_negative=False,
+                    )
+                return Response(self.get_serializer(locked).data, status=status.HTTP_200_OK)
+        except DjangoValidationError as exc:
+            return Response({"detail": str(exc.message if hasattr(exc, "message") else exc)}, status=status.HTTP_400_BAD_REQUEST)
 
 
 class ProductAnalyticsView(APIView):

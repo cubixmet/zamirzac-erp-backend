@@ -102,6 +102,7 @@ class PurchaseOrderSerializer(serializers.ModelSerializer):
             "id",
             "uuid",
             "code",
+            "order_mode",
             "supplier",
             "supplier_name",
             "branch",
@@ -371,7 +372,11 @@ class PurchaseBillSerializer(serializers.ModelSerializer):
 
         code = validated_data.get("code")
         if not code:
-            code = PurchaseSequence.next_code("BILL")
+            code = PurchaseSequence.next_code(
+                "BILL",
+                doc_date=validated_data.get("bill_date"),
+                monthly=True,
+            )
             validated_data["code"] = code
 
         branch = validated_data.get("branch")

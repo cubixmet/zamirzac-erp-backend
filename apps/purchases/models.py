@@ -8,13 +8,13 @@ from decimal import Decimal
 from django.conf import settings
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models, transaction
-from apps.common.models import BaseERPModel
+from apps.common.models import BaseERPModel, format_monthly_doc_prefix
 
 
 class PurchaseSequence(models.Model):
     """
     Atomic sequence tracker for concurrent-safe document code generation.
-    Supports formats like PO-0001, BILL-0001, PR-0001.
+    Supports formats like PO-0001, BILL-DEC-2026-0001, PR-0001.
     """
 
     prefix = models.CharField(max_length=20, unique=True, db_index=True)
@@ -25,16 +25,17 @@ class PurchaseSequence(models.Model):
         verbose_name_plural = "Purchase Document Sequences"
 
     @classmethod
-    def next_code(cls, prefix: str) -> str:
+    def next_code(cls, prefix: str, doc_date=None, monthly: bool = False) -> str:
         """
         Generates the next sequential code safely under concurrent database transactions
         using select_for_update() row locking.
         """
+        resolved_prefix = format_monthly_doc_prefix(prefix, doc_date) if monthly else prefix
         with transaction.atomic():
-            seq, _ = cls.objects.select_for_update().get_or_create(prefix=prefix)
+            seq, _ = cls.objects.select_for_update().get_or_create(prefix=resolved_prefix)
             seq.last_number += 1
             seq.save(update_fields=["last_number"])
-            return f"{prefix}-{seq.last_number:04d}"
+            return f"{resolved_prefix}-{seq.last_number:04d}"
 
 
 def calculate_line_taxes(
@@ -82,12 +83,24 @@ class PurchaseOrder(BaseERPModel):
         ("Cancelled", "Cancelled"),
     ]
 
+    ORDER_MODE_CHOICES = [
+        ("RFQ", "Order List (No Price)"),
+        ("Priced", "Standard Priced PO"),
+    ]
+
     code = models.CharField(
         max_length=30,
         unique=True,
         blank=True,
         db_index=True,
         help_text="Unique PO number (e.g. PO-0001, PO-460)",
+    )
+    order_mode = models.CharField(
+        max_length=20,
+        choices=ORDER_MODE_CHOICES,
+        default="Priced",
+        db_index=True,
+        help_text="RFQ hides unit rates/totals (clean supplier order list); Priced shows rates & GST totals",
     )
     supplier = models.ForeignKey(
         "parties.Supplier",

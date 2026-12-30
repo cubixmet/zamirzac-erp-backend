@@ -67,9 +67,40 @@ def dispatch_sales_invoice_stock(
 
     created_movements: list[StockMovement] = []
     actor = user if getattr(user, "is_authenticated", False) else None
-    for inv_line in invoice.lines.select_related("item").all():
+    for inv_line in invoice.lines.select_related("item", "reserve_box").all():
         item = inv_line.item
         if not item or item.item_type == "Service":
+            continue
+        if inv_line.reserve_box_id:
+            from apps.catalog.models import CustomerReserveMovement, CustomerReserveStock
+
+            reserve = CustomerReserveStock.objects.select_for_update().get(pk=inv_line.reserve_box_id)
+            already_issued = CustomerReserveMovement.objects.filter(
+                reserve=reserve,
+                reference=invoice.code,
+                movement_type="Issue to Customer",
+            ).exists()
+            if not already_issued:
+                if inv_line.quantity > reserve.remaining_quantity:
+                    raise ValidationError(
+                        f"Reserve box {reserve.code} ({reserve.storage_location}) only has "
+                        f"{reserve.remaining_quantity} remaining; cannot issue {inv_line.quantity}."
+                    )
+                reserve.issued_quantity += inv_line.quantity
+                reserve.remaining_quantity -= inv_line.quantity
+                reserve.recompute_status()
+                reserve.save(update_fields=["issued_quantity", "remaining_quantity", "status", "updated_at"])
+                CustomerReserveMovement.objects.create(
+                    reserve=reserve,
+                    movement_type="Issue to Customer",
+                    quantity=inv_line.quantity,
+                    balance_after=reserve.remaining_quantity,
+                    handover_to=invoice.customer.name if invoice.customer else "",
+                    reference=invoice.code,
+                    notes=f"{notes_prefix} {invoice.code}",
+                    created_by=actor,
+                    created_by_name=getattr(actor, "name", "") if actor else "System",
+                )
             continue
         try:
             mv = record_stock_movement(
@@ -128,6 +159,38 @@ def reverse_sales_invoice_stock(
             allow_negative=True,
         )
         restored.append(restored_mv)
+
+    from apps.catalog.models import CustomerReserveMovement, CustomerReserveStock
+
+    res_issues = list(
+        CustomerReserveMovement.objects.select_related("reserve").filter(
+            reference=invoice.code,
+            movement_type="Issue to Customer",
+        )
+    )
+    for res_mv in res_issues:
+        already_ret = CustomerReserveMovement.objects.filter(
+            reserve=res_mv.reserve,
+            reference=f"{invoice.code}-VOID",
+            movement_type="Return to Box",
+        ).exists()
+        if already_ret:
+            continue
+        locked_res = CustomerReserveStock.objects.select_for_update().get(pk=res_mv.reserve_id)
+        locked_res.issued_quantity = max(Decimal("0.0000"), locked_res.issued_quantity - res_mv.quantity)
+        locked_res.remaining_quantity += res_mv.quantity
+        locked_res.recompute_status()
+        locked_res.save(update_fields=["issued_quantity", "remaining_quantity", "status", "updated_at"])
+        CustomerReserveMovement.objects.create(
+            reserve=locked_res,
+            movement_type="Return to Box",
+            quantity=res_mv.quantity,
+            balance_after=locked_res.remaining_quantity,
+            reference=f"{invoice.code}-VOID",
+            notes=f"Restored from voided invoice {invoice.code}: {reason}",
+            created_by=actor,
+            created_by_name=getattr(actor, "name", "") if actor else "System",
+        )
     return restored
 
 
@@ -184,7 +247,7 @@ def convert_sales_order_to_invoice(
         inv_date = invoice_date or timezone.localdate()
         due_dt = due_date or locked_order.delivery_date or inv_date
 
-        inv_code = SalesSequence.next_code("INV")
+        inv_code = SalesSequence.next_code("INV", doc_date=inv_date, monthly=True)
         invoice = SalesInvoice.objects.create(
             code=inv_code,
             customer=locked_order.customer,

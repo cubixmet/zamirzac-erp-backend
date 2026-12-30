@@ -81,6 +81,118 @@ def _inr_to_words(amount: Decimal | float | int) -> str:
     return " ".join(p for p in parts if p).strip() + " Rupees only"
 
 
+_IMAGE_CACHE: dict[str, tuple[float, bytes]] = {}
+
+
+def _resolve_image_for_reportlab(
+    source: str | None = None,
+    doc_id: int | str | None = None,
+    max_bytes: int = 5 * 1024 * 1024,
+) -> io.BytesIO | str | None:
+    """
+    Resolve a logo or payment QR image from CompanyDocument ID, URL (.env/external),
+    or local static/frontend public path into a ReportLab-readable path or BytesIO.
+    """
+    import os
+    import re
+    import time
+    import urllib.request
+    from django.conf import settings as django_settings
+
+    resolved_doc_id = doc_id
+    src = str(source or "").strip()
+    if not resolved_doc_id and src:
+        m = re.search(r"/documents/(\d+)(?:/download)?/?", src)
+        if m:
+            resolved_doc_id = m.group(1)
+
+    if resolved_doc_id not in (None, "", 0, "0"):
+        try:
+            from apps.core.models import CompanyDocument
+
+            doc = CompanyDocument.objects.filter(pk=int(resolved_doc_id)).first()
+            if doc and doc.file:
+                fpath = doc.file.path
+                if fpath and os.path.exists(fpath):
+                    return fpath
+        except Exception:
+            pass
+
+    if not src:
+        return None
+
+    if src.startswith(("http://", "https://")):
+        now = time.time()
+        cached = _IMAGE_CACHE.get(src)
+        if cached and (now - cached[0]) < 300:
+            return io.BytesIO(cached[1])
+        try:
+            req = urllib.request.Request(src, headers={"User-Agent": "ZamirzacERP/1.0"})
+            with urllib.request.urlopen(req, timeout=4) as resp:
+                raw = resp.read(max_bytes + 1)
+            if len(raw) > max_bytes or not raw:
+                return None
+            try:
+                from PIL import Image as PILImage
+
+                with PILImage.open(io.BytesIO(raw)) as im:
+                    im.verify()
+            except ImportError:
+                pass
+            if len(_IMAGE_CACHE) > 24:
+                _IMAGE_CACHE.clear()
+            _IMAGE_CACHE[src] = (now, raw)
+            return io.BytesIO(raw)
+        except Exception:
+            return None
+
+    rel = src.lstrip("/\\")
+    base_dir = getattr(django_settings, "BASE_DIR", None)
+    static_root = getattr(django_settings, "STATIC_ROOT", None)
+    candidates = [src]
+    if static_root:
+        candidates.append(os.path.join(str(static_root), rel))
+    if base_dir:
+        candidates.append(os.path.join(str(base_dir), rel))
+        candidates.append(os.path.join(os.path.dirname(str(base_dir)), "zamirzac-erp-frontend", "public", rel))
+    for cand in candidates:
+        if cand and os.path.isfile(cand):
+            return cand
+    return None
+
+
+def _build_payment_qr_widget(
+    ps: dict[str, Any],
+    tpl: dict[str, Any],
+    *,
+    amount: Decimal | float,
+    inv_code: str,
+    qr_size: float,
+) -> tuple[Any | None, str]:
+    """Build either an uploaded GPay/PhonePe QR image or dynamic UPI QR widget if enabled."""
+    if not ps.get("show_upi_qr", True):
+        return None, ""
+    qr_mode = str(ps.get("qr_mode") or "upi").strip().lower()
+    if qr_mode == "image" or ps.get("qr_doc_id") or ps.get("qr_image_url"):
+        resolved = _resolve_image_for_reportlab(ps.get("qr_image_url"), doc_id=ps.get("qr_doc_id"))
+        if resolved is not None:
+            try:
+                return RLImage(resolved, width=qr_size, height=qr_size, kind="proportional"), "SCAN & PAY"
+            except Exception:
+                pass
+    upi_id = str(tpl.get("upi_id") or ps.get("upi_id") or "").strip()
+    if not upi_id:
+        return None, ""
+    upi_uri = f"upi://pay?pa={upi_id}&pn={tpl.get('name', '')}&am={amount}&cu=INR&tn={inv_code}"
+    qr_widget = QrCodeWidget(upi_uri)
+    b_box = qr_widget.getBounds()
+    bw = max(1, b_box[2] - b_box[0])
+    bh = max(1, b_box[3] - b_box[1])
+    d_qr = Drawing(qr_size, qr_size, transform=[qr_size / bw, 0, 0, qr_size / bh, 0, 0])
+    d_qr.add(qr_widget)
+    return d_qr, "UPI SCAN TO PAY"
+
+
 def get_business_template_settings() -> dict[str, Any]:
     """Fetch Company + SystemSetting('business') template details for invoice PDFs."""
     from apps.core.models import Company, SystemSetting
@@ -98,6 +210,7 @@ def get_business_template_settings() -> dict[str, Any]:
     return {
         **meta,
         "logo_path": logo_path,
+        "logo_url": meta.get("logo_url") or "/icons/pwa-512x512.png",
         "billing_address": sdata.get("billing_address") or meta.get("location", ""),
         "shipping_address": sdata.get("shipping_address") or meta.get("location", ""),
         "bank_name": sdata.get("bank_name") or "",
@@ -113,15 +226,40 @@ def get_business_template_settings() -> dict[str, Any]:
     }
 
 
+def get_print_settings() -> dict[str, Any]:
+    """Fetch Print & Template configuration from SystemSetting('print') merged with defaults."""
+    from apps.core.models import SystemSetting
+    from apps.core.views import get_default_setting_data
+
+    defaults = get_default_setting_data("print")
+    setting = SystemSetting.objects.filter(section="print").first()
+    if setting and isinstance(setting.data, dict):
+        return {**defaults, **setting.data}
+    return defaults
+
+
+def _safe_hex_color(raw: str | None, fallback: colors.Color = _BLUE) -> colors.Color:
+    s = str(raw or "").strip()
+    if s.startswith("#") and len(s) in (4, 7):
+        try:
+            return colors.HexColor(s)
+        except Exception:
+            pass
+    return fallback
+
+
 def get_company_export_meta() -> dict[str, str]:
-    """Fetch singleton Company metadata with safe fallbacks for print/PDF letterheads."""
+    """Fetch singleton Company metadata with .env overrides for print/PDF letterheads."""
+    from django.conf import settings as django_settings
     from apps.core.models import Company
 
+    env_name = getattr(django_settings, "COMPANY_NAME", "") or ""
+    env_logo = getattr(django_settings, "COMPANY_LOGO_URL", "") or "/icons/pwa-512x512.png"
     company = Company.objects.first()
     if company is None:
         return {
-            "name": "Zamirzac Solutions",
-            "legal_name": "Zamirzac Solutions",
+            "name": env_name or "Zamirzac Solutions",
+            "legal_name": env_name or "Zamirzac Solutions",
             "gstin": "",
             "email": "info@zamirzac.com",
             "phone": "",
@@ -129,10 +267,12 @@ def get_company_export_meta() -> dict[str, str]:
             "state": "Kerala",
             "state_code": "32",
             "financial_year": "FY 2026-27",
+            "logo_url": env_logo,
         }
+    resolved_name = env_name or company.name or "Zamirzac Solutions"
     return {
-        "name": company.name or "Zamirzac Solutions",
-        "legal_name": company.legal_name or company.name or "Zamirzac Solutions",
+        "name": resolved_name,
+        "legal_name": env_name or company.legal_name or resolved_name,
         "gstin": (company.gstin or "") if gst_registered() else "",
         "email": company.email or "",
         "phone": company.phone or "",
@@ -140,6 +280,7 @@ def get_company_export_meta() -> dict[str, str]:
         "state": company.state or "",
         "state_code": company.state_code or "",
         "financial_year": company.financial_year or "",
+        "logo_url": env_logo,
     }
 
 
@@ -778,16 +919,23 @@ def render_reference_sales_invoice_pdf(
     show_previous_balance: bool | None = None,
 ) -> HttpResponse:
     """
-    Renders the structured Tax Invoice / Invoice PDF matching the client reference layout
-    in Zamirzac Blue theme (without the Acknowledgement section), supporting A4 & A5.
+    Renders structured Tax Invoice / Invoice PDF supporting all 5 configured Print Studio layouts:
+      - Tally Theme (Portrait boxed grid)
+      - Landscape Theme 1 (Landscape boxed grid + horizontal totals strip + bottom HSN/QR)
+      - Landscape Theme 2 (Landscape boxed grid + side-by-side HSN & stacked totals)
+      - GST Theme 1 (Clean minimal portrait with dotted separator footer)
+      - Header Banner Theme (Solid accent-color top header banner + 3-column open meta)
     """
     import os
 
     tpl = get_business_template_settings()
+    ps = get_print_settings()
+    layout_name = str(ps.get("regular_layout") or "Tally Theme").strip()
+    is_landscape = layout_name in ("Landscape Theme 1", "Landscape Theme 2")
     is_a5 = (paper_size or tpl.get("default_paper_size") or "A4").strip().upper() == "A5"
-    pagesize = _resolve_pagesize("A5" if is_a5 else "A4", False)
+    pagesize = _resolve_pagesize("A5" if is_a5 else "A4", is_landscape)
     m_lr = (7 if is_a5 else 10) * mm
-    m_tb = (8 if is_a5 else 10) * mm
+    m_tb = (7 if (is_a5 or is_landscape) else 10) * mm
 
     buf = io.BytesIO()
     doc = SimpleDocTemplate(
@@ -796,17 +944,17 @@ def render_reference_sales_invoice_pdf(
         leftMargin=m_lr,
         rightMargin=m_lr,
         topMargin=m_tb,
-        bottomMargin=(11 if is_a5 else 14) * mm,
+        bottomMargin=(10 if is_a5 else 13) * mm,
         title=f"Invoice {inv.code}",
     )
     avail = pagesize[0] - doc.leftMargin - doc.rightMargin
     styles = getSampleStyleSheet()
-    blue_hdr = _BLUE
+    blue_hdr = _safe_hex_color(ps.get("accent_color"), _BLUE)
     dark = colors.HexColor("#0F172A")
 
     fs = 6.2 if is_a5 else 7.6
     fs_sm = 5.8 if is_a5 else 7.0
-    pad_v = 2.2 if is_a5 else 3.5
+    pad_v = 2.0 if (is_a5 or is_landscape) else 3.5
     pad_h = 2.5 if is_a5 else 4.0
 
     s_title = ParagraphStyle("InvTitle", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=10 if is_a5 else 12, alignment=1, textColor=dark)
@@ -822,35 +970,74 @@ def render_reference_sales_invoice_pdf(
     story = []
     doc_heading = sales_invoice_title(inv)
     plain_invoice = doc_heading == "Invoice"  # no GST columns or tax breakdown
-    story.append(Paragraph(xml_escape(doc_heading), s_title))
-    story.append(Spacer(1, 2 * mm))
+    is_banner = layout_name == "Header Banner Theme"
+    is_minimal = layout_name == "GST Theme 1"
 
-    # Header block: Logo left + Company Details right
-    logo_cell: Any = Paragraph(f"<b>{xml_escape(tpl['name'])}</b>", ParagraphStyle("LAlt", parent=s_td_b, fontSize=9 if is_a5 else 11, textColor=blue_hdr))
-    if tpl.get("logo_path") and os.path.exists(tpl["logo_path"]):
-        try:
-            img_size = (16 if is_a5 else 24) * mm
-            logo_cell = RLImage(tpl["logo_path"], width=img_size, height=img_size, kind="proportional")
-        except Exception:
-            pass
+    show_co_name = ps.get("show_company_name", True)
+    show_co_logo = ps.get("show_company_logo", True)
+    show_co_addr = ps.get("show_company_address", True)
+    show_co_phone = ps.get("show_company_phone", True)
+    show_co_email = ps.get("show_company_email", True)
+    show_co_gst = ps.get("show_company_gstin", True)
+
+    logo_cell: Any = Paragraph(f"<b>{xml_escape(tpl['name'])}</b>" if show_co_name else "", ParagraphStyle("LAlt", parent=s_td_b, fontSize=9 if is_a5 else 11, textColor=blue_hdr))
+    if show_co_logo:
+        logo_src = (
+            tpl["logo_path"]
+            if (tpl.get("logo_path") and os.path.exists(tpl["logo_path"]))
+            else _resolve_image_for_reportlab(tpl.get("logo_url"))
+        )
+        if logo_src is not None:
+            try:
+                img_size = (15 if is_a5 else 22) * mm
+                logo_cell = RLImage(logo_src, width=img_size, height=img_size, kind="proportional")
+            except Exception:
+                pass
 
     co_lines = [
-        f"Billing Address:- {tpl['billing_address']}" if tpl.get("billing_address") else "",
-        f"Shipping Address:- {tpl['shipping_address']}" if tpl.get("shipping_address") and tpl["shipping_address"] != tpl.get("billing_address") else "",
-        " ".join(x for x in [f"Phone no.: {tpl['phone']}" if tpl.get("phone") else "", f"Email: {tpl['email']}" if tpl.get("email") else ""] if x),
-        " ".join(x for x in [f"GSTIN: {tpl['gstin']}," if tpl.get("gstin") else "", f"State: {tpl['state_code']}-{tpl['state']}" if tpl.get("state") else ""] if x),
+        f"Billing Address:- {tpl['billing_address']}" if (show_co_addr and tpl.get("billing_address")) else "",
+        f"Shipping Address:- {tpl['shipping_address']}" if (show_co_addr and tpl.get("shipping_address") and tpl["shipping_address"] != tpl.get("billing_address")) else "",
+        " ".join(x for x in [
+            f"Phone no.: {tpl['phone']}" if (show_co_phone and tpl.get("phone")) else "",
+            f"Email: {tpl['email']}" if (show_co_email and tpl.get("email")) else "",
+        ] if x),
+        " ".join(x for x in [
+            f"GSTIN: {tpl['gstin']}," if (show_co_gst and tpl.get("gstin")) else "",
+            f"State: {tpl['state_code']}-{tpl['state']}" if (show_co_gst and tpl.get("state")) else "",
+        ] if x),
     ]
-    co_right_html = f"<b>{xml_escape(tpl['name'].upper())}</b><br/>" + "<br/>".join(xml_escape(l) for l in co_lines if l)
-    hdr_tbl = Table([[logo_cell, Paragraph(co_right_html, s_co_sub)]], colWidths=[avail * 0.24, avail * 0.76])
-    hdr_tbl.setStyle(TableStyle([
-        ("BOX", (0, 0), (-1, -1), 0.6, _BORDER),
-        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-        ("TOPPADDING", (0, 0), (-1, -1), 4),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
-        ("LEFTPADDING", (0, 0), (-1, -1), 6),
-        ("RIGHTPADDING", (0, 0), (-1, -1), 6),
-    ]))
-    story.append(hdr_tbl)
+    co_left_sub = ParagraphStyle("InvCoLSub", parent=s_co_sub, alignment=0)
+    if is_banner:
+        banner_title = Table([[Paragraph(f"<font color='white'><b>{xml_escape(doc_heading.upper())}</b></font>", ParagraphStyle("BanT", parent=s_title, textColor=colors.white, fontSize=12 if is_a5 else 15))]], colWidths=[avail])
+        banner_title.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, -1), blue_hdr), ("TOPPADDING", (0, 0), (-1, -1), 6), ("BOTTOMPADDING", (0, 0), (-1, -1), 6)]))
+        story.append(banner_title)
+        story.append(Spacer(1, 2 * mm))
+        co_html = (f"<b><font color='{blue_hdr.hexval() if hasattr(blue_hdr, 'hexval') else '#1E40AF'}'>{xml_escape(tpl['name'].upper())}</font></b><br/>" if show_co_name else "") + "<br/>".join(xml_escape(l) for l in co_lines if l)
+        hdr_tbl = Table([[Paragraph(co_html, co_left_sub), logo_cell]], colWidths=[avail * 0.76, avail * 0.24])
+        hdr_tbl.setStyle(TableStyle([("LINEBELOW", (0, 0), (-1, -1), 0.8, blue_hdr), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("BOTTOMPADDING", (0, 0), (-1, -1), 4)]))
+        story.append(hdr_tbl)
+    elif is_minimal:
+        story.append(Paragraph(xml_escape(doc_heading), s_title))
+        story.append(Spacer(1, 1.5 * mm))
+        co_html = (f"<b>{xml_escape(tpl['name'])}</b><br/>" if show_co_name else "") + "<br/>".join(xml_escape(l) for l in co_lines if l)
+        hdr_tbl = Table([[logo_cell, Paragraph(co_html, s_co_sub)]], colWidths=[avail * 0.22, avail * 0.78])
+        hdr_tbl.setStyle(TableStyle([("LINEBELOW", (0, 0), (-1, -1), 0.7, _BORDER), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("BOTTOMPADDING", (0, 0), (-1, -1), 4)]))
+        story.append(hdr_tbl)
+    else:
+        story.append(Paragraph(xml_escape(doc_heading), s_title))
+        story.append(Spacer(1, 2 * mm))
+        title_prefix = f"<b>{xml_escape(tpl['name'].upper())}</b><br/>" if show_co_name else ""
+        co_right_html = title_prefix + "<br/>".join(xml_escape(l) for l in co_lines if l)
+        hdr_tbl = Table([[logo_cell, Paragraph(co_right_html, s_co_sub)]], colWidths=[avail * 0.24, avail * 0.76])
+        hdr_tbl.setStyle(TableStyle([
+            ("BOX", (0, 0), (-1, -1), 0.6, _BORDER),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+            ("TOPPADDING", (0, 0), (-1, -1), 4),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+            ("LEFTPADDING", (0, 0), (-1, -1), 6),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+        ]))
+        story.append(hdr_tbl)
 
     # 4-Column grid: Bill To | Ship To | Transportation Details | Invoice Details
     cust = inv.customer
@@ -1023,6 +1210,14 @@ def render_reference_sales_invoice_pdf(
             ]
         it_rows.append(row_cells)
 
+    # Pad blank rows up to min_item_rows if configured in Print Settings
+    min_rows = int(ps.get("min_item_rows") or 0)
+    current_data_rows = len(it_rows) - 1
+    if min_rows > current_data_rows:
+        col_cnt = len(item_cols)
+        for _ in range(min_rows - current_data_rows):
+            it_rows.append([Paragraph("&nbsp;", s_td) for _ in range(col_cnt)])
+
     taxable_tot = inv.taxable_amount or Decimal("0.00")
     cgst_tot = inv.cgst_amount or Decimal("0.00")
     sgst_tot = inv.sgst_amount or Decimal("0.00")
@@ -1039,7 +1234,7 @@ def render_reference_sales_invoice_pdf(
     else:
         it_rows.append([Paragraph("", s_td), Paragraph("<b>Total</b>", s_td_b), Paragraph("", s_td), Paragraph(f"<b>{total_qty:g}</b>", s_td_rb), Paragraph("", s_td), Paragraph("", s_td), Paragraph("", s_td), Paragraph(f"<b>{fmt_inr_pdf(taxable_tot)}</b>", s_td_rb), Paragraph(f"<b>{fmt_inr_pdf(cgst_tot)}</b>", s_td_rb), Paragraph(f"<b>{fmt_inr_pdf(sgst_tot)}</b>", s_td_rb), Paragraph(f"<b>{fmt_inr_pdf(grand_tot)}</b>", s_td_rb)])
 
-    items_tbl = Table(it_rows, colWidths=col_w, repeatRows=1)
+    items_tbl = Table(it_rows, colWidths=col_w, repeatRows=1 if ps.get("repeat_header_all_pages", True) else 0)
     items_tbl.setStyle(TableStyle([
         ("BACKGROUND", (0, 0), (-1, 0), blue_hdr),
         ("BACKGROUND", (0, -1), (-1, -1), _MUTED_BG),
@@ -1053,8 +1248,11 @@ def render_reference_sales_invoice_pdf(
     story.append(items_tbl)
 
     # Bottom Split: Left (Tax Type breakdown + Amount in Words + Payment Mode) & Right (Amounts)
-    tax_rows: list[list[Any]] = [[Paragraph("Tax type", s_th), Paragraph("Taxable amount", s_th_r), Paragraph("Rate", s_th_r), Paragraph("Tax amount", s_th_r)]]
-    if not plain_invoice:
+    left_w = avail * 0.54
+    right_w = avail * 0.46
+    left_rows: list[list[Any]] = []
+    if gst_registered() and not plain_invoice and ps.get("show_tax_summary", True):
+        tax_rows: list[list[Any]] = [[Paragraph("Tax type", s_th), Paragraph("Taxable amount", s_th_r), Paragraph("Rate", s_th_r), Paragraph("Tax amount", s_th_r)]]
         for r_val, vals in sorted(tax_by_rate.items()):
             if is_interstate and vals["igst"] > 0:
                 tax_rows.append([Paragraph("IGST", s_td), Paragraph(fmt_inr_pdf(vals["taxable"]), s_td_r), Paragraph(f"{r_val:g}%", s_td_r), Paragraph(fmt_inr_pdf(vals["igst"]), s_td_r)])
@@ -1064,20 +1262,19 @@ def render_reference_sales_invoice_pdf(
                     tax_rows.append([Paragraph("SGST", s_td), Paragraph(fmt_inr_pdf(vals["taxable"]), s_td_r), Paragraph(f"{half_r:g}%", s_td_r), Paragraph(fmt_inr_pdf(vals["sgst"]), s_td_r)])
                 if vals["cgst"] > 0:
                     tax_rows.append([Paragraph("CGST", s_td), Paragraph(fmt_inr_pdf(vals["taxable"]), s_td_r), Paragraph(f"{half_r:g}%", s_td_r), Paragraph(fmt_inr_pdf(vals["cgst"]), s_td_r)])
-    if len(tax_rows) == 1:
-        tax_rows.append([Paragraph("Exempt / Nil", s_td), Paragraph(fmt_inr_pdf(taxable_tot), s_td_r), Paragraph("0%", s_td_r), Paragraph(fmt_inr_pdf(Decimal("0.00")), s_td_r)])
+        if len(tax_rows) == 1:
+            tax_rows.append([Paragraph("Exempt / Nil", s_td), Paragraph(fmt_inr_pdf(taxable_tot), s_td_r), Paragraph("0%", s_td_r), Paragraph(fmt_inr_pdf(Decimal("0.00")), s_td_r)])
+        tax_tbl = Table(tax_rows, colWidths=[left_w * 0.22, left_w * 0.32, left_w * 0.16, left_w * 0.30])
+        tax_tbl.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), blue_hdr),
+            ("GRID", (0, 0), (-1, -1), 0.5, _BORDER),
+            ("TOPPADDING", (0, 0), (-1, -1), pad_v),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), pad_v),
+            ("LEFTPADDING", (0, 0), (-1, -1), pad_h),
+            ("RIGHTPADDING", (0, 0), (-1, -1), pad_h),
+        ]))
+        left_rows.append([tax_tbl])
 
-    left_w = avail * 0.54
-    right_w = avail * 0.46
-    tax_tbl = Table(tax_rows, colWidths=[left_w * 0.22, left_w * 0.32, left_w * 0.16, left_w * 0.30])
-    tax_tbl.setStyle(TableStyle([
-        ("BACKGROUND", (0, 0), (-1, 0), blue_hdr),
-        ("GRID", (0, 0), (-1, -1), 0.5, _BORDER),
-        ("TOPPADDING", (0, 0), (-1, -1), pad_v),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), pad_v),
-        ("LEFTPADDING", (0, 0), (-1, -1), pad_h),
-        ("RIGHTPADDING", (0, 0), (-1, -1), pad_h),
-    ]))
     words_tbl = Table([
         [Paragraph("Invoice Amount In Words", ParagraphStyle("WT", parent=s_th, alignment=1))],
         [Paragraph(xml_escape(_inr_to_words(grand_tot)), ParagraphStyle("WV", parent=s_td, alignment=1))],
@@ -1091,45 +1288,68 @@ def render_reference_sales_invoice_pdf(
         ("TOPPADDING", (0, 0), (-1, -1), pad_v),
         ("BOTTOMPADDING", (0, 0), (-1, -1), pad_v),
     ]))
-    left_stack = Table([[tax_tbl], [words_tbl]] if gst_registered() else [[words_tbl]], colWidths=[left_w])
+    if ps.get("show_amount_in_words", True):
+        left_rows.append([words_tbl])
+    left_stack = Table(left_rows or [[Paragraph("", s_td)]], colWidths=[left_w])
     left_stack.setStyle(TableStyle([("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0), ("TOPPADDING", (0, 0), (-1, -1), 0), ("BOTTOMPADDING", (0, 0), (-1, -1), 0)]))
 
     rec_amt = inv.received_amount or Decimal("0.00")
     bal_amt = inv.balance_amount or Decimal("0.00")
-    show_prev = inv.show_previous_balance if show_previous_balance is None else show_previous_balance
+    show_prev = ps.get("show_previous_balance", True) if show_previous_balance is None else show_previous_balance
     amt_rows: list[list[Any]] = [
         [Paragraph("Amounts", s_th), Paragraph("", s_th_r)],
         [Paragraph("Sub Total", s_td), Paragraph(fmt_inr_pdf(exact_sub), s_td_r)],
         [Paragraph("Round off", s_td), Paragraph(fmt_inr_pdf(round_off), s_td_r)],
         [Paragraph("<b>Total</b>", s_td_b), Paragraph(f"<b>{fmt_inr_pdf(grand_tot)}</b>", s_td_rb)],
-        [Paragraph("Received", s_td), Paragraph(fmt_inr_pdf(rec_amt), s_td_r)],
-        [Paragraph("Balance", s_td), Paragraph(fmt_inr_pdf(bal_amt), s_td_r)],
     ]
+    if ps.get("show_received_amount", True):
+        amt_rows.append([Paragraph("Received", s_td), Paragraph(fmt_inr_pdf(rec_amt), s_td_r)])
+    if ps.get("show_balance_amount", True):
+        amt_rows.append([Paragraph("Balance", s_td), Paragraph(fmt_inr_pdf(bal_amt), s_td_r)])
     if show_prev:
         prev_bal = inv.previous_balance_snapshot or Decimal("0.00")
         curr_bal = prev_bal + bal_amt
         amt_rows.append([Paragraph("Previous Balance", s_td), Paragraph(fmt_inr_pdf(prev_bal), s_td_r)])
         amt_rows.append([Paragraph("<b>Current Balance</b>", s_td_b), Paragraph(f"<b>{fmt_inr_pdf(curr_bal)}</b>", s_td_rb)])
 
-    amt_tbl = Table(amt_rows, colWidths=[right_w * 0.55, right_w * 0.45])
-    amt_tbl.setStyle(TableStyle([
-        ("BACKGROUND", (0, 0), (-1, 0), blue_hdr),
-        ("GRID", (0, 0), (-1, -1), 0.5, _BORDER),
-        ("SPAN", (0, 0), (1, 0)),
-        ("TOPPADDING", (0, 0), (-1, -1), pad_v),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), pad_v),
-        ("LEFTPADDING", (0, 0), (-1, -1), pad_h),
-        ("RIGHTPADDING", (0, 0), (-1, -1), pad_h),
-    ]))
-    mid_split = Table([[left_stack, amt_tbl]], colWidths=[left_w, right_w])
-    mid_split.setStyle(TableStyle([
-        ("VALIGN", (0, 0), (-1, -1), "TOP"),
-        ("LEFTPADDING", (0, 0), (-1, -1), 0),
-        ("RIGHTPADDING", (0, 0), (-1, -1), 0),
-        ("TOPPADDING", (0, 0), (-1, -1), 0),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
-    ]))
-    story.append(mid_split)
+    if layout_name == "Landscape Theme 1":
+        strip_cells = [
+            Paragraph(f"Sub Total: <b>{fmt_inr_pdf(exact_sub)}</b>", s_td),
+            Paragraph(f"Round off: {fmt_inr_pdf(round_off)}", s_td),
+            Paragraph(f"Total: <b>{fmt_inr_pdf(grand_tot)}</b>", s_td_b),
+            Paragraph(f"Received: {fmt_inr_pdf(rec_amt)}", s_td),
+            Paragraph(f"Balance: <b>{fmt_inr_pdf(bal_amt)}</b>", s_td_b),
+        ]
+        strip_tbl = Table([strip_cells], colWidths=[avail / 5] * 5)
+        strip_tbl.setStyle(TableStyle([("BOX", (0, 0), (-1, -1), 0.5, _BORDER), ("INNERGRID", (0, 0), (-1, -1), 0.4, _BORDER), ("BACKGROUND", (0, 0), (-1, -1), _MUTED_BG), ("TOPPADDING", (0, 0), (-1, -1), 3.5), ("BOTTOMPADDING", (0, 0), (-1, -1), 3.5), ("LEFTPADDING", (0, 0), (-1, -1), 4)]))
+        story.append(strip_tbl)
+        mid_split = Table([[left_stack, Paragraph(f"<b>Words:</b> {xml_escape(_inr_to_words(grand_tot))}<br/><b>Mode:</b> {xml_escape(getattr(inv, 'payment_mode', '') or 'Credit')}", s_td)]], colWidths=[avail * 0.65, avail * 0.35])
+        mid_split.setStyle(TableStyle([("BOX", (0, 0), (-1, -1), 0.5, _BORDER), ("INNERGRID", (0, 0), (-1, -1), 0.5, _BORDER), ("VALIGN", (0, 0), (-1, -1), "TOP"), ("LEFTPADDING", (0, 0), (-1, -1), 4), ("RIGHTPADDING", (0, 0), (-1, -1), 4), ("TOPPADDING", (0, 0), (-1, -1), 4), ("BOTTOMPADDING", (0, 0), (-1, -1), 4)]))
+        story.append(mid_split)
+    else:
+        amt_tbl = Table(amt_rows, colWidths=[right_w * 0.55, right_w * 0.45])
+        amt_style = [
+            ("BACKGROUND", (0, 0), (-1, 0), blue_hdr),
+            ("TOPPADDING", (0, 0), (-1, -1), pad_v),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), pad_v),
+            ("LEFTPADDING", (0, 0), (-1, -1), pad_h),
+            ("RIGHTPADDING", (0, 0), (-1, -1), pad_h),
+            ("SPAN", (0, 0), (1, 0)),
+        ]
+        if is_minimal or is_banner:
+            amt_style.append(("LINEBELOW", (0, 0), (-1, -1), 0.3, _BORDER))
+        else:
+            amt_style.append(("GRID", (0, 0), (-1, -1), 0.5, _BORDER))
+        amt_tbl.setStyle(TableStyle(amt_style))
+        mid_split = Table([[left_stack, amt_tbl]], colWidths=[left_w, right_w])
+        mid_split.setStyle(TableStyle([
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("LEFTPADDING", (0, 0), (-1, -1), 0),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+            ("TOPPADDING", (0, 0), (-1, -1), 0),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
+        ]))
+        story.append(mid_split)
 
     # Footer: Bank Details + UPI QR | Terms & Conditions | Authorized Signatory (NO Acknowledgement)
     bank_lines = []
@@ -1143,16 +1363,16 @@ def render_reference_sales_invoice_pdf(
         bank_lines.append(tpl["bank_details"])
 
     bank_text = Paragraph("<br/>".join(xml_escape(l) for l in bank_lines) or "-", s_td)
-    if tpl.get("upi_id"):
-        upi_uri = f"upi://pay?pa={tpl['upi_id']}&pn={tpl['name']}&am={bal_amt if bal_amt > 0 else grand_tot}&cu=INR&tn={inv.code}"
-        qr_size = (14 if is_a5 else 19) * mm
-        qr_widget = QrCodeWidget(upi_uri)
-        b_box = qr_widget.getBounds()
-        bw = max(1, b_box[2] - b_box[0])
-        bh = max(1, b_box[3] - b_box[1])
-        d_qr = Drawing(qr_size, qr_size, transform=[qr_size / bw, 0, 0, qr_size / bh, 0, 0])
-        d_qr.add(qr_widget)
-        bank_cell: Any = Table([[d_qr, bank_text], [Paragraph("<b>UPI SCAN TO PAY</b>", ParagraphStyle("UPI", parent=s_td, fontSize=5.2, textColor=blue_hdr)), ""]], colWidths=[qr_size + 3 * mm, avail * 0.36 - qr_size - 5 * mm])
+    qr_size = (14 if is_a5 else 19) * mm
+    d_qr, qr_caption = _build_payment_qr_widget(
+        ps,
+        tpl,
+        amount=bal_amt if bal_amt > 0 else grand_tot,
+        inv_code=inv.code,
+        qr_size=qr_size,
+    )
+    if d_qr is not None:
+        bank_cell: Any = Table([[d_qr, bank_text], [Paragraph(f"<b>{xml_escape(qr_caption)}</b>", ParagraphStyle("UPI", parent=s_td, fontSize=5.2, textColor=blue_hdr)), ""]], colWidths=[qr_size + 3 * mm, avail * 0.36 - qr_size - 5 * mm])
         bank_cell.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("LEFTPADDING", (0, 0), (-1, -1), 1), ("RIGHTPADDING", (0, 0), (-1, -1), 1), ("TOPPADDING", (0, 0), (-1, -1), 1), ("BOTTOMPADDING", (0, 0), (-1, -1), 1)]))
     else:
         bank_cell = bank_text
@@ -1183,6 +1403,131 @@ def render_reference_sales_invoice_pdf(
     story.append(ftr_tbl)
 
     _append_attached_images_to_story(story, [inv.code], avail, s_td)
+
+    doc.build(story)
+    response = HttpResponse(buf.getvalue(), content_type="application/pdf")
+    return _apply_download_headers(response, filename, "pdf")
+
+
+def render_thermal_receipt_pdf(
+    inv,
+    *,
+    filename: str,
+    width_mode: str = "3 Inch",
+) -> HttpResponse:
+    """
+    Renders a compact continuous Thermal POS receipt PDF (2 Inch 58mm, 3 Inch 68mm, or 4 Inch 88mm).
+    """
+    tpl = get_business_template_settings()
+    ps = get_print_settings()
+    mode = (width_mode or ps.get("thermal_page_size") or "3 Inch").strip()
+    mm_width = 58 if "2" in mode or "58" in mode else (88 if "4" in mode or "88" in mode else 68)
+    width_pt = mm_width * mm
+    lines = list(inv.lines.select_related("item", "item__uom").all())
+    height_pt = max(165 * mm, (125 + len(lines) * 14 + int(ps.get("thermal_extra_lines") or 0) * 4) * mm)
+
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buf,
+        pagesize=(width_pt, height_pt),
+        leftMargin=2.5 * mm,
+        rightMargin=2.5 * mm,
+        topMargin=3 * mm,
+        bottomMargin=3 * mm,
+        title=f"Receipt {inv.code}",
+    )
+    avail = width_pt - 5 * mm
+    styles = getSampleStyleSheet()
+    font_b = "Helvetica-Bold" if ps.get("thermal_bold_text", True) else "Helvetica"
+    fs = 6.3 if mm_width <= 58 else (7.8 if mm_width >= 88 else 7.0)
+    s_c_b = ParagraphStyle("ThCB", parent=styles["Normal"], fontName=font_b, fontSize=fs + 1.5, alignment=1, leading=fs + 3)
+    s_c = ParagraphStyle("ThC", parent=styles["Normal"], fontName="Helvetica", fontSize=fs - 0.5, alignment=1, leading=fs + 1.5)
+    s_l = ParagraphStyle("ThL", parent=styles["Normal"], fontName="Helvetica", fontSize=fs, leading=fs + 2)
+    s_r = ParagraphStyle("ThR", parent=s_l, alignment=2)
+    s_rb = ParagraphStyle("ThRB", parent=s_r, fontName=font_b)
+
+    story: list[Any] = []
+    if ps.get("show_company_logo", True):
+        th_logo_src = _resolve_image_for_reportlab(tpl.get("logo_url"))
+        if th_logo_src is not None:
+            try:
+                th_logo = RLImage(th_logo_src, width=11 * mm, height=11 * mm, kind="proportional")
+                th_logo.hAlign = "CENTER"
+                story.append(th_logo)
+                story.append(Spacer(1, 1 * mm))
+            except Exception:
+                pass
+    if ps.get("show_company_name", True):
+        story.append(Paragraph(xml_escape(tpl["name"]), s_c_b))
+    if ps.get("show_company_phone", True) and tpl.get("phone"):
+        story.append(Paragraph(f"Ph: {xml_escape(tpl['phone'])}", s_c))
+    if ps.get("show_company_gstin", True) and tpl.get("gstin"):
+        story.append(Paragraph(f"GSTIN: {xml_escape(tpl['gstin'])}", s_c))
+    story.append(Paragraph("-" * 44, s_c))
+    story.append(Paragraph(f"<b>{xml_escape(sales_invoice_title(inv).upper())}</b>", s_c_b))
+
+    cust = inv.customer
+    story.append(Paragraph(f"<b>Bill To:</b> {xml_escape(getattr(cust, 'name', '') or '-')}", s_l))
+    story.append(Paragraph(f"No: <b>{xml_escape(inv.code)}</b> · Date: {xml_escape(str(inv.invoice_date))}", s_l))
+    story.append(Paragraph("-" * 44, s_c))
+
+    it_rows: list[list[Any]] = [[
+        Paragraph("<b>Item</b>", s_l),
+        Paragraph("<b>Qty</b>", s_r),
+        Paragraph("<b>Amt</b>", s_r),
+    ]]
+    tot_qty = Decimal("0")
+    for idx, ln in enumerate(lines, 1):
+        nm = (getattr(getattr(ln, "item", None), "name", "") or ln.description or f"Item {idx}").strip()
+        qty_v = ln.quantity or Decimal("0")
+        tot_qty += qty_v
+        it_rows.append([
+            Paragraph(f"{idx}. {xml_escape(nm[:26])}", s_l),
+            Paragraph(f"{qty_v:g}", s_r),
+            Paragraph(fmt_inr_pdf(ln.line_total or 0), s_r),
+        ])
+    t_items = Table(it_rows, colWidths=[avail * 0.56, avail * 0.16, avail * 0.28])
+    t_items.setStyle(TableStyle([
+        ("LINEBELOW", (0, 0), (-1, 0), 0.5, colors.black),
+        ("LEFTPADDING", (0, 0), (-1, -1), 1),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 1),
+        ("TOPPADDING", (0, 0), (-1, -1), 1.5),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 1.5),
+    ]))
+    story.append(t_items)
+    story.append(Paragraph("-" * 44, s_c))
+
+    tot_rows: list[list[Any]] = [
+        [Paragraph(f"Total Qty: {tot_qty:g}", s_l), Paragraph(f"<b>Total: {fmt_inr_pdf(inv.total_amount or 0)}</b>", s_rb)],
+    ]
+    if ps.get("thermal_show_gst", True) and gst_registered() and not inv.is_non_gst and (inv.tax_amount or 0) > 0:
+        tot_rows.insert(0, [Paragraph("GST Included:", s_l), Paragraph(fmt_inr_pdf(inv.tax_amount or 0), s_r)])
+    if ps.get("show_received_amount", True):
+        tot_rows.append([Paragraph("Received:", s_l), Paragraph(fmt_inr_pdf(inv.received_amount or 0), s_r)])
+    if ps.get("show_balance_amount", True):
+        tot_rows.append([Paragraph("Balance:", s_l), Paragraph(fmt_inr_pdf(inv.balance_amount or 0), s_r)])
+    t_tot = Table(tot_rows, colWidths=[avail * 0.52, avail * 0.48])
+    t_tot.setStyle(TableStyle([("LEFTPADDING", (0, 0), (-1, -1), 1), ("RIGHTPADDING", (0, 0), (-1, -1), 1), ("TOPPADDING", (0, 0), (-1, -1), 1), ("BOTTOMPADDING", (0, 0), (-1, -1), 1)]))
+    story.append(t_tot)
+
+    th_bal = inv.balance_amount or Decimal("0.00")
+    th_tot = inv.total_amount or Decimal("0.00")
+    th_qr, th_qr_cap = _build_payment_qr_widget(
+        ps,
+        tpl,
+        amount=th_bal if th_bal > 0 else th_tot,
+        inv_code=inv.code,
+        qr_size=18 * mm,
+    )
+    if th_qr is not None:
+        story.append(Spacer(1, 1.5 * mm))
+        th_qr.hAlign = "CENTER"
+        story.append(th_qr)
+        story.append(Paragraph(f"<b>{xml_escape(th_qr_cap)}</b>", s_c))
+
+    if ps.get("thermal_show_footer", True):
+        story.append(Paragraph("-" * 44, s_c))
+        story.append(Paragraph(xml_escape(tpl.get("footer_note") or "Thank you for your business!"), s_c))
 
     doc.build(story)
     response = HttpResponse(buf.getvalue(), content_type="application/pdf")

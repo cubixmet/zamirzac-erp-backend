@@ -4,6 +4,7 @@ Conforms strictly to frontend contracts in src/data/ops.ts.
 """
 
 from decimal import Decimal
+from django.utils import timezone
 from rest_framework import serializers
 from apps.catalog.models import (
     BillOfMaterials,
@@ -95,6 +96,9 @@ class ItemSerializer(serializers.ModelSerializer):
             "hsn_code",
             "min_stock_alert",
             "max_stock_level",
+            "aliases",
+            "auto_reorder_enabled",
+            "reorder_quantity",
             "primary_supplier",
             "supplier_name",
             "image",
@@ -605,6 +609,9 @@ class StockTransferSerializer(serializers.ModelSerializer):
     uom_code = serializers.CharField(source="item.uom.code", read_only=True)
     created_by_name = serializers.CharField(source="created_by.name", read_only=True, default="")
     total_value = serializers.SerializerMethodField()
+    remaining_return_quantity = serializers.SerializerMethodField()
+    is_overdue = serializers.SerializerMethodField()
+    overdue_days = serializers.SerializerMethodField()
 
     # Input helpers
     item = serializers.CharField(write_only=True, required=False)
@@ -629,12 +636,17 @@ class StockTransferSerializer(serializers.ModelSerializer):
             "to_branch_name",
             "party_name",
             "party_phone",
+            "contact_person",
+            "loan_reason",
             "party_gstin",
             "party_address",
             "expected_return_date",
             "unit_value",
             "total_value",
             "returned_quantity",
+            "remaining_return_quantity",
+            "is_overdue",
+            "overdue_days",
             "quantity",
             "transfer_date",
             "status",
@@ -647,7 +659,6 @@ class StockTransferSerializer(serializers.ModelSerializer):
         read_only_fields = [
             "id",
             "code",
-            "transfer_date",
             "status",
             "created_at",
             "updated_at",
@@ -655,6 +666,27 @@ class StockTransferSerializer(serializers.ModelSerializer):
 
     def get_total_value(self, obj):
         return float((obj.quantity or Decimal("0")) * (obj.unit_value or Decimal("0.00")))
+
+    def get_remaining_return_quantity(self, obj):
+        if obj.transfer_type not in ("Loan Out", "Loan In"):
+            return 0.0
+        rem = (obj.quantity or Decimal("0")) - (obj.returned_quantity or Decimal("0"))
+        return float(max(Decimal("0"), rem))
+
+    def get_is_overdue(self, obj):
+        from django.utils import timezone
+
+        if obj.transfer_type not in ("Loan Out", "Loan In") or not obj.expected_return_date:
+            return False
+        rem = (obj.quantity or Decimal("0")) - (obj.returned_quantity or Decimal("0"))
+        return rem > Decimal("0") and obj.expected_return_date <= timezone.localdate()
+
+    def get_overdue_days(self, obj):
+        from django.utils import timezone
+
+        if not self.get_is_overdue(obj):
+            return 0
+        return (timezone.localdate() - obj.expected_return_date).days
 
     def _resolve_branch(self, val):
         if not val:
@@ -838,9 +870,12 @@ class StockTransferSerializer(serializers.ModelSerializer):
                     to_branch=to_b,
                     party_name=party_name,
                     party_phone=(validated_data.get("party_phone") or "").strip(),
+                    contact_person=(validated_data.get("contact_person") or "").strip(),
+                    loan_reason=(validated_data.get("loan_reason") or "").strip(),
                     party_gstin=(validated_data.get("party_gstin") or "").strip().upper(),
                     party_address=(validated_data.get("party_address") or "").strip(),
                     expected_return_date=validated_data.get("expected_return_date"),
+                    transfer_date=validated_data.get("transfer_date") or timezone.localdate(),
                     unit_value=unit_val,
                     quantity=qty,
                     status="Completed",

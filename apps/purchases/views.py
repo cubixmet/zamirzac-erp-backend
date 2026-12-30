@@ -16,7 +16,7 @@ from rest_framework.decorators import action
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
-from apps.common.exports import TabularExportMixin, fmt_inr_pdf, render_gst_voucher_pdf
+from apps.common.exports import TabularExportMixin, build_document_pdf_response, fmt_inr_pdf, render_gst_voucher_pdf
 from apps.common.permissions import HasERPModulePermission
 from apps.common.utils import safe_int_param
 from apps.core.models import AuditLog
@@ -88,7 +88,12 @@ class PurchaseOrderViewSet(TabularExportMixin, viewsets.ModelViewSet):
     serializer_class = PurchaseOrderSerializer
     permission_classes = [IsAuthenticated, HasERPModulePermission]
     erp_module = "Purchase"
-    action_permissions_map = {"send_po_email": "Create", "pdf": "View"}
+    action_permissions_map = {
+        "send_po_email": "Create",
+        "pdf": "View",
+        "low_stock_suggestions": "View",
+        "create_from_suggestions": "Create",
+    }
     export_title = "Purchase Orders"
     export_filename = "purchase_orders"
     export_headers = ["Code", "Order Date", "Expected Date", "Supplier", "Status", "Total Amount"]
@@ -110,6 +115,41 @@ class PurchaseOrderViewSet(TabularExportMixin, viewsets.ModelViewSet):
     def pdf(self, request, pk=None):
         po = self.get_object()
         paper_size = (request.query_params.get("paper") or "A4").upper()
+        if getattr(po, "order_mode", "Priced") == "RFQ":
+            sup = po.supplier
+            party_lines = [sup.name] if sup else ["-"]
+            if sup and sup.address:
+                party_lines.append(sup.address)
+            if sup and sup.phone:
+                party_lines.append(f"Phone: {sup.phone}")
+            if sup and sup.email:
+                party_lines.append(f"Email: {sup.email}")
+            line_rows = []
+            for idx, ln in enumerate(po.lines.select_related("item__uom").all(), 1):
+                uom = ln.item.uom.code if (ln.item and ln.item.uom) else "Nos"
+                title = ln.item.name if ln.item else "Item"
+                if ln.notes:
+                    title = f"{title} — {ln.notes}"
+                line_rows.append([str(idx), title, f"{float(ln.quantity):g}", uom])
+            return build_document_pdf_response(
+                doc_title="Purchase Order / Material List",
+                doc_number=po.code,
+                doc_date=str(po.order_date),
+                status_label=po.status,
+                party_heading="Supplier",
+                party_lines=party_lines,
+                meta_pairs=[
+                    ("Expected Delivery", str(po.expected_delivery_date or "-")),
+                    ("Deliver To", po.branch.name if po.branch else "-"),
+                    ("Prepared By", po.created_by.name if po.created_by else "-"),
+                ],
+                columns=[("#", 0.6, "right"), ("Item Description", 5.2, "left"), ("Qty Needed", 1.5, "right"), ("Unit", 1.2, "left")],
+                line_rows=line_rows,
+                totals_rows=[],
+                filename=f"{po.code}_order_list.pdf",
+                notes=po.notes or "Please share best rate & confirm delivery timeline.",
+                paper_size=paper_size,
+            )
         return render_gst_voucher_pdf(
             po,
             doc_title="Purchase Order",
@@ -168,10 +208,201 @@ class PurchaseOrderViewSet(TabularExportMixin, viewsets.ModelViewSet):
             order,
             recipient_email=request.data.get("email"),
             request_user=request.user,
+            custom_subject=request.data.get("subject"),
+            custom_body=request.data.get("body"),
         )
         if not res.get("success"):
             return Response(res, status=status.HTTP_400_BAD_REQUEST)
         return Response(res, status=status.HTTP_200_OK)
+
+    @action(detail=False, methods=["get"], url_path="low-stock-suggestions")
+    def low_stock_suggestions(self, request):
+        """
+        Analyze low-stock items against historical purchase bills to recommend
+        the lowest-cost supplier per item + customizable reorder quantities.
+        """
+        from django.db.models import F, Sum
+        from apps.catalog.models import Item, WarehouseStock
+        from apps.parties.models import Supplier
+        from apps.purchases.models import PurchaseBillLine, PurchaseSequence
+
+        items = list(
+            Item.objects.filter(status="Active")
+            .exclude(item_type="Service")
+            .select_related("uom", "primary_supplier")
+        )
+        stock_totals = {
+            row["item_id"]: Decimal(str(row["total"] or 0))
+            for row in WarehouseStock.objects.values("item_id").annotate(total=Sum("quantity"))
+        }
+
+        bill_lines = list(
+            PurchaseBillLine.objects.filter(bill__stage="Posted")
+            .select_related("bill__supplier", "item")
+            .order_by("item_id", "unit_price", "-bill__bill_date")
+        )
+
+        # Group historical purchase rates per item -> per supplier (keeping most recent & lowest)
+        rates_by_item: dict[int, dict[int, dict]] = {}
+        last_purchase_by_item: dict[int, dict] = {}
+        for bl in bill_lines:
+            sup = bl.bill.supplier if bl.bill else None
+            if not sup:
+                continue
+            rate_val = float(bl.unit_price or 0)
+            bdate = str(bl.bill.bill_date) if bl.bill else ""
+            if bl.item_id not in last_purchase_by_item or bdate > last_purchase_by_item[bl.item_id]["date"]:
+                last_purchase_by_item[bl.item_id] = {
+                    "supplier_id": sup.id,
+                    "supplier_name": sup.name,
+                    "rate": rate_val,
+                    "date": bdate,
+                }
+            bucket = rates_by_item.setdefault(bl.item_id, {})
+            prev = bucket.get(sup.id)
+            if prev is None or (rate_val > 0 and rate_val < prev["rate"]):
+                bucket[sup.id] = {
+                    "supplier_id": sup.id,
+                    "supplier_name": sup.name,
+                    "supplier_email": sup.email or "",
+                    "supplier_phone": sup.phone or "",
+                    "rate": rate_val,
+                    "last_bill_date": bdate,
+                }
+
+        all_suppliers = list(Supplier.objects.filter(status="Active").order_by("name").values("id", "name", "email", "phone"))
+
+        suggestions = []
+        for it in items:
+            cur_stock = stock_totals.get(it.id, Decimal("0"))
+            min_lvl = Decimal(str(it.min_stock_alert or 0))
+            if min_lvl <= Decimal("0") or cur_stock > min_lvl:
+                continue
+            sup_map = rates_by_item.get(it.id, {})
+            ranked = sorted(sup_map.values(), key=lambda x: (x["rate"] if x["rate"] > 0 else 9999999))
+            best = ranked[0] if ranked else None
+            if not best and it.primary_supplier:
+                best = {
+                    "supplier_id": it.primary_supplier.id,
+                    "supplier_name": it.primary_supplier.name,
+                    "supplier_email": it.primary_supplier.email or "",
+                    "supplier_phone": it.primary_supplier.phone or "",
+                    "rate": float(it.purchase_price or 0),
+                    "last_bill_date": "",
+                }
+            elif not best and all_suppliers:
+                s0 = all_suppliers[0]
+                best = {
+                    "supplier_id": s0["id"],
+                    "supplier_name": s0["name"],
+                    "supplier_email": s0["email"] or "",
+                    "supplier_phone": s0["phone"] or "",
+                    "rate": float(it.purchase_price or 0),
+                    "last_bill_date": "",
+                }
+
+            default_qty = float(it.reorder_quantity or 0)
+            if default_qty <= 0:
+                default_qty = float(max(Decimal("1"), (min_lvl * Decimal("2")) - cur_stock))
+
+            suggestions.append({
+                "item_id": it.id,
+                "item_code": it.code,
+                "item_name": it.name,
+                "aliases": it.aliases or "",
+                "uom": it.uom.code if it.uom else "Nos",
+                "current_stock": float(cur_stock),
+                "min_stock_alert": float(min_lvl),
+                "suggested_qty": default_qty,
+                "auto_reorder_enabled": bool(it.auto_reorder_enabled),
+                "recommended_supplier_id": best["supplier_id"] if best else None,
+                "recommended_supplier_name": best["supplier_name"] if best else "",
+                "recommended_rate": best["rate"] if best else float(it.purchase_price or 0),
+                "last_purchase": last_purchase_by_item.get(it.id),
+                "supplier_quotes": ranked[:5],
+            })
+
+        return Response(
+            {
+                "suggestions": suggestions,
+                "suppliers": all_suppliers,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+    @action(detail=False, methods=["post"], url_path="create-from-suggestions")
+    def create_from_suggestions(self, request):
+        """
+        Create clean no-price Purchase Order(s) ('RFQ') grouped by supplier from selected low-stock items.
+        """
+        from apps.catalog.models import Item
+        from apps.core.models import Branch
+        from apps.parties.models import Supplier
+        from apps.purchases.models import PurchaseOrderLine, PurchaseSequence
+
+        raw_rows = request.data.get("items") or []
+        order_mode = request.data.get("order_mode") or "RFQ"
+        if order_mode not in ("RFQ", "Priced"):
+            order_mode = "RFQ"
+        order_date = parse_date(str(request.data.get("order_date") or "")) or timezone.localdate()
+        notes = str(request.data.get("notes") or "").strip()
+
+        selected = [r for r in raw_rows if r.get("include", True) and Decimal(str(r.get("quantity") or 0)) > 0]
+        if not selected:
+            return Response({"detail": "Select at least one product with quantity > 0."}, status=status.HTTP_400_BAD_REQUEST)
+
+        grouped: dict[int, list[dict]] = {}
+        for r in selected:
+            sup_id = r.get("supplier_id")
+            if not sup_id:
+                return Response({"detail": "Every selected item requires a supplier."}, status=status.HTTP_400_BAD_REQUEST)
+            grouped.setdefault(int(sup_id), []).append(r)
+
+        branch = None
+        if request.data.get("branch"):
+            branch = Branch.objects.filter(pk=int(request.data["branch"])).first()
+        if branch is None:
+            branch = getattr(request.user, "branch", None) or Branch.objects.filter(is_active=True).first()
+
+        created_orders = []
+        with transaction.atomic():
+            for sup_id, grp_rows in grouped.items():
+                sup = Supplier.objects.filter(pk=sup_id).first()
+                if not sup:
+                    continue
+                po = PurchaseOrder.objects.create(
+                    code=PurchaseSequence.next_code("PO"),
+                    order_mode=order_mode,
+                    supplier=sup,
+                    branch=branch,
+                    order_date=order_date,
+                    status="Draft",
+                    notes=notes or "Auto-drafted from Low Stock Rate Analyzer",
+                    created_by=request.user if request.user.is_authenticated else None,
+                )
+                for row in grp_rows:
+                    item_obj = Item.objects.filter(pk=int(row["item_id"])).first()
+                    if not item_obj:
+                        continue
+                    qty = Decimal(str(row["quantity"]))
+                    unit_price = Decimal(str(row.get("unit_price") or 0)) if order_mode == "Priced" else Decimal("0.00")
+                    ln = PurchaseOrderLine(
+                        order=po,
+                        item=item_obj,
+                        quantity=qty,
+                        unit_price=unit_price,
+                        tax_rate=item_obj.default_tax_rate or Decimal("18.00"),
+                    )
+                    ln.compute_amounts(
+                        branch.state_code if branch else None,
+                        sup.state_code if sup else None,
+                    )
+                    ln.save()
+                po.recalculate_totals()
+                po.save()
+                created_orders.append(PurchaseOrderSerializer(po).data)
+
+        return Response({"created_orders": created_orders, "count": len(created_orders)}, status=status.HTTP_201_CREATED)
 
 
 class PurchaseBillViewSet(TabularExportMixin, viewsets.ModelViewSet):
