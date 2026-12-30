@@ -151,3 +151,18 @@ def test_user_without_password_gets_no_known_password(biz):
     s = UserCreateSerializer(data={"email": "new@example.com", "name": "New", "status": "Active"})
     assert s.is_valid(), s.errors
     assert not s.save().has_usable_password()
+
+
+LAYOUTS = ["Tally Theme", "Landscape Theme 1", "Landscape Theme 2", "GST Theme 1", "Header Banner Theme"]
+
+
+@pytest.mark.parametrize("layout,paper", [(x, "A4") for x in LAYOUTS] + [("Tally Theme", "THERMAL")])
+def test_every_print_theme_hides_gst_when_unregistered(biz, settings, monkeypatch, layout, paper):
+    settings.GST_REGISTERED = False
+    SystemSetting.objects.update_or_create(section="print", defaults={"data": {"regular_layout": layout}})
+    inv = create_invoice(biz)
+    url = f"/api/v1/sales/invoices/{inv.id}/pdf/?paper={paper}"
+    text = pdf_text(monkeypatch, lambda: biz["client"].get(url))
+    assert "invoice" in text and "200.00" in text
+    for word in ("tax invoice", "gst", "tax %", "tax type", "taxable"):
+        assert word not in text, word
